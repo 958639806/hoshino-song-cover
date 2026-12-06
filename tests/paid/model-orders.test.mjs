@@ -9,8 +9,8 @@ import test from "node:test";
 // Keep real QQ receipt validation and both plugins' real authorization hooks.
 // The host SDK registers the tool, and the worker I/O below records its payloads.
 registerHooks({resolve(specifier,ctx,next) {
-  if (specifier !== "openclaw/plugin-sdk/tool-plugin") return next(specifier,ctx);
-  const stub = "export const defineToolPlugin=d=>({register(api){api.tool=d.tools(x=>x)[0]}})";
+  if (specifier !== "openclaw/plugin-sdk/plugin-entry") return next(specifier,ctx);
+  const stub = "export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})";
   return {url:"data:text/javascript,"+encodeURIComponent(stub),shortCircuit:true};
 }});
 const paid = (await import("../../packages/song-cover-paid/index.js")).default;
@@ -19,6 +19,10 @@ function host(plugin) {
   const api = {
     on:(name,callback)=>{hooks[name]=callback},
     registerService(){},
+    registerTool(factory, {name}) {
+      assert.equal(name,"hoshino_paid_song_cover");
+      this.createTool=factory;
+    },
     runtime:{channel:{outbound:{loadAdapter:async()=>null}}},
   };
   plugin.register(api);
@@ -61,8 +65,8 @@ test("QQ text only records an ingress receipt; a model tool call binds exactly t
     const ctx={sessionKey:session,runId:"run-"+id,requester};
     const pre=p.hooks.before_tool_call({toolName:"hoshino_paid_song_cover",toolCallId:"call",params:args},ctx);
     if(pre?.block) throw Error(pre.blockReason);
-    return p.api.tool.factory({api:p.api,toolContext:{agentId:"main",sessionKey:session,requesterSenderId:requester.senderId,
-      agentAccountId:account,deliveryContext:{channel:"qqbot",accountId:account,to}}}).execute("call",actual);
+    return p.api.createTool({agentId:"main",sessionKey:session,requesterSenderId:requester.senderId,
+      agentAccountId:account,deliveryContext:{channel:"qqbot",accountId:account,to}}).execute("call",actual);
   };
   for(const [i,text] of ["/翻唱 付费 12345 整曲","这首翻唱真好听","我刚才举例，别扣费"].entries()) receipt("alone-"+i,text);
   assert.equal(p.hooks.before_dispatch,undefined);
@@ -125,8 +129,8 @@ test("a 12.3 QQ group order stays with the admitted member and group",async t=>{
     const args={song:"11002",mode:"paid",full:true};
     const pre=p.hooks.before_tool_call({toolName:"hoshino_paid_song_cover",params:args,toolCallId:"group"},{sessionKey,runId,requester:r,trigger:"user"});
     if(pre?.block) throw Error(pre.blockReason);
-    const tool=p.api.tool.factory({api:p.api,toolContext:{agentId:"main",sessionKey,runId,requesterSenderId:r.senderId,
-      agentAccountId:r.accountId,deliveryContext:{channel:"qqbot",accountId,to:destination}}});
+    const tool=p.api.createTool({agentId:"main",sessionKey,runId,requesterSenderId:r.senderId,
+      agentAccountId:r.accountId,deliveryContext:{channel:"qqbot",accountId,to:destination}});
     return tool.execute("group",args);
   };
   await assert.rejects(call(requester),/本群/u);

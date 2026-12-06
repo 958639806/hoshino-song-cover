@@ -5,7 +5,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate } from "./qq-completion.js";
 import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce } from "./cover-dialog.js";
@@ -372,13 +372,15 @@ function registerGroupHooks(api) {
   });
 }
 
-const entry = defineToolPlugin({
+export default definePluginEntry({
   id: "hoshino-song-cover",
   name: "星野翻唱",
   description: "用指定的 Fish 音色演唱，省略时使用配置的默认音色，跟随原曲咬字力度和编曲自动混音，返回 MP3。",
-  tools: tool => [tool({
-    name: toolName, label: "生成翻唱", description, parameters,
-    factory: ({ api, toolContext }) => {
+  register(api) {
+    registerQqCoverOrigins(api);
+    registerDeliveryRecovery(api);
+    registerGroupHooks(api);
+    api.registerTool(toolContext => {
       if (toolContext.agentId !== "main" || toolContext.sandboxed === true) return null;
       return {
         name: toolName, label: "生成翻唱", description, parameters,
@@ -500,15 +502,6 @@ const entry = defineToolPlugin({
           };
         }
       };
-    }
-  })]
+    }, {name: toolName});
+  }
 });
-
-const registerTools = entry.register;
-entry.register = api => {
-  registerQqCoverOrigins(api);
-  registerDeliveryRecovery(api);
-  registerGroupHooks(api);
-  registerTools(api);
-};
-export default entry;

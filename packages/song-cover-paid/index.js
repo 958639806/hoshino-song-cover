@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
+import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
 import { prepareCover, submitCoverOnce, markCoverChoices } from "./cover-dialog.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins, deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate } from "./qq-completion.js";
@@ -306,65 +306,71 @@ const configSchema={type:"object",additionalProperties:false,properties:{allowed
   type:"object",additionalProperties:false,required:["accountId","senderId"],
   properties:{accountId:{type:"string",minLength:1},senderId:{type:"string",minLength:1}}
 }}}};
-const entry=defineToolPlugin({id,name:"付费翻唱",description,configSchema,tools:tool=>[tool({
-  name,label:"付费翻唱",description,parameters:schema,
-  factory:({api,toolContext})=>{
-    if (toolContext.agentId!=="main" || toolContext.sandboxed) return null;
-    return {name,label:"付费翻唱",description,parameters:schema,async execute(callId,args,signal){
-      const key=hash(toolContext.sessionKey,callId), bound=calls.get(key);
-      calls.delete(key);
-      if (!bound || Date.now()-bound.at>30*60000 || !isDeepStrictEqual(args,bound.args))
-        throw new Error("此次调用未绑定当前 QQ 消息和工具参数。");
-      const checkCurrent=()=>{signal?.throwIfAborted();toolContext.assertInvocationCurrent?.();};
-      checkCurrent();
-      const {snapshot}=bound, r=snapshot.requester;
-      const route=captureQqCompletionRoute(toolContext,snapshot);
-      if (!route) throw new Error("缺少经核实的 QQ 原消息回传地址，请在点歌会话重试。");
-      snapshot.rawSourceId=route.replyToId;
-      snapshot.receivedAt=route.receivedAt;
-      const scope=hash(snapshot.sessionKey,r.accountId,r.senderId);
-      const textResult=(state,text)=>({content:[{type:"text",text}],details:{state}});
-      const action=args.action ?? "order";
-      if (["status","queue","collect","voices"].includes(action)) {
-        const withId=action==="status" || action==="collect";
-        if (Object.keys(args).some(k=>k!=="action" && !(k==="jobId" && withId)) ||
-            (action==="collect" && !args.jobId)) throw new Error("请单独查询或领取任务，领取时需要原任务号。");
-        if (action==="voices") {
-          const {voices,defaultId}=await command(api,"list-voices",{});
-          return textResult("voices",voices.map(v=>v.name+(v.id===defaultId?"（默认）":"")).join("、"));
-        }
-        const job=action==="queue" ? await command(api,"queue-status",{scope}) :
-          await command(api,"status",{scope,...(args.jobId?{jobId:args.jobId}:{latest:true}),...(action==="collect"?{collect:true,route}:{})});
-        if (action==="collect" && ["succeeded","failed"].includes(job.state)) void process[stateKey]?.({scope,jobId:job.jobId,route});
-        return result(job,false);
+function createPaidCoverTool(api, toolContext) {
+  if (toolContext.agentId!=="main" || toolContext.sandboxed) return null;
+  return {name,label:"付费翻唱",description,parameters:schema,async execute(callId,args,signal){
+    const key=hash(toolContext.sessionKey,callId), bound=calls.get(key);
+    calls.delete(key);
+    if (!bound || Date.now()-bound.at>30*60000 || !isDeepStrictEqual(args,bound.args))
+      throw new Error("此次调用未绑定当前 QQ 消息和工具参数。");
+    const checkCurrent=()=>{signal?.throwIfAborted();toolContext.assertInvocationCurrent?.();};
+    checkCurrent();
+    const {snapshot}=bound, r=snapshot.requester;
+    const route=captureQqCompletionRoute(toolContext,snapshot);
+    if (!route) throw new Error("缺少经核实的 QQ 原消息回传地址，请在点歌会话重试。");
+    snapshot.rawSourceId=route.replyToId;
+    snapshot.receivedAt=route.receivedAt;
+    const scope=hash(snapshot.sessionKey,r.accountId,r.senderId);
+    const textResult=(state,text)=>({content:[{type:"text",text}],details:{state}});
+    const action=args.action ?? "order";
+    if (["status","queue","collect","voices"].includes(action)) {
+      const withId=action==="status" || action==="collect";
+      if (Object.keys(args).some(k=>k!=="action" && !(k==="jobId" && withId)) ||
+          (action==="collect" && !args.jobId)) throw new Error("请单独查询或领取任务，领取时需要原任务号。");
+      if (action==="voices") {
+        const {voices,defaultId}=await command(api,"list-voices",{});
+        return textResult("voices",voices.map(v=>v.name+(v.id===defaultId?"（默认）":"")).join("、"));
       }
-      if (!["order","new","replace","cancel"].includes(action) || args.jobId!==undefined ||
-          Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))) throw new Error("付费翻唱参数无效。");
-      if (args.audio && !r.readAssets?.includes(args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
-      const prepared=prepareCover(snapshot,args,"paid");
-      if (prepared.kind!=="order") return textResult(prepared.kind,prepared.text);
-      if (!payer(api,r)) return textResult("denied","此 QQ 账号没有使用付费翻唱额度的授权。");
-      if (prepared.args.audio && !r.readAssets?.includes(prepared.args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
-      const job=await submitCoverOnce(snapshot,prepared,async()=>{
-        const payload={...prepared.args,scope,requestKey:hash(snapshot.sessionKey,r.accountId,r.senderId,route.replyToId),route};
-        if (payload.song && !/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(payload.song)) {
-          payload.title=payload.song;
-          delete payload.song;
-        }
-        const planned=await plannedPaidSong(api,payload);
-        if (planned.state==="needs_song") {
-          markCoverChoices(snapshot,prepared,planned.songIds);
-          return planned;
-        }
-        checkCurrent();
-        return command(api,"submit",planned.payload);
-      });
-      if (job.state==="needs_song") return textResult(job.state,job.text);
-      if (job.state==="succeeded") void process[stateKey]?.({scope,jobId:job.jobId,route});
-      return result(job,true);
-    }};
-  }
-})]});
-const register=entry.register;
-entry.register=api=>{hooks(api);recovery(api);register(api);};
-export default entry;
+      const job=action==="queue" ? await command(api,"queue-status",{scope}) :
+        await command(api,"status",{scope,...(args.jobId?{jobId:args.jobId}:{latest:true}),...(action==="collect"?{collect:true,route}:{})});
+      if (action==="collect" && ["succeeded","failed"].includes(job.state)) void process[stateKey]?.({scope,jobId:job.jobId,route});
+      return result(job,false);
+    }
+    if (!["order","new","replace","cancel"].includes(action) || args.jobId!==undefined ||
+        Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))) throw new Error("付费翻唱参数无效。");
+    if (args.audio && !r.readAssets?.includes(args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
+    const prepared=prepareCover(snapshot,args,"paid");
+    if (prepared.kind!=="order") return textResult(prepared.kind,prepared.text);
+    if (!payer(api,r)) return textResult("denied","此 QQ 账号没有使用付费翻唱额度的授权。");
+    if (prepared.args.audio && !r.readAssets?.includes(prepared.args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
+    const job=await submitCoverOnce(snapshot,prepared,async()=>{
+      const payload={...prepared.args,scope,requestKey:hash(snapshot.sessionKey,r.accountId,r.senderId,route.replyToId),route};
+      if (payload.song && !/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(payload.song)) {
+        payload.title=payload.song;
+        delete payload.song;
+      }
+      const planned=await plannedPaidSong(api,payload);
+      if (planned.state==="needs_song") {
+        markCoverChoices(snapshot,prepared,planned.songIds);
+        return planned;
+      }
+      checkCurrent();
+      return command(api,"submit",planned.payload);
+    });
+    if (job.state==="needs_song") return textResult(job.state,job.text);
+    if (job.state==="succeeded") void process[stateKey]?.({scope,jobId:job.jobId,route});
+    return result(job,true);
+  }};
+}
+
+export default definePluginEntry({
+  id,
+  name: "付费翻唱",
+  description,
+  configSchema: buildJsonPluginConfigSchema(configSchema),
+  register(api) {
+    hooks(api);
+    recovery(api);
+    api.registerTool(toolContext => createPaidCoverTool(api, toolContext), { name });
+  },
+});

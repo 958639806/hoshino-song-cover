@@ -12,7 +12,7 @@ const ctx = (msg, person="owner", extras={})=>({
 });
 const shim=(s)=>({url:"data:text/javascript,"+encodeURIComponent(s),shortCircuit:true});
 registerHooks({resolve(s,c,next){
-  if(s==="openclaw/plugin-sdk/tool-plugin") return shim("export function defineToolPlugin(d){return {register(a){a.tool=d.tools(x=>x)[0];}}}");
+  if(s==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if(s==="./qq-completion.js")return shim("export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(a,f)=>{a.received=f};export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}};export const deliverQqCover=async(a,r,x,c,p)=>globalThis.fishTestSend(x,c,p);export const deliverQqCoverFailure=async(a,r,text,c)=>globalThis.fishTestSend({fileName:text},c,'text');export const sendQqCoverUpdate=async(a,r,c)=>{let text=await c(); if(text) globalThis.fishTestNotices.push([r,text]);};");
   return next(s,c);
 }});
@@ -47,7 +47,14 @@ child.spawn=(_cmd,argv)=>{
 };
 syncBuiltinESMExports();
 globalThis.fishTestSend=async(x,c,p)=>{ if(!await c())return{state:"claimable"};outbound.push([p,x.fileName]);return{state:"sent",messageId:"qq-"+outbound.length};};
-const api={on:(type,f)=>callbacks[type]=f,registerService:s=>api.service=s};
+const api={
+  on:(type,f)=>callbacks[type]=f,
+  registerService:s=>api.service=s,
+  registerTool(factory, {name}) {
+    assert.equal(name,"hoshino_paid_song_cover");
+    this.createTool=factory;
+  },
+};
 const guardKey=Symbol.for("openclaw.qqGroupOwnerGuard");
 process[guardKey]={active:true,registerReadContext(){},registerGeneratedAsset(){return true;}};
 const plugin=(await import("../../packages/song-cover-paid/index.js")).default;plugin.register(api);
@@ -146,7 +153,7 @@ test("only a bound model invocation submits, then reports every paid output and 
     const toolCall={toolName:"hoshino_paid_song_cover",params:options,toolCallId:"call"};
     const gate=callbacks.before_tool_call(toolCall,c);
     if (gate?.block) throw Error(gate.blockReason);
-    return api.tool.factory({api,toolContext:{agentId:"main",sessionKey:c.sessionKey}}).execute("call",actual);
+    return api.createTool({agentId:"main",sessionKey:c.sessionKey}).execute("call",actual);
   };
   const c=ctx("bound-create");
   await assert.rejects(invoke({action:"voices"},c,{mode:"paid",song:"12345"}),/未绑定/u);

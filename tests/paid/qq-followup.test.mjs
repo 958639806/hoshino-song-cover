@@ -5,7 +5,7 @@ import test from "node:test";
 
 registerHooks({resolve(specifier,context,next){
   const shim=code=>({url:"data:text/javascript,"+encodeURIComponent(code),shortCircuit:true});
-  if (specifier==="openclaw/plugin-sdk/tool-plugin") return shim("export const defineToolPlugin=()=>({register(){}})");
+  if (specifier==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if (specifier==="./qq-completion.js") return shim(`
     export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(api,listener)=>{api.ingress=listener};
     export const captureQqCompletionRoute=()=>null, deliverQqCover=()=>{}, deliverQqCoverFailure=()=>{};
@@ -16,7 +16,7 @@ registerHooks({resolve(specifier,context,next){
 const plugin=(await import("../../packages/song-cover-paid/index.js")).default;
 const owner="A".repeat(32);
 function fixture(){
-  const hooks={},api={sent:[],on:(type,listener)=>{hooks[type]=listener},registerService(){}};
+  const hooks={},api={sent:[],on:(type,listener)=>{hooks[type]=listener},registerService(){},registerTool(){}};
   plugin.register(api);
   function receive(content,messageId,overrides={}){
     const origin={sessionKey:"agent:main:main",accountId:"default",senderId:owner,replyToId:messageId,...overrides};
