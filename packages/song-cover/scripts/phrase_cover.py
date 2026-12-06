@@ -1,0 +1,108 @@
+"""Retune a speaker's own lyric recordings on a phoneme-aligned timeline."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import parselmouth as pm
+from parselmouth.praat import call
+import soundfile as sf
+
+
+def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0.):
+    signal, rate = sf.read(path, always_2d=True)
+    signal = signal.mean(axis=1)
+    source, target = np.asarray(anchors, dtype=float).T
+    if not np.isfinite(anchors).all() or np.any(np.diff(source) <= 0) or np.any(np.diff(target) <= 0):
+        raise ValueError(f"Invalid alignment for {path.name}")
+    start, stop = np.rint(source[[0, -1]] * rate).astype(int)
+    if start < 0 or stop > len(signal) or start >= stop:
+        raise ValueError(f"Alignment lies outside {path.name}")
+    if intonation_mix:
+        # Retain part of the Fish take's pitch movement around the guide's
+        # musical register while keeping the same alignment.
+        natural = pm.Sound(signal, rate).to_pitch_ac(time_step=.005, pitch_floor=125, pitch_ceiling=750)
+        f0 = natural.selected_array["frequency"]
+        valid = f0 > 0
+        if np.count_nonzero(valid) >= 8:
+            time = np.interp(natural.xs()[valid], source, target)
+            guide = np.interp(time, guide_pitch[0], np.log2(guide_pitch[1]))
+            voice = np.log2(f0[valid])
+            centered = voice + np.median(guide) - np.median(voice)
+            softened = guide + np.clip(intonation_mix*(centered-guide), -1.0, 1.0)
+            unique, first = np.unique(time, return_index=True)
+            guide_pitch = unique, 2**softened[first]
+    sound = pm.Sound(signal[start:stop], rate)
+    source = source - source[0]
+    source[-1] = sound.duration
+    manip = call(sound, "To Manipulation", .005, 125, 750)
+    duration = call(manip, "Extract duration tier")
+    # Apply one duration ratio per interval. Keep sharp changes on phoneme
+    # boundaries so a held vowel does not stretch the preceding consonant.
+    for left, right, length in zip(source[:-1], source[1:], np.diff(target)):
+        ratio = length / (right - left)
+        edge = min(.0001, (right - left) / 4)
+        for time in (left + edge, right - edge):
+            call(duration, "Add point", time, ratio)
+    call([duration, manip], "Replace duration tier")
+    tier = call(manip, "Extract pitch tier")
+    call(tier, "Remove points between", 0, sound.duration)
+    source_pitch = sound.to_pitch_ac(time_step=.005, pitch_floor=125, pitch_ceiling=750)
+    time = source_pitch.xs()
+    voice = source_pitch.selected_array["frequency"]
+    voiced = voice > 0
+    if np.count_nonzero(voiced) < 8:
+        raise ValueError(f"Too little voiced speech in {path.name}")
+    destination = np.interp(time[voiced], source, target)
+    pitch_time, pitch_hz = guide_pitch
+    good = (pitch_time >= target[0] - .035) & (pitch_time <= target[-1] + .035)
+    if good.sum() < 4:
+        raise ValueError(f"No sung pitch for {path.name}")
+    guide = np.interp(destination, pitch_time[good], np.log2(pitch_hz[good]))
+    # Retain some of the speaker's inflection, and preserve all unvoiced audio.
+    spoken = np.log2(voice[voiced])
+    contour = guide + .12 * np.clip(spoken - np.median(spoken), -.45, .45)
+    for t, hz in zip(time[voiced], 2**contour):
+        call(tier, "Add point", t, hz)
+    call([tier, manip], "Replace pitch tier")
+    wave = call(manip, "Get resynthesis (overlap-add)").values[0].copy()
+    expected = round((target[-1] - target[0]) * rate)
+    if abs(len(wave) - expected) > rate * .008:
+        raise ValueError(f"Time warp failed for {path.name}")
+    wave = np.pad(wave[:expected], (0, max(0, expected - len(wave))))
+    edge = min(round(.006 * rate), len(wave) // 2)
+    wave[:edge] *= np.linspace(0, 1, edge)
+    wave[-edge:] *= np.linspace(1, 0, edge)
+    return wave, rate
+
+
+def render(score_path, guide_path, output):
+    score = json.loads(score_path.read_text(encoding="utf-8"))
+    guide, rate = sf.read(guide_path, always_2d=True)
+    pitch = pm.Sound(guide.mean(axis=1), rate).to_pitch_ac(
+        time_step=.005, pitch_floor=score["pitch_floor"], pitch_ceiling=score["pitch_ceiling"])
+    hz = pitch.selected_array["frequency"]
+    good = hz > 0
+    pitch_track = (pitch.xs()[good] + score["guide_start"], hz[good])
+    sample_rate = sf.info(score_path.parent / score["takes"][0]["source"]).samplerate
+    out = np.zeros(round((score["end"] - score["start"]) * sample_rate))
+    for take in score["takes"]:
+        anchors = take["anchors"]
+        wave, sr = render_phrase(score_path.parent / take["source"], anchors, pitch_track)
+        start = round((anchors[0][1] - score["start"]) * sample_rate)
+        stop = start + len(wave)
+        if sr != sample_rate or start < 0 or stop > len(out):
+            raise ValueError(f"Take does not fit timeline: {take['source']}")
+        out[start:stop] += wave
+    if not np.isfinite(out).all() or not np.any(out):
+        raise ValueError("Invalid vocal render")
+    output.parent.mkdir(exist_ok=True, parents=True)
+    sf.write(output, out / max(1, abs(out).max() / .94), sample_rate, subtype="PCM_24")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("score", "guide", "output"):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    render(args.score, args.guide, args.output)

@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import child from "node:child_process";
+import { EventEmitter } from "node:events";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { PassThrough, Writable } from "node:stream";
+import test from "node:test";
+
+// Keep real QQ receipt validation and both plugins' real authorization hooks.
+// The host SDK registers the tool, and the worker I/O below records its payloads.
+registerHooks({resolve(specifier,ctx,next) {
+  if (specifier !== "openclaw/plugin-sdk/tool-plugin") return next(specifier,ctx);
+  const stub = "export const defineToolPlugin=d=>({register(api){api.tool=d.tools(x=>x)[0]}})";
+  return {url:"data:text/javascript,"+encodeURIComponent(stub),shortCircuit:true};
+}});
+const paid = (await import("../../packages/song-cover-paid/index.js")).default;
+function host(plugin) {
+  const hooks = {};
+  const api = {
+    on:(name,callback)=>{hooks[name]=callback},
+    registerService(){},
+    runtime:{channel:{outbound:{loadAdapter:async()=>null}}},
+  };
+  plugin.register(api);
+  return {api,hooks};
+}
+
+function mockWorker(t, outcome = () => undefined) {
+  const jobId = "f".repeat(24), ops = [];
+  const original = child.spawn;
+  child.spawn = (_exe,argv) => {
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stdin = new Writable({write(data,_,done) {
+      const op = argv.at(-1), payload = JSON.parse(data);
+      ops.push({op,payload});
+      const mocked = outcome(op,payload);
+      const reply = op === "lookup-song" ? {matches:[{title:"样例曲",id:"11001"}]} :
+        {state:"failed",jobId,error:"测试队列回执"};
+      done();
+      queueMicrotask(()=>{proc.stdout.end(JSON.stringify(mocked?.reply ?? reply));proc.emit("close",mocked?.code ?? 0)});
+    }});
+    return proc;
+  };
+  syncBuiltinESMExports();
+  t.after(()=>{child.spawn=original;syncBuiltinESMExports()});
+  return {jobId,ops};
+}
+
+test("QQ text only records an ingress receipt; a model tool call binds exactly that source", async t => {
+  const sender="a".repeat(32), session="agent:main:main", account="structured-owner";
+  const to="qqbot:c2c:"+sender;
+  const p=host(paid), {ops}=mockWorker(t,op=>op==="submit"?{reply:{state:"queued",jobId:"f".repeat(24)}}:undefined);
+  const receipt=(id,content,actor=sender)=>{
+    const target="qqbot:c2c:"+actor;
+    p.hooks.message_received({messageId:id,senderId:actor,content,timestamp:Date.now(),metadata:{originatingTo:target}},
+      {accountId:account,sessionKey:session,channelId:"qqbot",conversationId:target});
+  };
+  const call=async(id,args,overrides={},actual=args)=>{
+    const requester={channel:"qqbot",accountId:account,senderId:sender,sourceMessageId:id,senderIsOwner:true,trigger:"user",...overrides};
+    const ctx={sessionKey:session,runId:"run-"+id,requester};
+    const pre=p.hooks.before_tool_call({toolName:"hoshino_paid_song_cover",toolCallId:"call",params:args},ctx);
+    if(pre?.block) throw Error(pre.blockReason);
+    return p.api.tool.factory({api:p.api,toolContext:{agentId:"main",sessionKey:session,requesterSenderId:requester.senderId,
+      agentAccountId:account,deliveryContext:{channel:"qqbot",accountId:account,to}}}).execute("call",actual);
+  };
+  for(const [i,text] of ["/翻唱 付费 12345 整曲","这首翻唱真好听","我刚才举例，别扣费"].entries()) receipt("alone-"+i,text);
+  assert.equal(p.hooks.before_dispatch,undefined);
+  assert.equal(ops.length,0);
+  const fields={song:"样例曲",full:true,louder:true};
+  receipt("song","唱一整首样例曲");
+  assert.equal((await call("song",fields)).details.state,"missing");
+  receipt("choose","走付费那个");
+  const idFor=id=>"channel-user:v1:"+createHash("sha256").update(JSON.stringify(["qqbot",account,to,id])).digest("hex");
+  const prompt=(run,id,overrides={})=>p.hooks.before_prompt_build({currentUserMessageId:idFor(id),currentUserMessage:"用户示例"},
+    {sessionKey:session,channel:"qqbot",accountId:account,senderId:sender,runId:run,trigger:"user",...overrides});
+  receipt("another-message","打断一下");
+  prompt("run-choose","choose");
+  await assert.rejects(call("forged",{mode:"paid"}),/回传/u);
+  await assert.rejects(call("choose",{mode:"paid"},{senderId:"b".repeat(32)}),/来源/u);
+  await assert.rejects(call("choose",{mode:"paid"},{trigger:"heartbeat"}),/来源/u);
+  await assert.rejects(call("choose",{mode:"paid"},{},{mode:"paid",song:"54321"}),/未绑定/u);
+  assert.equal((await call("choose",{mode:"paid"},{sourceMessageId:undefined,trigger:undefined})).details.state,"accepted");
+  const admissions=ops.filter(x=>x.op==="submit");
+  assert.equal(admissions.length,1);
+  assert.equal(admissions[0].payload.full,true);
+  assert.equal(admissions[0].payload.louder,true);
+  assert.equal(admissions[0].payload.song,"11001");
+  assert.equal(admissions[0].payload.route.replyToId,"choose");
+  assert.equal(admissions[0].payload.route.to,to);
+  assert.equal((await call("choose",{mode:"paid"})).details.state,"duplicate");
+  assert.equal(ops.filter(x=>x.op==="submit").length,1);
+  receipt("query","刚才那单到了哪一步");
+  await call("query",{action:"status"});
+  assert.deepEqual(ops.at(-1).payload,{scope:admissions[0].payload.scope,latest:true});
+  await call("query",{action:"collect",jobId:admissions[0].payload.requestKey.slice(0,24)});
+  assert.equal(ops.at(-1).payload.route.replyToId,"query");
+  await assert.rejects(call("query",{action:"status",song:"7777"}),/单独查询/u);
+  await assert.rejects(call("query",{action:"collect"}),/任务号/u);
+  const nonOwner={senderIsOwner:false};
+  p.api.pluginConfig={allowedPayers:[{accountId:"another-account",senderId:sender}]};
+  receipt("allowlisted","用积分做个试听");
+  assert.equal((await call("allowlisted",{action:"new",mode:"paid",song:"11001",seconds:30},nonOwner)).details.state,"denied");
+  p.api.pluginConfig.allowedPayers[0].accountId=account;
+  assert.equal((await call("allowlisted",{mode:"paid"},nonOwner)).details.state,"accepted");
+  assert.equal(ops.filter(x=>x.op==="submit").length,2);
+  prompt("run-mixed","choose");
+  prompt("run-mixed","another-message");
+  await assert.rejects(call("mixed",{song:"11001",mode:"paid"},{sourceMessageId:undefined}),/来源/u);
+  await assert.rejects(call("unmapped",{song:"11001",mode:"paid"},{sourceMessageId:undefined}),/来源/u);
+});
+
+test("a 12.3 QQ group order stays with the admitted member and group",async t=>{
+  const {ops}=mockWorker(t,op=>op==="submit" ? {reply:{state:"queued",jobId:"d".repeat(24)}} : undefined);
+  const p=host(paid), accountId="group-test", senderId="2".repeat(32), group="group-one", to="qqbot:group:"+group;
+  const sessionKey=`agent:main:qqbot:${accountId}:group:${group}`, runId="group-submit", messageId="qq-source-entry";
+  const guard=Symbol.for("openclaw.qqGroupOwnerGuard"), original=process[guard];
+  t.after(()=>{if(original) process[guard]=original;else delete process[guard]});
+  const ingress={channelId:"qqbot",accountId,conversationId:to,sessionKey};
+  p.hooks.message_received({senderId,messageId,timestamp:Date.now(),content:"群里说的那首，整首",metadata:{originatingTo:to}},ingress);
+  const stamp="channel-user:v1:"+createHash("sha256").update(JSON.stringify(["qqbot",accountId,to,messageId])).digest("hex");
+  p.hooks.before_prompt_build({currentUserMessageId:stamp},{sessionKey,runId,channel:"qqbot",senderId,accountId,trigger:"user"});
+  const requester={channel:"qqbot",senderId,accountId,senderIsOwner:true};
+  const call=async(r,destination=to)=>{
+    const args={song:"11002",mode:"paid",full:true};
+    const pre=p.hooks.before_tool_call({toolName:"hoshino_paid_song_cover",params:args,toolCallId:"group"},{sessionKey,runId,requester:r,trigger:"user"});
+    if(pre?.block) throw Error(pre.blockReason);
+    const tool=p.api.tool.factory({api:p.api,toolContext:{agentId:"main",sessionKey,runId,requesterSenderId:r.senderId,
+      agentAccountId:r.accountId,deliveryContext:{channel:"qqbot",accountId,to:destination}}});
+    return tool.execute("group",args);
+  };
+  await assert.rejects(call(requester),/本群/u);
+  process[guard]={active:true,registerReadContext(){},registerGeneratedAsset(){}};
+  await assert.rejects(call({...requester,senderId:"3".repeat(32)}),/来源/u);
+  await assert.rejects(call(requester,"qqbot:group:group-other"),/回传/u);
+  assert.equal(ops.length,0);
+  assert.equal((await call(requester)).details.state,"accepted");
+  assert.equal(ops[0].payload.route.replyToId,messageId);
+  assert.equal(ops[0].payload.route.senderId,senderId);
+  assert.equal(ops[0].payload.route.to,to);
+});

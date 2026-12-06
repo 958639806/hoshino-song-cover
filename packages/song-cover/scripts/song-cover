@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+umask 077
+base="$HOME/.local/share/hoshino-cover"
+export OPENBLAS_NUM_THREADS=1
+exec "${HOSHINO_COVER_PYTHON:-$base/venv/bin/python}" "$(dirname "$0")/worker.py" "$@"

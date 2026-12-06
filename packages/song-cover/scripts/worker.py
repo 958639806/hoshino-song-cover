@@ -1,0 +1,442 @@
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import imageio_ffmpeg
+
+from cover import check_length, duration, ffmpeg, file_key, lock_directory, mix, validate_output
+from song_source import get_input_recording
+from fish_lines import lyric_language, lyrics_for, separate_phrase
+from cover_voices import resolve_voice, voice_catalog
+from cover_progress import JOB_ENV, report as report_progress
+from cover_title import display_title_path, remember_title, saved_title, tagged_title
+from cover_library import archive, label, lookup, ordinary_recipe, sha
+from existing_fish_split import verified_fish_split
+from render_resources import model_admission, protect_gateway
+
+
+BASE = Path.home() / ".local/share/hoshino-cover"
+MEDIA = Path.home() / ".openclaw/media"
+MIX_VERSION = "original-dynamics-1"
+BALANCE_VERSION = "lead-clearance-1"
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def full_stems_cover(full, stop, total):
+    if not all((full / name).is_file() for name in ("guide.wav", "back.wav")):
+        return False
+    try:
+        lengths = [duration(full / name) for name in ("guide.wav", "back.wav")]
+    except ValueError:
+        return False
+    return min(lengths) >= stop - .001 and all(abs(length-total) <= .15 for length in lengths)
+
+
+def clip_full_stems(full, target, origin, stop, total):
+    """Reuse both tracks of the same recording, with their shared time zero."""
+    names = ("guide.wav", "back.wav")
+    if full == target or not all((full / name).is_file() for name in names):
+        return False
+    if not full_stems_cover(full, stop, total):
+        return False
+    with tempfile.TemporaryDirectory(dir=target) as tmp:
+        pending = Path(tmp)
+        for name in names:
+            ffmpeg(["-ss", origin, "-i", full / name, "-t", stop-origin,
+                    "-c:a", "pcm_f32le", pending / name])
+            check_length(pending / name, stop-origin, .002)
+        # For a partial cache, install the missing track last. Both files
+        # appearing together tells other workers that the pair is ready.
+        for name in sorted(names, key=lambda n: not (target / n).exists()):
+            (pending / name).replace(target / name)
+    return True
+
+
+def prepare_lines(source_key, rows, use_known_cues):
+    scripts = Path(__file__).parent
+    cues = json.loads((scripts / "phrase_cues.json").read_text(encoding="utf-8"))
+    cue_map = cues.get(source_key, {}) if use_known_cues else {}
+    sections = []
+    for a, b, text in rows:
+        parts = cue_map.get(text, [])
+        if parts and a+parts[-1][0] < b:
+            times = [a+offset for offset,_ in parts] + [b]
+            sections.extend((times[i], times[i+1], part) for i,(_,part) in enumerate(parts))
+        else:
+            sections.append((a, b, text))
+    known = json.loads((scripts / "readings.json").read_text(encoding="utf-8")).get(source_key, {})
+    return sections, {words: known[words] for _, _, words in sections if words in known}
+
+
+def trim_input(path, start):
+    # Decode MP3 from its original time zero to retain encoder-delay and bit-reservoir history.
+    if path.suffix.lower() == ".mp3":
+        return ["-i", path, "-ss", start]
+    return ["-ss", start, "-i", path]
+
+
+def prepare_mix(work, guide_source, offset, dry, bed, start, seconds, lines, readings, auto, language,
+                reserve_model):
+    from backing_balance import balance_backing
+    from vocal_dynamics import apply_vocal_dynamics
+
+    # Keep existing Japanese and conversion mix caches usable.
+    mode = True if language == "ja" else (language or False)
+    folder = work / digest(MIX_VERSION, file_key(guide_source), offset, lines, readings, mode)[:24]
+    folder.mkdir(exist_ok=True)
+    vocal = folder / "vocal.wav"
+    guide = folder / "reference.wav"
+    dynamics_info = folder / "vocal.json"
+    balance_info = folder / (BALANCE_VERSION + ".json")
+    balanced = folder / (BALANCE_VERSION + ".wav")
+    if not (vocal.is_file() and dynamics_info.is_file() and guide.is_file()):
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            ref = Path(tmp) / "guide.wav"
+            ffmpeg([*trim_input(guide_source, max(0, offset)), "-t", seconds, "-ar", 44100,
+                    "-c:a", "pcm_s24le", ref])
+            check_length(ref, seconds, .03)
+            marks = []
+            if language:
+                if reserve_model():
+                    report_progress("mixing")
+                from dynamics_marks import dynamics_marks
+                marks = dynamics_marks(BASE, ref, dry, lines, start, seconds, readings, language)
+            report = apply_vocal_dynamics(dry, ref, marks, vocal)
+            ref.replace(guide)
+            info = Path(tmp) / "vocal.json"
+            info.write_text(json.dumps(report))
+            info.replace(dynamics_info)
+    report = {"diction": json.loads(dynamics_info.read_text())}
+    if auto:
+        if not (balanced.is_file() and balance_info.is_file()):
+            measure = balance_backing(guide, bed, vocal, balanced)
+            atomic_report(balance_info, measure)
+        report["balance"] = json.loads(balance_info.read_text())
+        bed = balanced
+    return vocal, bed, report
+
+
+def atomic_report(path, report):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / "report.json"
+        pending.write_text(json.dumps(report))
+        pending.replace(path)
+
+
+def encode_mix(master, output, seconds):
+    fade = min(.2, seconds / 3)
+    fades = f"afade=t=in:d={min(.03, fade)},afade=t=out:st={seconds-fade}:d={fade}"
+    trim = 0.
+    for _ in range(3):
+        ffmpeg(["-i", master, "-af", f"{fades},volume={trim}dB", "-map_metadata", "-1",
+                "-c:a", "libmp3lame", "-q:a", 2, output])
+        args = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", str(output),
+                "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"]
+        log = subprocess.run(args, capture_output=True, check=True).stderr.decode(errors="replace")
+        levels = re.findall(r"Peak:\s*([-\d.]+|-inf) dBFS", log)
+        if not levels:
+            raise ValueError("无法验证导出 MP3 的真峰值。")
+        peak = float(levels[-1])
+        if peak <= -1.0:
+            return {"true_peak_dbtp": peak if math.isfinite(peak) else None, "export_trim_db": round(trim, 2)}
+        trim -= peak + 1.3
+    raise ValueError("MP3 导出后的峰值超过目标。")
+
+
+def vocal_gain(path):
+    args = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", str(path),
+            "-af", "aresample=44100,aformat=channel_layouts=stereo,ebur128=framelog=verbose",
+            "-f", "null", "-"]
+    report = subprocess.run(args, capture_output=True, check=True).stderr.decode(errors="replace")
+    values = re.findall(r"I:\s*([-\d.]+) LUFS", report)
+    if not values:
+        raise ValueError("未能测量人声音量。")
+    return round(max(-24, min(24, -17.1 - float(values[-1]))), 1)
+
+
+def make_cover(args):
+    started = time.monotonic()
+    report_progress("preparing")
+    requested_voice = getattr(args, "voice", None)
+    if requested_voice is not None and args.method != "fish":
+        raise ValueError("指定 Fish 音色时请选择 Fish 翻唱。")
+    voice_id = resolve_voice(requested_voice) if args.method == "fish" else None
+
+    song, source = get_input_recording(BASE, MEDIA, args.song, args.audio)
+    source_key = file_key(source)
+    remember_title(BASE, os.environ.get(JOB_ENV), song, source)
+    total = duration(source)
+    # Optional operator-authored scores are scoped to the exact recording digest.
+    recipe = BASE / "recipes" / source_key
+    score = recipe / "score.json" if recipe else None
+    preset = json.loads(score.read_text()) if score and score.is_file() and not args.lyrics else None
+    rows = []
+    def get_lines():
+        return lyrics_for(BASE, song, args.lyrics, MEDIA / "inbound", total,
+                          recording_hash=source_key)
+    start = args.start if args.start is not None else 0.
+    if args.start is None and not args.full and args.method == "fish":
+        if preset:
+            start = preset["start"]
+        else:
+            rows = get_lines()
+            start = max(0., rows[0][0]-.35)
+    preview_seconds = args.seconds if args.seconds is not None else 45.
+    if not args.full and args.start is None:
+        start = min(start, max(0., total - preview_seconds))
+    if not math.isfinite(start) or not 0 <= start < total:
+        raise ValueError("起点应落在原曲时长范围内。")
+    requested = total - start if args.full else preview_seconds
+    if not math.isfinite(requested) or requested <= 0:
+        raise ValueError("试听时长需要大于 0 秒。")
+    seconds = min(requested, total - start)
+    # Pre-recorded takes can only be used for their declared voice.
+    use_score = (preset and args.method == "fish" and preset.get("voiceId") == voice_id and start >= preset["start"]-.0001
+                 and start+seconds <= preset["end"]+.0001)
+    use_dynamic = args.method == "fish" and not use_score
+    ref = BASE / "voice.wav"
+    selected = []
+    readings = {}
+    score_cues = {}
+    language = "ja" if use_score else None
+    origin, stop = start, start+seconds
+    if use_score:
+        dependencies = [score, recipe / "back.wav"]
+        if "rendered_vocal" in preset:
+            dependencies.append(recipe / preset["rendered_vocal"])
+        else:
+            takes = {item["source"] for item in preset["takes"]}
+            dependencies.extend([recipe / "guide.wav", *(recipe / n for n in sorted(takes))])
+        voice_key = digest(*map(file_key, dependencies))
+    elif use_dynamic:
+        rows = rows or get_lines()
+        language = lyric_language(rows)
+        selected = [r for r in rows if r[0] < stop and r[1] > start]
+        if not selected:
+            raise ValueError("这个时间段没有带时间戳的歌词，请指定有人声的选段。")
+        origin = max(0., min(start, selected[0][0]-.40))
+        stop = min(total, max(stop, min(selected[-1][1]+.24,selected[-1][0]+60.)))
+        selected, readings = prepare_lines(source_key, selected, not args.lyrics)
+        engine = "fish-zh-syllable-ctc-v1" if language == "zh" else "fish-jp-ctc-v3"
+        if any(separate_phrase(a,b) for a,b in zip(selected, selected[1:])):
+            engine += "-marked-breaks-v1"
+        voice_key = digest(engine, selected, readings)
+        if language == "ja" and not args.lyrics:
+            from score_guide import find_cue
+            for begin, end, words in selected:
+                cue = find_cue(source_key, words)
+                if cue and abs(cue["start"] - begin) <= .55:
+                    score_cues[words] = cue
+            if score_cues:
+                voice_key = digest(voice_key, score_cues)
+        from fish_lines import MODEL
+        voice_key = digest(voice_key, voice_id, MODEL)
+    else:
+        voice_key = file_key(ref)
+    auto = args.backing_db is None
+    validate_output(Path("cover.mp3"), 0, args.backing_trim_db if auto else args.backing_db)
+    key = digest("cover-v1", source_key, start, seconds, voice_key)
+    export_version = "mp3-tp1-" + BALANCE_VERSION if auto else "mp3-tp1"
+    def output_for(job_key):
+        export_id = digest(MIX_VERSION, export_version, job_key, args.backing_db, args.backing_trim_db)[:24]
+        return MEDIA / "outbound/song-cover" / (export_id + ".mp3")
+
+    result = output_for(key)
+    work = BASE / "cache" / "jobs" / key
+    stems = BASE / "cache" / "stems" / digest(source_key, origin, stop)
+    full_stems = stems.parent / digest(source_key, 0., total)
+    paid_split = None
+    paid = BASE.with_name("hoshino-paid-cover")
+    split_folder = paid / "cache/split" / digest("fish-vocals-v1", source_key, 0, round(total * 48000))
+    if (use_dynamic and (split_folder / "results/manifest.json").is_file()
+            and not (result.is_file() and (work / (result.stem + ".json")).is_file())
+            and not all((stems / name).is_file() for name in ("guide.wav", "back.wav"))
+            and not full_stems_cover(full_stems, stop, total)
+            and not lookup(BASE, "ordinary", ordinary_recipe(result.stem))):
+        paid_split = verified_fish_split(split_folder, source, source_key, total)
+        if paid_split:
+            key = digest(key, paid_split[2]["provider"], paid_split[2]["originalVocalSha256"],
+                         paid_split[2]["backingSha256"])
+            if start > 0:
+                key = digest(key, "mp3-decoded-trim-v1")
+            work = BASE / "cache" / "jobs" / key
+            result = output_for(key)
+            origin = 0.
+    receipt = work / (result.stem + ".json")
+    route = ("fish-score" if use_score else "fish-phoneme") if args.method == "fish" else "bs-roformer-freevc"
+    stem_request = conversion_request = False
+    audit = None
+    with lock_directory(work), model_admission(BASE) as reserve_model:
+        identity = ordinary_recipe(result.stem)
+        archived = lookup(BASE, "ordinary", identity)
+        if archived and (not result.is_file() or sha(result) != sha(archived["mix"])):
+            result.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=result.parent) as tmp:
+                restored = Path(tmp) / "restored.mp3"
+                shutil.copyfile(archived["mix"], restored)
+                restored.replace(result)
+        reused = archived is not None or (result.is_file() and receipt.is_file())
+        if not reused:
+            dry, backing = work / "sung.wav", work / "back.wav"
+            if use_score:
+                backing = recipe / "back.wav"
+                if not dry.is_file():
+                    report_progress("tuning")
+                    pending = work / "sung.pending.wav"
+                    if "rendered_vocal" in preset:
+                        ffmpeg(["-ss", start-preset["start"], "-i", recipe / preset["rendered_vocal"],
+                                "-t", seconds, "-c:a", "pcm_s24le", pending])
+                    else:
+                        from phrase_cover import render
+                        render(score, recipe / "guide.wav", pending)
+                    if abs(start-preset["start"]) > .0001 or abs(start+seconds-preset["end"]) > .0001:
+                        if "rendered_vocal" not in preset:
+                            ffmpeg(["-ss",start-preset["start"],"-i",pending,"-t",seconds,"-c:a","pcm_s24le",work / "trim.wav"])
+                            (work / "trim.wav").replace(pending)
+                        ffmpeg(["-ss",start-preset["start"],"-i",backing,"-t",seconds,"-c:a","pcm_s24le",work / "back.wav"])
+                    check_length(pending, seconds, .03)
+                    pending.replace(dry)
+                if (work / "back.wav").is_file():
+                    backing = work / "back.wav"
+            elif not (dry.is_file() and backing.is_file()):
+                if paid_split:
+                    vocals, bed, _ = paid_split
+                else:
+                    vocals, bed = stems / "guide.wav", stems / "back.wav"
+                    with lock_directory(stems):
+                        if not (vocals.is_file() and bed.is_file()) and not clip_full_stems(full_stems, stems, origin, stop, total):
+                            with tempfile.TemporaryDirectory(dir=stems) as tmp:
+                                clip = Path(tmp) / "clip.wav"
+                                ffmpeg(["-ss", origin, "-i", source, "-t", stop-origin, "-ar", 44100, "-ac", 2, clip])
+                                print("正在进行云端分轨", file=sys.stderr, flush=True)
+                                report_progress("separating")
+                                from separation import separate
+                                separate(clip, vocals, bed)
+                                stem_request = True
+                if not backing.is_file():
+                    report_progress("preparing_backing")
+                    ffmpeg([*trim_input(bed, start-origin), "-t", seconds, "-c:a", "pcm_s24le",
+                            work / "back.pending.wav"])
+                    (work / "back.pending.wav").replace(backing)
+                if not dry.is_file():
+                    if use_dynamic:
+                        reserve_model()
+                        report_progress("tuning", 0, len(selected))
+                        from sung_japanese import sing
+                        print("正在合成 Fish 念词并逐音素调音", file=sys.stderr, flush=True)
+                        pending = work / "sung.pending.wav"
+                        audit = sing(BASE, vocals, origin, selected, start, seconds, pending,
+                                     readings=readings, language=language, progress=report_progress,
+                                     voice_id=voice_id, score_cues=score_cues, resume_source=source_key)
+                        check_length(pending, seconds, .03)
+                        atomic_report(work / "alignment.json", audit)
+                        pending.replace(dry)
+                    else:
+                        report_progress("converting")
+                        import freevc
+                        freevc.CACHE = BASE / "cache"
+                        freevc.convert_on_cpu(vocals, ref, dry)
+                        conversion_request = True
+            if use_dynamic and dry.is_file() and (work / "alignment.json").is_file():
+                from line_resume import clear
+                clear(work)
+            report_progress("mixing")
+            result.parent.mkdir(parents=True, exist_ok=True)
+            if use_score:
+                from dynamics_marks import recipe_lines
+                guide_source = recipe / "guide.wav"
+                offset = start - preset.get("guide_start", preset["start"])
+                score_rows = recipe_lines(preset, get_lines())
+                selected, readings = prepare_lines(source_key, score_rows, not args.lyrics)
+            else:
+                guide_source = paid_split[0] if paid_split else stems / "guide.wav"
+                offset = start-origin
+                if not guide_source.is_file() and (work / "guide.wav").is_file():
+                    guide_source = work / "guide.wav"
+            vocal, bed, measure = prepare_mix(work, guide_source, offset, dry, backing, start, seconds,
+                                              selected, readings, auto, language, reserve_model)
+            with tempfile.TemporaryDirectory(dir=result.parent) as tmp:
+                tmp = Path(tmp)
+                if auto:
+                    # Match the reference level after matching variations in diction.
+                    # Both tracks share the same gain; the trim changes their balance.
+                    correction = measure["diction"]["residual_level_db"]
+                    master = max(-18., min(18., correction or 0.))
+                    # Do a common pre-attenuation for extreme positive manual trims.
+                    master -= max(0., master+args.backing_trim_db-24.)
+                    mix(vocal, bed, tmp / "mix.wav", master, backing_gain_db=master+args.backing_trim_db)
+                else:
+                    master = vocal_gain(vocal)
+                    mix(vocal, bed, tmp / "mix.wav", master, backing_gain_db=args.backing_db)
+                measure.update(mode="auto" if auto else "fixed", master_db=master,
+                               backing_trim_db=args.backing_trim_db, fixed_backing_db=args.backing_db)
+                report_progress("encoding")
+                measure.update(encode_mix(tmp / "mix.wav", tmp / "mix.mp3", seconds))
+                check_length(tmp / "mix.mp3", seconds, .12)
+                (tmp / "mix.mp3").replace(result)
+                atomic_report(receipt, measure)
+        report_progress("verifying")
+        actual = check_length(result, seconds, .12)
+        current_job = os.environ.get(JOB_ENV, "")
+        title = saved_title(display_title_path(BASE, current_job)) if re.fullmatch(r"[a-f0-9]{24}", current_job) else ""
+        if not title and song:
+            title = saved_title(BASE / "downloads" / song / "title.txt")
+        title = title or tagged_title(source) or ("网易云歌曲 " + song if song else source.stem)
+        voice = "FreeVC" if args.method == "freevc" else next(
+            (v["name"] for v in voice_catalog() if v["id"] == voice_id), "Fish " + voice_id[:8])
+        settings = dict(version=MIX_VERSION, export=export_version, sourceSha256=source_key,
+                        start=start, seconds=seconds, method=args.method, voiceId=voice_id, vocalRecipe=voice_key,
+                        backingDb=args.backing_db, backingTrimDb=args.backing_trim_db, cacheId=result.stem)
+        if paid_split:
+            settings["sourceStems"] = paid_split[2]
+        filename = label(title, 120) + " - " + label(voice, 48) + "翻唱.mp3"
+        if not archived:
+            archive(BASE, "ordinary", identity, title, voice, start, seconds, {"mix": (result, filename)}, settings=settings)
+    print(json.dumps(dict(route=route, fish_voice_id=voice_id, seconds=round(actual, 3), start=start, backing_db=args.backing_db,
+                          finished_cache_hit=reused, separation_submitted=stem_request,
+                          source_stems=paid_split[2] if paid_split else None,
+                          conversion_step_ran=conversion_request, alignment=audit,
+                          mix=json.loads(receipt.read_text()) if receipt.is_file() else {},
+                          elapsed_s=round(time.monotonic()-started, 2))))
+    print("MEDIA:" + str(result))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="用指定的 Fish 音色生成翻唱 MP3，未指定时使用配置的默认音色")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--song")
+    src.add_argument("--audio", type=Path)
+    parser.add_argument("--method", choices=["fish","freevc"], default="fish")
+    parser.add_argument("--voice", help="Fish 音色别名、模型 ID 或模型链接，未指定时使用配置的默认音色")
+    parser.add_argument("--lyrics", type=Path, help="已上传的 UTF-8 原文 LRC 歌词")
+    parser.add_argument("--start", type=float)
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--seconds", type=float)
+    length.add_argument("--full", action="store_true")
+    backing = parser.add_mutually_exclusive_group()
+    backing.add_argument("--backing-db", type=float, help="手动指定伴奏固定增益（dB）")
+    backing.add_argument("--backing-trim-db", type=float, default=0., help="在自动配平基础上微调伴奏（dB）")
+    args = parser.parse_args()
+    try:
+        protect_gateway()
+        make_cover(args)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
