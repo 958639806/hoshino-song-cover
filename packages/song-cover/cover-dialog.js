@@ -1,3 +1,5 @@
+import { hasUnavailableQqVoiceTranscript } from "./qq-completion.js";
+
 // Both plugins use the same conversation state, including when the gateway
 // loads the two packages in separate module registries.
 const state = process[Symbol.for("openclaw.hoshino.cover-dialog.v2")] ??= {
@@ -5,14 +7,20 @@ const state = process[Symbol.for("openclaw.hoshino.cover-dialog.v2")] ??= {
 };
 const lifetime = 30 * 60_000;
 const optionNames = ["song", "audio", "lyrics", "voice", "method", "start", "seconds", "full", "backingDb", "backingTrimDb", "louder"];
-const guidance = "根据当前点歌人表达的意思和上下文判断是否要制作。讨论、问价、引用示例和否定不提交。明确点歌时调用翻唱工具，只填写已知的曲目、普通或付费模式、范围与音色。用户只补充一个字段也要调用工具接续之前的点歌。普通用 hoshino_song_cover，付费用 hoshino_paid_song_cover，模式还未知时用普通工具暂存点歌。字段齐全直接受理，缺歌曲或模式时只问一项。取消待定点歌时调用 action=cancel。";
+const guidance = [
+  "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。分辨当前点歌人自己的请求、引用或转发的内容、聊天、询价、假设、否定和延后。只有当前点歌人明确要求制作时才调用下单工具。其他人的发言和旧任务不能替当前点歌人选择歌曲、模式或范围。",
+  "保留原语种歌名和音色名。QQ 语音转写是点歌人说的话。只有用户明确要翻唱某个音乐附件时，才把该附件作为 audio。转写听不清歌曲或模式时，只问听不清的那一项，尤其不能猜测付费选择。",
+  "点歌人补充一项时在自己的待定点歌上继续。普通是 hoshino_song_cover 的 mode=\"ordinary\"，付费是 hoshino_paid_song_cover 的 mode=\"paid\"；付费必须是点歌人明确作出的选择。模式尚未知时用普通工具暂存，模式字段留空。字段齐全直接受理，缺歌或模式只问所缺项。取消待定点歌时只传 action=\"cancel\"。",
+  "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。歌名、歌曲 ID（字符串）或网易云链接放在 song。试听 45 秒传 seconds:45，整曲传 full:true。音色用 voice 单独传。示例 {\"action\":\"order\",\"mode\":\"ordinary\",\"song\":\"歌名\",\"seconds\":45}。参数校验失败时，按 schema 修正本轮调用并读回执。",
+  "按翻唱工具的实际回执回复。若工具无法核验点歌来源，告诉点歌人这次未能受理。翻唱只通过翻唱工具提交，别改服务文件、直接调用后台脚本或改用其他方式交付。",
+].join("\n");
 
 function identity(ctx) {
   const r = ctx?.requester;
   if (r?.channel !== "qqbot" || [ctx?.trigger, r.trigger].some(t => t != null && t !== "user") ||
       (!r.trigger && !ctx.trigger && !r.sourceMessageId) || typeof r.senderId !== "string" || !r.senderId ||
       !r.accountId || !ctx.sessionKey) return undefined;
-  return JSON.stringify([ctx.sessionKey, r.accountId, r.senderId.toLowerCase()]);
+  return JSON.stringify([r.sourceSessionKey || ctx.sessionKey, r.accountId, r.senderId.toLowerCase()]);
 }
 function read(map, key) {
   const item = map.get(key);
@@ -65,6 +73,9 @@ export function coverPrompt(ctx) {
 export function prepareCover(snapshot, fields, engine) {
   const actor = identity(snapshot), sourceId = recentSource(snapshot);
   if (!actor || !sourceId) throw new Error("翻唱缺少可核验的本轮 QQ 请求。");
+  if (hasUnavailableQqVoiceTranscript(snapshot)) {
+    return {kind:"missing", text:"这条语音没有转写成功。请重发语音，或用文字告诉我你想怎么翻唱。"};
+  }
   const source = JSON.stringify([actor, sourceId]);
   const receipt = read(state.receipts, source);
   if (receipt) {

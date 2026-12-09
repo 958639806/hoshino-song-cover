@@ -13,7 +13,20 @@ const ctx = (msg, person="owner", extras={})=>({
 const shim=(s)=>({url:"data:text/javascript,"+encodeURIComponent(s),shortCircuit:true});
 registerHooks({resolve(s,c,next){
   if(s==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
-  if(s==="./qq-completion.js")return shim("export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(a,f)=>{a.received=f};export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}};export const deliverQqCover=async(a,r,x,c,p)=>globalThis.fishTestSend(x,c,p);export const deliverQqCoverFailure=async(a,r,text,c)=>globalThis.fishTestSend({fileName:text},c,'text');export const sendQqCoverUpdate=async(a,r,c)=>{let text=await c(); if(text) globalThis.fishTestNotices.push([r,text]);};");
+  if(s==="./qq-completion.js")return shim(`export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;
+    export const hasUnavailableQqVoiceTranscript=()=>false;
+    export const registerQqCoverOrigins=(a,f)=>{a.received=f};
+    export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}}
+    export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value);
+    export function takeQqCoverInvocation(calls,id,context) {
+      const value=calls.get(id);
+      if (value?.snapshot.sessionKey!==context.sessionKey) return;
+      calls.delete(id);
+      return value;
+    }
+    export const deliverQqCover=async(a,r,x,c,p)=>globalThis.fishTestSend(x,c,p);
+    export const deliverQqCoverFailure=async(a,r,text,c)=>globalThis.fishTestSend({fileName:text},c,'text');
+    export const sendQqCoverUpdate=async(a,r,c)=>{let text=await c(); if(text) globalThis.fishTestNotices.push([r,text]);};`);
   return next(s,c);
 }});
 const ops=[],outbound=[],callbacks={};

@@ -14,13 +14,14 @@ registerHooks({resolve(specifier,ctx,next) {
   return {url:"data:text/javascript,"+encodeURIComponent(stub),shortCircuit:true};
 }});
 const paid = (await import("../../packages/song-cover-paid/index.js")).default;
+const ordinary = (await import("../../packages/song-cover/index.js")).default;
 function host(plugin) {
   const hooks = {};
   const api = {
     on:(name,callback)=>{hooks[name]=callback},
     registerService(){},
     registerTool(factory, {name}) {
-      assert.equal(name,"hoshino_paid_song_cover");
+      assert.equal(name,plugin.id.replaceAll("-","_"));
       this.createTool=factory;
     },
     runtime:{channel:{outbound:{loadAdapter:async()=>null}}},
@@ -142,4 +143,65 @@ test("a 12.3 QQ group order stays with the admitted member and group",async t=>{
   assert.equal(ops[0].payload.route.replyToId,messageId);
   assert.equal(ops[0].payload.route.senderId,senderId);
   assert.equal(ops[0].payload.route.to,to);
+});
+
+test("a native QQ voice with unavailable transcription cannot advance an order", async t => {
+  const {ops,jobId}=mockWorker(t,op=>op==="submit"?{reply:{state:"queued",jobId:"f".repeat(24)}}:undefined);
+  const senderId="b".repeat(32), sessionKey="agent:main:main", to="qqbot:c2c:"+senderId;
+  const marker="[Voice message] [Voice message - transcription unavailable]";
+  const envelope="[qqbot Test Thu 2026-12-10 04:18:08 GMT+8] Test: ";
+  for (const [plugin,mode] of [[ordinary,"ordinary"],[paid,"paid"]]) {
+    const p=host(plugin), accountId="voice-"+mode, toolName=plugin.id.replaceAll("-","_");
+    const receipt=(id,content,mediaSource=id,includeAudio=true)=>{
+      const media=includeAudio?[{url:"https://example.invalid/voice.silk",contentType:"audio/silk",messageId:mediaSource}]:[];
+      p.hooks.message_received({messageId:id,senderId,content,media,timestamp:Date.now(),metadata:{originatingTo:to}},
+        {accountId,sessionKey,channelId:"qqbot",conversationId:to});
+    };
+    const call=async (id,args,explicit=false)=>{
+      const runId="native-voice-"+mode+"-"+id;
+      const stamp="channel-user:v1:"+createHash("sha256").update(JSON.stringify(["qqbot",accountId,to,id])).digest("hex");
+      if (!explicit) p.hooks.before_prompt_build({currentUserMessageId:stamp},
+        {sessionKey,runId,channel:"qqbot",senderId,accountId,trigger:"user"});
+      const requester={channel:"qqbot",senderId,accountId,senderIsOwner:true,trigger:"user",
+        ...(explicit?{sourceMessageId:id}:{})};
+      const callId="call-"+id;
+      const pre=p.hooks.before_tool_call({toolName,params:args,toolCallId:callId},{sessionKey,runId,requester,trigger:"user"});
+      if(pre?.block) throw Error(pre.blockReason);
+      return p.api.createTool({agentId:"main",sessionKey,runId,requesterSenderId:senderId,
+        agentAccountId:accountId,deliveryContext:{channel:"qqbot",accountId,to}}).execute(callId,args);
+    };
+    const before=ops.filter(x=>x.op==="submit").length;
+    const order={song:"11002",mode,seconds:45};
+    receipt("draft","帮我翻唱这首歌",undefined,false);
+    assert.equal((await call("draft",{song:"11003"})).details.state,"missing");
+    for (const explicit of [false,true]) {
+      const id=explicit?"missing-with-id":"missing-with-binding";
+      receipt(id,envelope+marker);
+      const result=await call(id,order,explicit);
+      assert.equal(result.details.state,"missing");
+      assert.match(result.content[0].text,/语音没有转写成功/u);
+      const status=mode==="ordinary"?{jobId}:{action:"status"};
+      await call(id,status,explicit);
+      assert.equal(ops.at(-1).op,"status");
+    }
+    assert.equal(ops.filter(x=>x.op==="submit").length,before);
+    receipt("permitted-follow-up","选 "+mode,undefined,false);
+    await call("permitted-follow-up",{mode});
+    const accepted=ops.find(x=>x.op==="submit" && x.payload.route.replyToId==="permitted-follow-up" &&
+      x.payload.route.accountId===accountId);
+    assert.ok(accepted);
+    assert.equal(accepted.payload.song ?? accepted.payload.argv.find(arg=>arg.startsWith("--song=")).slice(7),"11003");
+    for (const [id,content,mediaSource,includeAudio] of [
+      ["positive-voice",envelope+"[Voice message] Sing song 11002, please."],
+      ["text-and-audio","普通翻唱 11002\n"+marker],
+      ["typed-marker",marker],
+      ["unproven-media",envelope+marker,"another-source"],
+      ["typed-envelope",envelope+marker,undefined,false],
+    ]) {
+      receipt(id,content,mediaSource,includeAudio);
+      await call(id,{action:"new",...order});
+      assert.ok(ops.find(x=>x.op==="submit" && x.payload.route.replyToId===id &&
+        x.payload.route.accountId===accountId),id);
+    }
+  }
 });

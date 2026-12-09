@@ -13,7 +13,8 @@ const guardKey = Symbol.for("openclaw.qqGroupOwnerGuard");
 const keyFor = (account, message) => JSON.stringify([account, message]);
 const isId = value => typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\s\x00-\x1f]/u.test(value);
 const hexId = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
-const sameId = (a, b) => a === b || (hexId.test(a) && hexId.test(b) && a.toLowerCase() === b.toLowerCase());
+export const sameId = (a, b) => a === b || (typeof a === "string" && typeof b === "string" &&
+  hexId.test(a) && hexId.test(b) && a.toLowerCase() === b.toLowerCase());
 const recentReceipt = timestamp => Number.isSafeInteger(timestamp) && Date.now() >= timestamp && Date.now() - timestamp < receiptLifetime;
 // Leave a small transit margin on the platform's 60-minute C2C / 5-minute group reply limits.
 export function replyDeadline(route) {
@@ -43,8 +44,18 @@ function validRoute(r) {
     return !!group && sameId(group[1], peer);
   }
   if (!hexId.test(peer) || !sameId(r.senderId, peer)) return false;
-  const direct = /^agent:main:qqbot:(?:[^:]+:)?(?:direct|c2c):([^:]+)$/i.exec(r.sessionKey);
-  return r.sessionKey === "agent:main:main" || (!!direct && sameId(direct[1], peer));
+  return directSession(r.sessionKey,r);
+}
+
+function directSession(sessionKey, origin) {
+  if (sessionKey === "agent:main:main") return true;
+  const direct = /^agent:main:qqbot:(?:([^:]+):)?(?:direct|c2c):([^:]+)$/iu.exec(sessionKey);
+  return !!direct && (!direct[1] || direct[1] === origin.accountId) && sameId(direct[2], origin.senderId);
+}
+
+function sameSession(sessionKey, origin) {
+  if (sessionKey === origin.sessionKey) return true;
+  return origin.to.startsWith("qqbot:c2c:") && directSession(sessionKey,origin) && directSession(origin.sessionKey,origin);
 }
 
 async function bindDelivery(api, route) {
@@ -69,14 +80,17 @@ export async function sendQqCoverUpdate(api, route, claimText) {
 const bridge=process[Symbol.for("openclaw.hoshino-song-cover.qq-source-turns.v2")] ??= {
   admissions:new Map(), runs:new Map(), assets:new Map(),
 };
+const directRuns=process[Symbol.for("openclaw.hoshino-song-cover.qq-direct-runs.v1")] ??= new Map();
+const directRunKey=(account,sender,runId)=>JSON.stringify([account,sender.toLowerCase(),runId]);
 function remember(map,key,value) {
   map.delete(key);
   if (map.size>=2048) map.delete(map.keys().next().value);
   map.set(key,value);
 }
-function rememberRun(runKey, receiptKey) {
-  const prior=bridge.runs.get(runKey);
-  remember(bridge.runs,runKey,prior!==undefined && prior!==receiptKey ? null : receiptKey);
+function rememberRun(runKey, receiptKey, map=bridge.runs, proof) {
+  const prior=map.get(runKey);
+  const priorKey=typeof prior==="object" && prior ? prior.receiptKey : prior;
+  remember(map,runKey,priorKey!==undefined && priorKey!==receiptKey ? null : proof ?? prior ?? receiptKey);
 }
 function verifiedOrigin(key) {
   const origin=origins.get(key);
@@ -84,27 +98,44 @@ function verifiedOrigin(key) {
 }
 function promptActor(ctx,origin) {
   return origin && (!ctx.senderId || sameId(ctx.senderId,origin.senderId)) &&
-    (!ctx.accountId || ctx.accountId===origin.accountId) && ctx.sessionKey===origin.sessionKey &&
+    (!ctx.accountId || ctx.accountId===origin.accountId) && sameSession(ctx.sessionKey,origin) &&
     [ctx.channel,ctx.messageProvider].every(c=>!c || c==="qqbot") &&
     (!ctx.trigger || ctx.trigger==="user");
 }
 export function bindQqCoverPrompt(event,ctx) {
-  if (!isId(ctx.runId) || !isId(ctx.sessionKey) || typeof event.currentUserMessageId!=="string") return;
-  const receiptKey=bridge.admissions.get(event.currentUserMessageId), origin=verifiedOrigin(receiptKey);
-  if (!promptActor(ctx,origin)) return;
-  const runKey=keyFor(ctx.sessionKey,ctx.runId);
-  rememberRun(runKey,receiptKey);
-  if (bridge.runs.get(runKey)!==receiptKey) return;
-  return {channel:"qqbot",trigger:"user",accountId:origin.accountId,senderId:origin.senderId,sourceMessageId:origin.replyToId};
+  if (!isId(ctx.runId) || !isId(ctx.sessionKey)) return;
+  function bind(id, rawMessageId, current) {
+    const receiptKey=bridge.admissions.get(id), origin=verifiedOrigin(receiptKey);
+    if (!promptActor(ctx,origin) || (rawMessageId && rawMessageId!==origin.replyToId)) return;
+    const runKey=keyFor(ctx.sessionKey,ctx.runId);
+    const proof=current && {receiptKey,sessionId:ctx.sessionId,current};
+    rememberRun(runKey,receiptKey,bridge.runs,proof);
+    if (bridge.runs.get(runKey)===null) return;
+    if (origin.to.startsWith("qqbot:c2c:")) {
+      rememberRun(directRunKey(origin.accountId,origin.senderId,ctx.runId),receiptKey,directRuns,proof);
+      if (rawMessageId) rememberRun(directRunKey(origin.accountId,origin.senderId,rawMessageId),receiptKey,directRuns,proof);
+    }
+    return {channel:"qqbot",trigger:"user",accountId:origin.accountId,senderId:origin.senderId,
+      sourceMessageId:origin.replyToId,sourceSessionKey:origin.sessionKey};
+  }
+  if (!ctx.siteObserveQQCoverCommit) return bind(event.currentUserMessageId);
+  // The embedded harness can build the prompt before the transcript append.
+  // This host observer is scoped to the original recorder of this run.
+  let committed;
+  ctx.siteObserveQQCoverCommit((id,rawMessageId,current)=>{ committed=bind(id,rawMessageId,current); });
+  return committed;
 }
 export function resolveQqCoverRequester(ctx,runId) {
   const r=ctx.requester;
   if (!r || r.channel!=="qqbot" || !isId(r.accountId) || !isId(r.senderId) ||
       !isId(runId) || !isId(ctx.sessionKey) || [ctx.trigger,r.trigger].some(t=>t!=null && t!=="user")) return;
-  const bound=bridge.runs.get(keyFor(ctx.sessionKey,runId));
-  if (bound===null) return;
+  const exact=bridge.runs.get(keyFor(ctx.sessionKey,runId));
+  const binding=exact===undefined ? directRuns.get(directRunKey(r.accountId,r.senderId,runId)) : exact;
+  if (binding===null) return;
+  if (typeof binding==="object" && (!binding.current() || (ctx.sessionId && ctx.sessionId!==binding.sessionId))) return;
+  const bound=typeof binding==="object" ? binding.receiptKey : binding;
   const origin=verifiedOrigin(bound);
-  if (bound!==undefined && (!origin || origin.sessionKey!==ctx.sessionKey || origin.accountId!==r.accountId ||
+  if (bound!==undefined && (!origin || !sameSession(ctx.sessionKey,origin) || origin.accountId!==r.accountId ||
       !sameId(origin.senderId,r.senderId))) return;
   if (r.sourceMessageId && !origin) return r;
   if (!origin) return;
@@ -121,9 +152,30 @@ export function resolveQqCoverRequester(ctx,runId) {
     } catch { return; }
   }
   const actual=bridge.assets.get(bound) ?? [];
-  return {...r,trigger:"user",sourceMessageId:r.sourceMessageId || origin.replyToId,
+  return {...r,trigger:"user",sourceMessageId:r.sourceMessageId || origin.replyToId,sourceSessionKey:origin.sessionKey,
     readAssets:Array.isArray(r.readAssets) ? r.readAssets.filter(path=>actual.includes(path)) : actual};
 }
+
+export function hasUnavailableQqVoiceTranscript({requester,rawSourceId,sessionKey}) {
+  if (requester?.channel !== "qqbot" || !rawSourceId) return false;
+  const origin = verifiedOrigin(keyFor(requester.accountId,rawSourceId));
+  return Boolean(origin?.voiceTranscriptUnavailable && sameSession(sessionKey,origin) &&
+    sameId(requester.senderId,origin.senderId));
+}
+
+function unavailableVoiceTranscript(event, sourceId) {
+  // For QQ voice-only input the hook falls back to the rendered QQ envelope
+  // because RawBody and BodyForCommands are empty. Require exact media provenance.
+  if (typeof event.content !== "string") return false;
+  const envelope = /^\[qqbot(?: [^\]\r\n]*)?\] (?:(?:\(sender\)|[^\[\]\r\n]+): )?([^\r\n]+)$/u.exec(event.content.trim());
+  if (!envelope || !/^\[Voice message(?: \((?:\d+s|\d+:\d{2})\))?\] \[Voice message - transcription (?:unavailable|failed)\]$/u.test(envelope[1])) return false;
+  const media = event.media ?? event.originalMedia;
+  if (!Array.isArray(media) || media.length !== 1) return false;
+  const [audio] = media;
+  return audio?.messageId === sourceId && typeof audio.contentType === "string" &&
+    audio.contentType.startsWith("audio/") && audio.transcribed !== true;
+}
+
 function indexAdmission(record,key,event) {
   const digest=createHash("sha256").update(JSON.stringify(["qqbot",record.accountId.toLowerCase(),record.to,record.replyToId])).digest("hex");
   remember(bridge.admissions,"channel-user:v1:"+digest,key);
@@ -137,15 +189,17 @@ export function registerQqCoverOrigins(api) {
     const record = {
       accountId: ctx.accountId, senderId: e.senderId, sessionKey: ctx.sessionKey,
       to: ctx.conversationId, replyToId: e.messageId, receivedAt: e.timestamp,
+      voiceTranscriptUnavailable:unavailableVoiceTranscript(e,e.messageId),
     };
     if (!validRoute(record) || e.metadata?.originatingTo !== record.to ||
         (e.sessionKey && e.sessionKey !== record.sessionKey)) return;
     const key = keyFor(record.accountId, record.replyToId);
     const prior = origins.get(key);
     if (prior) {
-      if (prior.to !== record.to || prior.senderId !== record.senderId || prior.sessionKey !== record.sessionKey) {
+      if (prior.to !== record.to || !sameId(prior.senderId,record.senderId) || !sameSession(record.sessionKey,prior)) {
         prior.conflict = true;
       }
+      prior.voiceTranscriptUnavailable ||= record.voiceTranscriptUnavailable;
       if (!prior.conflict) indexAdmission(prior,key,e);
       return;
     }
@@ -159,13 +213,49 @@ export function registerQqCoverOrigins(api) {
   });
 }
 
-export function captureQqCompletionRoute(toolContext, snapshot) {
+export function matchesQqCoverInvocation(toolContext, snapshot) {
   const r = snapshot?.requester;
   if (!r || r.trigger !== "user" || r.channel !== "qqbot" || !isId(r.senderId) ||
-      !isId(r.accountId) || !isId(r.sourceMessageId) || !isId(snapshot.runId) ||
-      toolContext?.sessionKey !== snapshot.sessionKey || (toolContext.runId && toolContext.runId!==snapshot.runId)) return null;
+      !isId(r.accountId) || !isId(r.sourceMessageId) || !isId(snapshot.runId) || !toolContext?.sessionKey) return false;
   if ((toolContext.requesterSenderId && !sameId(toolContext.requesterSenderId, r.senderId)) ||
-      (toolContext.agentAccountId && toolContext.agentAccountId !== r.accountId)) return null;
+      (toolContext.agentAccountId && toolContext.agentAccountId !== r.accountId) ||
+      (snapshot.sessionId && toolContext.sessionId && toolContext.sessionId!==snapshot.sessionId)) return false;
+  const executionRun = toolContext.runId;
+  if (toolContext.sessionKey===snapshot.sessionKey && (!executionRun || executionRun===snapshot.runId)) return true;
+  const origin = verifiedOrigin(keyFor(r.accountId,r.sourceMessageId));
+  if (!origin?.to.startsWith("qqbot:c2c:") || !sameSession(snapshot.sessionKey,origin) ||
+      !sameSession(toolContext.sessionKey,origin) || r.sourceSessionKey!==origin.sessionKey ||
+      toolContext.agentAccountId!==origin.accountId || !sameId(toolContext.requesterSenderId,origin.senderId) ||
+      !isId(executionRun)) return false;
+  const proof=directRuns.get(directRunKey(r.accountId,r.senderId,executionRun));
+  return !!proof && proof.receiptKey===keyFor(r.accountId,r.sourceMessageId) && proof.current();
+}
+
+export function storeQqCoverInvocation(calls, id, value) {
+  const prior=calls.get(id);
+  if (prior===null) return;
+  calls.delete(id);
+  if (calls.size>=1024) calls.delete(calls.keys().next().value);
+  const first=prior?.snapshot, second=value.snapshot;
+  const a=first?.requester, b=second.requester;
+  const consistent=!first || (a.sourceMessageId===b.sourceMessageId &&
+    a.accountId===b.accountId && sameId(a.senderId,b.senderId) &&
+    (first.sessionKey===second.sessionKey && first.runId===second.runId ||
+      matchesQqCoverInvocation({sessionKey:second.sessionKey,sessionId:second.sessionId,runId:second.runId,
+        agentAccountId:b.accountId,requesterSenderId:b.senderId},first)));
+  calls.set(id,consistent ? value : null);
+}
+
+export function takeQqCoverInvocation(calls, id, toolContext) {
+  const value=calls.get(id);
+  if (!value || !matchesQqCoverInvocation(toolContext,value.snapshot)) return;
+  calls.delete(id);
+  return value;
+}
+
+export function captureQqCompletionRoute(toolContext, snapshot) {
+  if (!matchesQqCoverInvocation(toolContext,snapshot)) return null;
+  const r = snapshot.requester;
   let origin = origins.get(keyFor(r.accountId, r.sourceMessageId));
   if (origin?.conflict) return null;
   if (/:qqbot:(?:[^:]+:)?group:/i.test(snapshot.sessionKey)) {
@@ -180,7 +270,9 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
       } catch { return null; }
     }
   }
-  if (!validRoute(origin) || !recentReceipt(origin.receivedAt) || origin.accountId !== r.accountId || origin.sessionKey !== snapshot.sessionKey ||
+  if (!validRoute(origin) || !recentReceipt(origin.receivedAt) || origin.accountId !== r.accountId ||
+      (origin.sessionKey !== snapshot.sessionKey &&
+        (r.sourceSessionKey !== origin.sessionKey || !sameSession(snapshot.sessionKey,origin))) ||
       !sameId(origin.senderId, r.senderId) || (r.target && !sameTarget(r.target, origin.to))) return null;
   const delivery = toolContext.deliveryContext;
   if ((delivery?.channel && delivery.channel !== "qqbot") ||

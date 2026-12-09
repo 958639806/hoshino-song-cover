@@ -7,7 +7,8 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
-  deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate } from "./qq-completion.js";
+  deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
+  storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce } from "./cover-dialog.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
@@ -46,6 +47,18 @@ const parameters = {
     backingDb: { type: "number", minimum: -24, maximum: 24, description: "用户明确要求固定伴奏增益时使用，单位 dB" }
   }
 };
+
+function validateOrderFields(args) {
+  const properties = parameters.properties;
+  const invalid = Object.entries(args).find(([name, value]) => {
+    if (!Object.hasOwn(properties, name)) return true;
+    const rule = properties[name];
+    if (typeof value !== rule.type || (rule.enum && !rule.enum.includes(value))) return true;
+    if (typeof value !== "number") return false;
+    return !Number.isFinite(value) || value < rule.minimum || value > rule.maximum || value <= rule.exclusiveMinimum;
+  });
+  if (invalid) throw new Error("翻唱参数无效。请查阅 hoshino_song_cover 的参数说明。普通模式用 ordinary，歌名或歌曲 ID 用 song，试听秒数用数值 seconds。");
+}
 
 function workerArguments(args) {
   if (Boolean(args.song) === Boolean(args.audio)) throw new Error("请选择一首网易云歌曲或一个音频附件。");
@@ -101,7 +114,6 @@ function render(api, args, signal) {
   });
 }
 
-const bindingKey = (session, id) => JSON.stringify([session, id]);
 // Gateway hooks and the active model can load separate copies of this plugin.
 // Only trusted host hooks populate these short-lived, one-use call bindings.
 const sharedKey = Symbol.for("openclaw.hoshino-song-cover.group-bindings.v1");
@@ -321,16 +333,6 @@ function hashParts(...parts) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function retain(map, key, data, limit) {
-  const now = Date.now();
-  for (const [oldKey, item] of map) {
-    if (now - item.at < lifetimeMs && map.size < limit) break;
-    map.delete(oldKey);
-  }
-  map.delete(key);
-  map.set(key, { at: now, ...data });
-}
-
 function qqTrigger(ctx) {
   const r = ctx.requester;
   const triggers = [r?.trigger,ctx.trigger].filter(t=>t != null);
@@ -363,12 +365,12 @@ function registerGroupHooks(api) {
     if ([event.params?.audio,event.params?.lyrics].some(path=>path != null && !requester.readAssets?.includes(path))) {
       return {block:true,blockReason:"请在点歌消息中上传对应音频或歌词附件。"};
     }
-    const snapshot = {sessionKey:ctx.sessionKey,runId,requester:{...structuredClone(requester),trigger:"user"}};
+    const snapshot = {sessionKey:ctx.sessionKey,sessionId:ctx.sessionId,runId,requester:{...structuredClone(requester),trigger:"user"}};
     guard?.registerReadContext?.(snapshot);
-    retain(groupState.calls,bindingKey(ctx.sessionKey,id),{snapshot,args:structuredClone(event.params)},1024);
+    storeQqCoverInvocation(groupState.calls,id,{snapshot,args:structuredClone(event.params),at:Date.now()});
   });
   api.on("after_tool_call",(event,ctx) => {
-    if (isCoverCall(event.toolName)) groupState.calls.delete(bindingKey(ctx.sessionKey,event.toolCallId || ctx.toolCallId));
+    if (isCoverCall(event.toolName)) groupState.calls.delete(event.toolCallId || ctx.toolCallId);
   });
 }
 
@@ -385,14 +387,13 @@ export default definePluginEntry({
       return {
         name: toolName, label: "生成翻唱", description, parameters,
         async execute(id, args, signal) {
-          const key = bindingKey(toolContext.sessionKey, id);
-          const binding = groupState.calls.get(key);
-          groupState.calls.delete(key);
-          if ((binding || groupSession.test(toolContext.sessionKey) || toolContext.messageChannel === "qqbot" || toolContext.deliveryContext?.channel === "qqbot") &&
-              (!binding || Date.now() - binding.at >= lifetimeMs || !isDeepStrictEqual(args,binding.args) ||
-              (toolContext.requesterSenderId && toolContext.requesterSenderId !== binding.snapshot.requester.senderId))) {
+          const qqCall = groupState.calls.has(id);
+          const binding = takeQqCoverInvocation(groupState.calls,id,toolContext);
+          if ((qqCall || groupSession.test(toolContext.sessionKey) || toolContext.messageChannel === "qqbot" || toolContext.deliveryContext?.channel === "qqbot") &&
+              (!binding || Date.now() - binding.at >= lifetimeMs || !isDeepStrictEqual(args,binding.args))) {
             throw new Error("QQ 翻唱调用未绑定到本次请求。");
           }
+          validateOrderFields(args);
           if (args.listVoices !== undefined) {
             if (args.listVoices !== true || Object.keys(args).length !== 1) throw new Error("查看翻唱音色时只传 listVoices: true。");
             const catalog = await jobCommand(api, "list-voices", {});
@@ -406,7 +407,8 @@ export default definePluginEntry({
             signal?.throwIfAborted();
             const { snapshot } = binding;
             const { requester } = snapshot;
-            const scope = hashParts(snapshot.sessionKey, requester.accountId || toolContext.agentAccountId || "default", requester.senderId);
+            const scope = hashParts(requester.sourceSessionKey || snapshot.sessionKey,
+              requester.accountId || toolContext.agentAccountId || "default", requester.senderId);
             let job;
             let routeBound = false;
             const route = captureQqCompletionRoute(toolContext, snapshot);

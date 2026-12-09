@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
 import { prepareCover, submitCoverOnce, markCoverChoices } from "./cover-dialog.js";
-import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins, deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate } from "./qq-completion.js";
+import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
+  deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
+  storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 
 const id = "hoshino-paid-song-cover";
 const name = "hoshino_paid_song_cover";
@@ -118,16 +120,16 @@ function hooks(api) {
     if (turn) store(coverTurns,turn,Date.now());
     if (tool!==name) return;
     if (!fromUser || !call) return {block:true,blockReason:"此次付费翻唱工具调用缺少当前 QQ 用户消息的身份与来源。"};
-    const snapshot={sessionKey:ctx.sessionKey,runId:run,requester:{...structuredClone(r),trigger:"user"}};
+    const snapshot={sessionKey:ctx.sessionKey,sessionId:ctx.sessionId,runId:run,requester:{...structuredClone(r),trigger:"user"}};
     const guard=globalThis[groupGuard] || process[groupGuard];
     if (/:qqbot:(?:[^:]+:)?group:/iu.test(ctx.sessionKey) &&
         (!guard?.active || !guard.registerReadContext || !guard.registerGeneratedAsset))
       return {block:true,blockReason:"付费翻唱暂未取得本群的音频附件授权。"};
     guard?.registerReadContext?.(snapshot);
-    store(calls,hash(ctx.sessionKey,call),{snapshot,args:structuredClone(args),at:Date.now()});
+    storeQqCoverInvocation(calls,call,{snapshot,args:structuredClone(args),at:Date.now()});
   });
   api.on("after_tool_call",(event,ctx)=>{
-    if (event.toolName?.endsWith(name)) calls.delete(hash(ctx.sessionKey,event.toolCallId || ctx.toolCallId));
+    if (event.toolName?.endsWith(name)) calls.delete(event.toolCallId || ctx.toolCallId);
     const run=ctx.runId || event.runId, call=event.toolCallId || ctx.toolCallId;
     if (!ctx.sessionKey || !run) return;
     const key=hash(ctx.sessionKey,run), started=finalReplies.get(key);
@@ -309,8 +311,7 @@ const configSchema={type:"object",additionalProperties:false,properties:{allowed
 function createPaidCoverTool(api, toolContext) {
   if (toolContext.agentId!=="main" || toolContext.sandboxed) return null;
   return {name,label:"付费翻唱",description,parameters:schema,async execute(callId,args,signal){
-    const key=hash(toolContext.sessionKey,callId), bound=calls.get(key);
-    calls.delete(key);
+    const bound=takeQqCoverInvocation(calls,callId,toolContext);
     if (!bound || Date.now()-bound.at>30*60000 || !isDeepStrictEqual(args,bound.args))
       throw new Error("此次调用未绑定当前 QQ 消息和工具参数。");
     const checkCurrent=()=>{signal?.throwIfAborted();toolContext.assertInvocationCurrent?.();};
@@ -320,7 +321,8 @@ function createPaidCoverTool(api, toolContext) {
     if (!route) throw new Error("缺少经核实的 QQ 原消息回传地址，请在点歌会话重试。");
     snapshot.rawSourceId=route.replyToId;
     snapshot.receivedAt=route.receivedAt;
-    const scope=hash(snapshot.sessionKey,r.accountId,r.senderId);
+    const sourceSession=r.sourceSessionKey || snapshot.sessionKey;
+    const scope=hash(sourceSession,r.accountId,r.senderId);
     const textResult=(state,text)=>({content:[{type:"text",text}],details:{state}});
     const action=args.action ?? "order";
     if (["status","queue","collect","voices"].includes(action)) {
@@ -344,7 +346,7 @@ function createPaidCoverTool(api, toolContext) {
     if (!payer(api,r)) return textResult("denied","此 QQ 账号没有使用付费翻唱额度的授权。");
     if (prepared.args.audio && !r.readAssets?.includes(prepared.args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
     const job=await submitCoverOnce(snapshot,prepared,async()=>{
-      const payload={...prepared.args,scope,requestKey:hash(snapshot.sessionKey,r.accountId,r.senderId,route.replyToId),route};
+      const payload={...prepared.args,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route};
       if (payload.song && !/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(payload.song)) {
         payload.title=payload.song;
         delete payload.song;

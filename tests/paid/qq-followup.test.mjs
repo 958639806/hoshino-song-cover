@@ -7,8 +7,10 @@ registerHooks({resolve(specifier,context,next){
   const shim=code=>({url:"data:text/javascript,"+encodeURIComponent(code),shortCircuit:true});
   if (specifier==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if (specifier==="./qq-completion.js") return shim(`
+    export const hasUnavailableQqVoiceTranscript=()=>false;
     export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(api,listener)=>{api.ingress=listener};
     export const captureQqCompletionRoute=()=>null, deliverQqCover=()=>{}, deliverQqCoverFailure=()=>{};
+    export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value), takeQqCoverInvocation=()=>undefined;
     export const sendQqCoverUpdate=async(api,route,claim)=>{const text=await claim(); if(text) api.sent.push(text); return !!text};
   `);
   return next(specifier,context);
