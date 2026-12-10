@@ -1,4 +1,4 @@
-"""Find exact NetEase song titles and aliases for either cover worker."""
+"""Find NetEase tracks for either cover worker and suggest close speech matches."""
 import re
 import time
 import unicodedata
@@ -13,6 +13,18 @@ def normalized(text):
 
 def artist_key(text):
     return "".join(ch for ch in normalized(text) if not ch.isspace())
+
+
+def spoken_title_key(text):
+    return "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch
+                   for ch in normalized(text) if ch.isalnum() or ch == "ー")
+
+
+def mandarin_reading(text):
+    if any(unicodedata.name(ch, "").startswith("CJK UNIFIED IDEOGRAPH-") for ch in text):
+        from pypinyin import Style, lazy_pinyin
+
+        return lazy_pinyin(text, style=Style.TONE3)
 
 
 def catalog_title(song):
@@ -63,13 +75,15 @@ def song_label(track, artists):
 class SongChoicesRequired(ValueError):
     def __init__(self, matches):
         self.song_ids = [match["id"] for match in matches[:4]]
+        self.spoken_candidates = any(match.get("spokenCandidate") is True for match in matches)
         choices = [f"{index}. {match['label']}" for index, match in enumerate(matches[:4], 1)]
-        super().__init__("网易云搜到多个同名结果。\n" + "\n".join(choices))
+        heading = "下面是网易云返回的可能曲目。" if self.spoken_candidates else "网易云搜到多个同名结果。"
+        super().__init__(heading + "\n" + "\n".join(choices))
 
 
-def choose_song(downloads, title, artist=None):
-    matches = lookup_songs(downloads, title, artist=artist)
-    if len(matches) == 1:
+def choose_song(downloads, title, artist=None, *, spoken_candidates=False):
+    matches = lookup_songs(downloads, title, artist=artist, spoken_candidates=spoken_candidates)
+    if len(matches) == 1 and matches[0].get("spokenCandidate") is not True:
         return matches[0]["id"]
     if not matches:
         label = f"{artist}的《{title}》" if artist else f"《{title}》"
@@ -77,7 +91,7 @@ def choose_song(downloads, title, artist=None):
     raise SongChoicesRequired(matches)
 
 
-def lookup_songs(_downloads, title, *, artist=None):
+def lookup_songs(_downloads, title, *, artist=None, spoken_candidates=False):
     if not isinstance(title, str) or not 0 < len(title.strip()) <= 160:
         raise ValueError("请指定单一歌曲名。")
     title = title.strip()
@@ -87,10 +101,14 @@ def lookup_songs(_downloads, title, *, artist=None):
     performer = artist_key(artist) if artist else ""
     terms = f"{title} {artist.strip()}" if performer else title
     matches = {}
+    suggestions = {}
+    written = spoken_title_key(title) if spoken_candidates else ""
+    reading = mandarin_reading(written)
 
     # Stop once ambiguity is established. A partial search cannot establish uniqueness.
     deadline = time.monotonic() + 7
     offset = 0
+    complete = False
     try:
         while (remaining := deadline - time.monotonic()) > .1:
             reply = requests.get("https://music.163.com/api/search/get",
@@ -110,23 +128,40 @@ def lookup_songs(_downloads, title, *, artist=None):
             for track in rows:
                 if not isinstance(track, dict) or not isinstance(track.get("name"), str):
                     continue
-                aliases = track.get("alias", [])
-                labels = [track["name"], *(aliases if isinstance(aliases, list) else [])]
-                if not any(isinstance(label, str) and normalized(label) == name for label in labels):
-                    continue
                 number = str(track.get("id"))
-                if re.fullmatch(r"[1-9][0-9]{0,14}", number):
-                    artists = [a["name"] for a in track.get("artists") or []
-                               if isinstance(a, dict) and isinstance(a.get("name"), str)]
-                    if performer and all(artist_key(value) != performer for value in artists):
-                        continue
-                    matches[number] = {"id": number, "title": track["name"], "artist": "、".join(artists),
-                                       "label": song_label(track, artists)}
+                if not re.fullmatch(r"[1-9][0-9]{0,14}", number):
+                    continue
+                aliases = track.get("alias")
+                labels = [track["name"]]
+                if isinstance(aliases, list):
+                    labels.extend(label for label in aliases if isinstance(label, str))
+                exact = any(normalized(label) == name for label in labels)
+                if not exact and (not written or matches):
+                    continue
+                performers = track.get("artists")
+                artists = [a["name"] for a in performers if isinstance(a, dict) and isinstance(a.get("name"), str)] \
+                    if isinstance(performers, list) else []
+                if performer and all(artist_key(value) != performer for value in artists):
+                    continue
+                match = {"id": number, "title": track["name"], "artist": "、".join(artists),
+                         "label": song_label(track, artists)}
+                if exact:
+                    matches[number] = match
+                    continue
+                keys = [spoken_title_key(label) for label in labels]
+                rank = 0 if written in keys else 1
+                if rank == 1 and not (reading and any(mandarin_reading(key) == reading for key in keys)):
+                    continue
+                if number not in suggestions or rank < suggestions[number][0]:
+                    suggestions[number] = (rank, {**match, "spokenCandidate": True})
             offset += len(rows)
-            if len(matches) > 1 or offset >= result["songCount"]:
-                return list(matches.values())[:10]
-            if not rows:
+            complete = offset >= result["songCount"]
+            if len(matches) > 1 or complete or not rows:
                 break
     except (requests.RequestException, ValueError):
         pass
+    if matches and (complete or len(matches) > 1):
+        return list(matches.values())[:10]
+    if not matches and (complete or suggestions):
+        return [match for _, match in sorted(suggestions.values(), key=lambda value: value[0])[:4]]
     raise ValueError("网易云搜索暂时无法确认结果，请稍后再搜，或发网易云歌曲链接。")

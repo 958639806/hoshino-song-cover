@@ -122,6 +122,47 @@ class PublicWorker(unittest.TestCase):
             self.assertIn("2. 《雨爱》 · DJ冷冰冰 · 加长版 · 4:06", str(exc.exception))
             self.assertEqual(get.call_args.kwargs["params"]["s"], "雨爱 DJ 冷冰冰")
 
+    def test_netease_spoken_homophone_requires_a_choice_and_keeps_artist_filter(self):
+        rows = [
+            {"id": 11001, "name": "雨爱", "artists": [{"name": "其他歌手"}]},
+            {"id": 11002, "name": "雨爱", "artists": [{"name": "DJ冷冰冰"}]},
+            {"id": 11003, "name": "遇爱", "artists": [{"name": "DJ冷冰冰"}]},
+        ]
+        result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
+        reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+        with patch.object(song_catalog.requests, "get", return_value=reply):
+            self.assertEqual(song_catalog.lookup_songs(Path("."), "與愛", artist="DJ 冷冰冰"), [])
+            matches = song_catalog.lookup_songs(Path("."), "與愛", artist="DJ 冷冰冰",
+                                               spoken_candidates=True)
+            self.assertEqual([item["id"] for item in matches if item.get("spokenCandidate") is True], ["11002"])
+            with self.assertRaises(song_catalog.SongChoicesRequired) as exc:
+                song_catalog.choose_song(Path("."), "與愛", "DJ 冷冰冰", spoken_candidates=True)
+            self.assertTrue(exc.exception.spoken_candidates)
+            self.assertEqual(exc.exception.song_ids, ["11002"])
+            self.assertIn("1. 《雨爱》 · DJ冷冰冰", str(exc.exception))
+
+    def test_netease_exact_spoken_title_on_later_page_beats_earlier_suggestion(self):
+        rows = [{"id": 11001, "name": "雨爱"}, {"id": 11002, "name": "與愛"}]
+
+        def page(_url, *, params, **_kwargs):
+            result = {"code": 200, "result": {"songCount": 2, "songs": [rows[params["offset"]]]}}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+
+        with patch.object(song_catalog.requests, "get", side_effect=page) as get:
+            matches = song_catalog.lookup_songs(Path("."), "與愛", spoken_candidates=True)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual([item["id"] for item in matches], ["11002"])
+        self.assertNotIn("spokenCandidate", matches[0])
+
+    def test_netease_kana_variants_are_ranked_and_capped_for_spoken_titles(self):
+        rows = [{"id": index, "name": "カゼ ノ ウタ"} for index in range(11001, 11007)]
+        result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
+        reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+        with patch.object(song_catalog.requests, "get", return_value=reply):
+            matches = song_catalog.lookup_songs(Path("."), "かぜのうた", spoken_candidates=True)
+        self.assertEqual([item["id"] for item in matches], ["11001", "11002", "11003", "11004"])
+        self.assertTrue(all(item.get("spokenCandidate") is True for item in matches))
+
     def test_beijing_response_without_id_is_still_accepted_and_bound_to_request(self):
         body = b"example recording"
         meta = dict(provider="netease", trial=False, format="mp3",

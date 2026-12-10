@@ -80,7 +80,9 @@ export function coverPrompt(ctx) {
   const known = {mode: draft.mode, ...draft.args, songIds: draft.choices};
   if (known.lyrics) known.lyrics = "点歌人上传的 LRC 歌词";
   const pending = draft.choices?.length ?
-    "\n当前在等待点歌人从已展示的网易云结果中选歌。用户回复第几项时，只传 choice（从 1 开始）。只回复歌手时传 artist，回复版本名或歌曲链接时传 song。之前的模式和范围会自动保留。" : "";
+    "\n当前在等待点歌人从已展示的网易云结果中选歌。用户回复第几项时，只传 choice（从 1 开始）。" +
+    (draft.spokenCandidates ? "这些结果来自可能听错的歌名。请等点歌人明确选序号、说出显示的歌名或发对应歌曲链接。" :
+      "只回复歌手时传 artist，回复版本名或歌曲链接时传 song。") + "之前的模式和范围会自动保留。" : "";
   const confirmation = draft.paidVoiceConfirmation ?
     "\n当前只等点歌人对已展示的付费翻唱用文字回复。文字同意时调用付费工具 action=confirm。等待的信息（用户数据）" +
     JSON.stringify(draft.paidVoiceConfirmation.text) : "";
@@ -121,6 +123,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   let approvedSources;
   let utterance;
   let recording;
+  let lookupAuthorized;
   async function authorize(proposal) {
     signal?.throwIfAborted();
     assertCurrent?.();
@@ -128,7 +131,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const outcome = await reviewCoverIntent(api, snapshot, {
       ...(verifiedPrior ? {draft:{mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
-        ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices} : {}),
+        ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices,
+          ...(verifiedPrior.spokenCandidates ? {spokenCandidates:true} : {})} : {}),
         ...(confirmation ? {
           awaitingPaidVoiceConfirmation:confirmation.text,
           followsConfirmationSource,
@@ -157,6 +161,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (outcome.utterance) {
       utterance = outcome.utterance;
       recording = outcome.recording;
+      lookupAuthorized = outcome.lookupOnly === true;
       const {accountId, channel, senderId} = snapshot.requester;
       const origin = {rawSourceId:sourceId, sessionKey:snapshot.sessionKey,
         requester:{accountId, channel, senderId, sourceMessageId:sourceId}};
@@ -257,13 +262,20 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (choices && !choices.includes(args.song) && !replacesSearch) {
     // Keep the existing search and newly supplied range or voice.
     args.song = base.args.song;
-    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, choices, approvedSources, singleVoiceOptions});
-    return {kind:"needs_song", text:"已保留这首歌和其他选项。请从刚才的网易云搜索结果里选一个歌手或版本。"};
+    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, choices, approvedSources,
+      singleVoiceOptions, spokenSong:base.spokenSong, spokenCandidates:base.spokenCandidates, lookupOnly:base.lookupOnly});
+    const text = base.spokenCandidates ?
+      "请从刚才的网易云候选中选一项，或发对应的网易云歌曲链接。其他选项已保留。" :
+      "已保留这首歌和其他选项。请从刚才的网易云搜索结果里选一个歌手或版本。";
+    return {kind:"needs_song", text};
   }
   if (base?.paidVoiceConfirmation && mode === "paid" && optionNames.every(key => args[key] === base.args[key])) {
     return {kind:"awaiting_confirmation", text:base.paidVoiceConfirmation.text};
   }
-  const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions};
+  const spokenSong = Boolean(args.song && fields.choice === undefined &&
+    (args.song === base?.args.song ? base.spokenSong : utterance?.kind === "voice"));
+  const lookupOnly = Boolean(lookupAuthorized || (!choices && args.song === base?.args.song && base?.lookupOnly));
+  const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions, spokenSong, lookupOnly};
   save(state.drafts, actor, draft);
   if (!args.song) return {kind:"missing", text:songSourceHelp};
   if (!mode) return {kind:"missing", text:"这首用普通翻唱还是付费翻唱？"};
@@ -283,11 +295,23 @@ export function markPaidVoiceConfirmation(snapshot, prepared, args, label, title
   return {state:"awaiting_confirmation", text};
 }
 
-export function markCoverChoices(snapshot, prepared, choices) {
+export function markCoverChoices(snapshot, prepared, choices, spokenCandidates = false) {
   const actor = identity(snapshot), current = read(state.drafts, actor);
-  if (!actor || current !== prepared.draft || !Array.isArray(choices) || choices.length < 2 || choices.length > 4 ||
+  if (!actor || current !== prepared.draft || !Array.isArray(choices) ||
+      choices.length < (spokenCandidates ? 1 : 2) || choices.length > 4 ||
       choices.some(id => typeof id !== "string" || !/^[1-9]\d{0,14}$/u.test(id)) || new Set(choices).size !== choices.length) return;
-  save(state.drafts, actor, {...current, choices:[...choices]});
+  save(state.drafts, actor, {...current, choices:[...choices], spokenCandidates});
+  return true;
+}
+
+export function offerSpokenChoices(snapshot, prepared, matches) {
+  assertPreparedCoverCurrent(snapshot,prepared);
+  const candidates = Array.isArray(matches) ? matches.slice(0,4) : [];
+  const songIds = candidates.map(match => String(match.id));
+  const saved = markCoverChoices(snapshot,prepared,songIds,true);
+  if (!saved) return {text:"网易云暂时没找到可以核对的歌曲。请发网易云歌曲链接，或用文字说一下歌名。"};
+  const list = candidates.map((match,index) => `${index+1}. ${match.label || `《${match.title}》`}`).join("\n");
+  return {text:`按语音里的歌名，网易云搜到了这些可能的曲目。\n${list}\n可以回复序号、显示的歌名或网易云歌曲链接。已选的翻唱设置会保留。`,songIds};
 }
 
 export function assertPreparedCoverCurrent(snapshot, prepared) {

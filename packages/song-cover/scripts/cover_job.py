@@ -20,7 +20,7 @@ from render_resources import DEADLINE_ENV
 from cover_voices import DEFAULT_VOICE, resolve_voice, voice_catalog
 from cover_title import cover_file_name
 from cover_library import lookup, ordinary_recipe, sha
-from song_catalog import SongChoicesRequired, choose_song, search_title
+from song_catalog import SongChoicesRequired, choose_song, lookup_songs, search_title
 
 
 ROOT = Path.home() / ".local/share/hoshino-cover/background"
@@ -472,6 +472,9 @@ def handle(command, data):
         raise ValueError("翻唱任务请求无效。")
     if command == "list-voices" and not data:
         return dict(defaultId=DEFAULT_VOICE, voices=[{"name": v["name"], "id": v["id"]} for v in voice_catalog()])
+    if command == "lookup-song":
+        return {"matches": lookup_songs(ROOT.parent / "downloads", data.get("title"),
+                                        artist=data.get("artist"), spoken_candidates=True)}
     if command == "list-deliveries" and not data:
         with contextlib.closing(open_db()) as db, transaction(db):
             return list_deliveries(db)
@@ -490,7 +493,10 @@ def handle(command, data):
                 bound = reader.execute("SELECT 1 FROM requests WHERE scope=? AND key=?", (scope, request)).fetchone()
             if not bound:
                 try:
-                    options[index] = "--song=" + choose_song(ROOT.parent / "downloads", title, artist)
+                    options[index] = "--song=" + choose_song(
+                        ROOT.parent / "downloads", title, artist,
+                        spoken_candidates=data.get("spokenCandidates") is True,
+                    )
                     args = json.dumps(sorted(arg for arg in options if not arg.startswith("--artist=")),
                                       ensure_ascii=False)
                 except ValueError as exc:
@@ -706,8 +712,8 @@ if __name__ == "__main__":
         else:
             raise ValueError("翻唱任务调用方式无效。")
     except SongChoicesRequired as exc:
-        print(json.dumps({"error": str(exc), "state": "needs_song", "songIds": exc.song_ids},
-                         ensure_ascii=False))
+        print(json.dumps({"error": str(exc), "state": "needs_song", "songIds": exc.song_ids,
+                          **({"spokenCandidates": True} if exc.spoken_candidates else {})}, ensure_ascii=False))
         sys.exit(1)
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc) if isinstance(exc, ValueError) else "后台翻唱任务状态暂不可用。"},

@@ -9,7 +9,7 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, markCoverChoices, offerSpokenChoices, submitCoverOnce, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -142,6 +142,7 @@ function jobCommand(api, operation, payload) {
         if (operation === "submit" && data.state === "needs_song") {
           error.state = data.state;
           error.songIds = data.songIds;
+          error.spokenCandidates = data.spokenCandidates === true;
         }
         return reject(error);
       }
@@ -444,6 +445,13 @@ export default definePluginEntry({
                 return {content:[{type:"text",text:prepared.text}],details:{state:prepared.kind}};
               }
               args = prepared.args;
+              if (prepared.lookupOnly) {
+                const found = await jobCommand(api, "lookup-song", {title:args.song, artist:args.artist, spokenCandidates:true});
+                signal?.throwIfAborted();
+                toolContext.assertInvocationCurrent?.();
+                const {text,songIds} = offerSpokenChoices(snapshot,prepared,found.matches);
+                return {content:[{type:"text",text}],details:{state:"needs_song", ...(songIds ? {songIds} : {})}};
+              }
               const argv = workerArguments(args);
               const requestKey = hashParts(scope, route.replyToId);
               try {
@@ -452,18 +460,18 @@ export default definePluginEntry({
                   signal?.throwIfAborted();
                   toolContext.assertInvocationCurrent?.();
                   assertPreparedCoverCurrent(snapshot,prepared);
-                  return jobCommand(api, "submit", {scope,requestKey,argv,route});
+                  return jobCommand(api, "submit", {scope,requestKey,argv,route,
+                    ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
                 });
               } catch (error) {
                 if (error.state !== "needs_song") throw error;
                 signal?.throwIfAborted();
                 toolContext.assertInvocationCurrent?.();
                 const {songIds} = error;
-                const validChoices = Array.isArray(songIds) && songIds.length >= 2 && songIds.length <= 4 &&
-                  songIds.every(song => typeof song === "string" && /^[1-9]\d{0,14}$/u.test(song)) &&
-                  new Set(songIds).size === songIds.length;
-                if (validChoices) markCoverChoices(snapshot,prepared,songIds);
-                const instruction = "\n可以直接回复序号、歌手或版本。之前选的模式、音色和范围会保留。";
+                const validChoices = markCoverChoices(snapshot,prepared,songIds,error.spokenCandidates);
+                const instruction = error.spokenCandidates ?
+                  "\n可以回复序号、显示的歌名或网易云歌曲链接。之前选的模式、音色和范围会保留。" :
+                  "\n可以直接回复序号、歌手或版本。之前选的模式、音色和范围会保留。";
                 return {content:[{type:"text",text:error.message+instruction}],
                   details:{state:"needs_song", ...(validChoices ? {songIds} : {})}};
               }

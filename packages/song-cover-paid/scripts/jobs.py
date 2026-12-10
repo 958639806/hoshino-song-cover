@@ -219,7 +219,8 @@ def command(op, data):
         free = Path.home() / ".local/share/hoshino-cover"
         load_ordinary_helpers()
         from song_catalog import lookup_songs
-        return {"matches": lookup_songs(free / "downloads", data.get("title"), artist=data.get("artist"))}
+        return {"matches": lookup_songs(free / "downloads", data.get("title"), artist=data.get("artist"),
+                                        spoken_candidates=data.get("spokenCandidates") is True)}
     with contextlib.closing(db_open()) as c, transaction(c):
         if op == "pending" and not data:
             c.execute("UPDATE parts SET state='uncertain' WHERE state='sending' AND updated<?",(now()-2*3600000,))

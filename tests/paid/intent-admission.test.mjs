@@ -49,7 +49,7 @@ function setup(t, complete, handleCommand) {
       done();
       Promise.resolve(handleCommand?.(operation, payload) ?? defaultReply).then(reply => {
         proc.stdout.end(JSON.stringify(reply));
-        proc.emit("close", 0);
+        proc.emit("close", reply?.error && !reply.jobId ? 1 : 0);
       });
     }});
     return proc;
@@ -771,7 +771,7 @@ test("native QQ voice supplies NetEase song and artist search terms without supp
     return {text:'{"decision":"accept"}', stopReason:"stop"};
   }, (operation, payload) => {
     if (operation === "lookup-song") {
-      assert.deepEqual(payload, {title:song, artist});
+      assert.deepEqual(payload, {title:song, artist, spokenCandidates:true});
       return {matches:[{title:song,id:songId}]};
     }
   });
@@ -795,6 +795,86 @@ test("native QQ voice supplies NetEase song and artist search terms without supp
   assert.equal(orders[2].payload.song, songId);
   assert.doesNotMatch(JSON.stringify(commands), /native-qq-voice|--audio/u);
   assert.equal(requests.length, 3);
+});
+
+for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
+  test(`${mode} needs explicit selection for a single possible NetEase title from speech`, async t => {
+    const candidate = {id:"3442281398",title:"雨爱",artist:"DJ冷冰冰",spokenCandidate:true,label:"《雨爱》 · DJ冷冰冰"};
+    const accepted = {text:'{"decision":"accept"}'};
+    const rejected = {text:'{"decision":"reject"}'};
+    const {commands,connect} = setup(t, request => {
+      const {utterance,proposal,draft} = JSON.parse(request.messages[0].content);
+      if (proposal.choice) {
+        assert.equal(draft.spokenCandidates,true);
+        assert.deepEqual(draft.songIds,[candidate.id]);
+        return utterance.text === "一つ目でお願いします。" ? accepted : rejected;
+      }
+      return accepted;
+    }, (operation,payload) => {
+      if (operation === "lookup-song") {
+        assert.deepEqual(payload,{title:"與愛",artist:"DJ冷冰冰",spokenCandidates:true});
+        return {matches:[candidate]};
+      }
+      if (operation === "submit" && payload.argv?.includes("--song=與愛")) {
+        assert.equal(payload.spokenCandidates,true);
+        return {error:"网易云找到可能的歌曲\n1. "+candidate.label,state:"needs_song",
+          songIds:[candidate.id],spokenCandidates:true};
+      }
+    });
+    const {call,receive} = connect("intent-spoken-candidate-"+mode);
+    const spoken = `請用${mode === "paid" ? "付費" : "普通"}版翻唱 DJ 冷冰冰的與愛，從第十五秒起試聽四十五秒。`;
+    const input = {mode,song:"與愛",artist:candidate.artist,start:15,seconds:45};
+    const first = receive(spoken,{kind:"voice",source:"asr",text:spoken,alternateText:spoken.replace("請用","用")});
+    const offered = await call(first,input,{plugin});
+    assert.equal(offered.details.state,"needs_song");
+    assert.match(offered.content[0].text,/《雨爱》/u);
+    assert.equal(commands.length,1);
+    assert.equal((await call(receive("好的"),{choice:1},{plugin})).details.state,"unconfirmed_intent");
+    assert.equal((await call(receive("DJ冷冰冰"),{song:candidate.id},{plugin})).details.state,"unproven_song_id");
+    assert.equal(commands.length,1);
+
+    const selected = await call(receive("一つ目でお願いします。"),{choice:1},{plugin});
+    assert.ok(["accepted","queued"].includes(selected.details.state),selected.details.state);
+    assert.equal(commands[1].operation,"submit");
+    const {payload} = commands[1];
+    assert.equal(payload.spokenCandidates,undefined);
+    if (plugin === ordinary) {
+      assert.ok(payload.argv.includes("--song="+candidate.id));
+      assert.ok(payload.argv.includes("--start=15"));
+      assert.ok(payload.argv.includes("--seconds=45"));
+    } else {
+      assert.equal(payload.song,candidate.id);
+      assert.equal(payload.start,15);
+      assert.equal(payload.seconds,45);
+    }
+  });
+}
+
+test("speech approved only for discovery never submits even when NetEase finds one exact title", async t => {
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    const approved = proposal.lookupOnly && utterance.text.startsWith("請用");
+    return {text:JSON.stringify({decision:approved ? "accept" : "reject"})};
+  }, (operation,payload) => {
+    assert.equal(operation,"lookup-song");
+    assert.deepEqual(payload,{title:"與愛",spokenCandidates:true});
+    return {matches:[{id:"3442281398",title:"與愛",label:"《與愛》"}]};
+  });
+  for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
+    const {call,receive} = connect("intent-lookup-only-"+mode);
+    const spoken = `請用${mode === "paid" ? "付費" : "普通"}版翻唱《與愛》，試聽四十五秒。`;
+    const args = {mode,song:"與愛",seconds:45};
+    const approved = await call(receive(spoken,{kind:"voice",text:spoken}),args,{plugin});
+    assert.equal(approved.details.state,"needs_song");
+    assert.match(approved.content[0].text,/1\. 《與愛》/u);
+
+    const withdrawal = "不要翻唱《與愛》。";
+    const rejected = await call(receive(withdrawal,{kind:"voice",text:withdrawal}),
+      {...args,action:"new"},{plugin});
+    assert.equal(rejected.details.state,"unconfirmed_intent");
+  }
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","lookup-song"]);
+  assert.equal(requests.length,8);
 });
 
 test("a link to another music platform does not become a NetEase search", async t => {
@@ -829,7 +909,9 @@ test("a rejected verified voice transcript cannot become a NetEase order through
     const result = await call(id, {mode:"paid", song:"雨爱"});
     assert.equal(result.details.state, "unconfirmed_intent");
   }
-  assert.equal(requests.length, examples.length);
+  const proposals = requests.map(request => JSON.parse(request.messages[0].content).proposal);
+  assert.equal(proposals.filter(proposal => !proposal.lookupOnly).length, examples.length);
+  assert.equal(proposals.filter(proposal => proposal.lookupOnly).length, 2);
   assert.deepEqual(commands, []);
 });
 
