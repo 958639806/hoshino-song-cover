@@ -1,4 +1,4 @@
-import { hasUnavailableQqVoiceTranscript, readQqCoverUtterance } from "./qq-completion.js";
+import { followsQqCoverInput, hasUnavailableQqVoiceTranscript, readQqCoverUtterance } from "./qq-completion.js";
 import { reviewCoverIntent, reviewableCoverOptions } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -7,10 +7,11 @@ const state = process[Symbol.for("openclaw.hoshino.cover-dialog.v3")] ??= {
   drafts: new Map(), receipts: new Map(),
 };
 const lifetime = 30 * 60_000;
-const optionNames = ["song", "artist", "audio", "lyrics", "voice", "method", "start", "seconds", "full", "backingDb", "backingTrimDb", "louder"];
+const optionNames = ["song", "artist", "lyrics", "voice", "method", "start", "seconds", "full", "backingDb", "backingTrimDb", "louder"];
+export const songSourceHelp = "请发网易云歌曲链接，或告诉我歌名。知道歌手的话也可以一起说。";
 const guidance = [
   "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。分辨当前点歌人自己的请求、引用或转发的内容、聊天、询价、假设、否定和延后。只有当前点歌人明确要求制作时才调用下单工具。其他人的发言和旧任务不能替当前点歌人选择歌曲、模式或范围。",
-  "QQ 点歌的歌曲来源是网易云链接或网易云歌名搜索。语音及同条语音的候补转写只用来理解点歌人的话。保留原语种歌名和音色名。两份转写在曲目、模式或参数上有出入时，只问有出入的部分，尤其不能猜测付费选择。",
+  "普通与付费都从网易云选歌，支持网易云歌曲链接或按歌名搜索，可加歌手。QQ 语音及同条语音的候补转写只用来理解点歌人的话。如果点歌人要求翻唱某个上传的音频或其他平台链接，请对方给出网易云歌曲链接或歌名。只有唱歌、朗读歌词或背景音乐时，不视为点歌。保留原语种歌名和音色名。两份转写在曲目、模式或参数上有出入时，只问有出入的部分，尤其不能猜测付费选择。",
   "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清这条语音，请对方重发或改用文字。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
   "点歌人补充一项时在自己的待定点歌上继续。普通是 hoshino_song_cover 的 mode=\"ordinary\"，付费是 hoshino_paid_song_cover 的 mode=\"paid\"；付费必须是点歌人明确作出的选择。模式尚未知时用普通工具暂存，模式字段留空。字段齐全直接受理，缺歌或模式只问所缺项。取消待定点歌时只传 action=\"cancel\"。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
@@ -57,10 +58,8 @@ function duplicate(receipt) {
     "正在核对这条消息的受理状态，请查询本次点歌的进度。")};
 }
 function missingAttachment(args, requester) {
-  for (const field of ["audio", "lyrics"]) {
-    if (args[field] && !requester.readAssets?.includes(args[field])) {
-      return {kind:"missing", text:"请把" + (field === "audio" ? "音频" : "歌词") + "附件发到这条点歌消息里。"};
-    }
+  if (args.lyrics && !requester.readAssets?.includes(args.lyrics)) {
+    return {kind:"missing", text:"请把 LRC 歌词附件发到这条点歌消息里。"};
   }
 }
 
@@ -77,9 +76,9 @@ export function coverPrompt(ctx) {
     ctx.accountId && typeof ctx.senderId === "string" && ctx.senderId &&
     JSON.stringify([ctx.sessionKey, ctx.accountId, ctx.senderId.toLowerCase()]);
   const draft = actor && read(state.drafts, actor);
-  if (!draft || draft.closed || !currentDraftSources(draft)) return guidance;
+  if (!draft || draft.closed || draft.args.audio || !currentDraftSources(draft)) return guidance;
   const known = {mode: draft.mode, ...draft.args, songIds: draft.choices};
-  for (const name of ["audio", "lyrics"]) if (known[name]) known[name] = "点歌人上传的附件";
+  if (known.lyrics) known.lyrics = "点歌人上传的 LRC 歌词";
   const pending = draft.choices?.length ?
     "\n当前在等待点歌人从已展示的网易云结果中选歌。用户回复第几项时，只传 choice（从 1 开始）。只回复歌手时传 artist，回复版本名或歌曲链接时传 song。之前的模式和范围会自动保留。" : "";
   const confirmation = draft.paidVoiceConfirmation ?
@@ -97,15 +96,12 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (hasUnavailableQqVoiceTranscript(snapshot)) {
     return {kind:"missing", text:"这条语音没有转写成功。请重发语音，或用文字告诉我你想怎么翻唱。"};
   }
-  if (fields.audio) {
-    return {kind:"missing", text:"请发网易云歌曲链接，或告诉我歌名。你也可以用 QQ 语音说出歌名和翻唱要求。"};
-  }
   const source = JSON.stringify([actor, sourceId]);
   const receipt = read(state.receipts, source);
   if (receipt) {
     // A lost worker reply can only be retried with the same engine, original
     // arguments and durable request key. Switching engines could charge twice.
-    if (receipt.uncertain && (!fields.action || fields.action === "order" ||
+    if (receipt.uncertain && !receipt.order.args.audio && (!fields.action || fields.action === "order" ||
         (fields.action === "confirm" && receipt.order.confirmedPaidVoice)) &&
         engine === receipt.order.mode && (!fields.mode || fields.mode === engine)) {
       return missingAttachment(receipt.order.args, snapshot.requester) || receipt.order;
@@ -116,34 +112,47 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const receivedAt = snapshot.receivedAt ?? Date.now();
   const conflict = {kind:"conflict", text:"已有更新的点歌消息，请沿用最新选择。"};
   if (latest && receivedAt < latest.receivedAt) return conflict;
-  const prior = latest?.closed ? undefined : latest;
+  const prior = latest?.closed || latest?.args?.audio ? undefined : latest;
   const proposedAction = fields.action ?? "order";
   const priorIsCurrent = currentDraftSources(prior);
   const verifiedPrior = priorIsCurrent ? prior : undefined;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
+  const confirmationOrigin = {...snapshot,rawSourceId:sourceId};
   let approvedSources;
   let utterance;
   let recording;
-  async function authorize(proposal, audio) {
+  async function authorize(proposal) {
     signal?.throwIfAborted();
     assertCurrent?.();
+    const confirmation = verifiedPrior?.paidVoiceConfirmation;
+    const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const outcome = await reviewCoverIntent(api, snapshot, {
       ...(verifiedPrior ? {draft:{mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
         ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices} : {}),
-        ...(verifiedPrior.paidVoiceConfirmation ? {awaitingPaidVoiceConfirmation:verifiedPrior.paidVoiceConfirmation.text} : {})}} : {}),
+        ...(confirmation ? {
+          awaitingPaidVoiceConfirmation:confirmation.text,
+          followsConfirmationSource,
+          confirmedSong:confirmation.args.song,
+          confirmedTitle:confirmation.title,
+          confirmedReference:verifiedPrior.args.song,
+        } : {})}} : {}),
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
-    }, signal, audio, [...(verifiedPrior?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
+    }, signal, [...(verifiedPrior?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
     signal?.throwIfAborted();
     assertCurrent?.();
     const newerReceipt = read(state.receipts, source);
     if (newerReceipt) return duplicate(newerReceipt);
     if (read(state.drafts, actor) !== latest) return conflict;
+    if (proposedAction === "confirm" && followsConfirmationSource &&
+        !followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId)) return conflict;
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
     if (outcome === "transcript_disagreement") return {kind:"transcript_disagreement", text:"这条语音有两份转写，对这次点歌的理解有出入。根据当前会话，只核对可能听错的选项。这次还未提交。"};
-    if (outcome === "ambiguous_audio") return {kind:"missing", text:"请用文字说明要翻唱哪个音频，并在同一条消息里只附上这一个音频文件。"};
+    if (outcome === "paid_confirmation_song_needed") return {kind:"awaiting_confirmation",
+      text:`确认付费翻唱时，请在文字里带上《${confirmation.title}》或对应网易云链接。选段和音色已经保留。`};
+    if (outcome === "unsupported_song_link") return {kind:outcome, text:songSourceHelp};
     if (outcome === "unproven_song_id") return {kind:"unproven_song_id", text:"当前点歌消息没有核验到这个歌曲 ID 或链接。歌名清楚时请用原歌名重新调用，其他选项照旧。歌名也不清楚时，只核对歌曲。"};
     if (outcome === "reject") return {kind:"unconfirmed_intent", text:"这次工具调用和本轮发言核验未通过。按这条消息的实际意思回复。确实在点歌时，只询问有疑问的选项。"};
-    if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的录音，本次未提交。"};
+    if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的歌曲，本次未提交。"};
     if (outcome === "unavailable") return {kind:"unverified_intent", text:"本轮点歌核验暂时不可用，这次未提交。请稍后重试。"};
     if (outcome.utterance) {
       utterance = outcome.utterance;
@@ -153,10 +162,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
         requester:{accountId, channel, senderId, sourceMessageId:sourceId}};
       approvedSources = new Map(proposedAction === "new" ? undefined : verifiedPrior?.approvedSources);
       approvedSources.set(source, [origin, outcome.utterance]);
-      if (outcome.replacementSong) {
-        args.song = outcome.replacementSong;
-        delete args.audio;
-      }
+      if (outcome.replacementSong) args.song = outcome.replacementSong;
       if (outcome.artist) args.artist = outcome.artist;
       if (outcome.dropVoice) delete args.voice;
     }
@@ -190,7 +196,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if ((fields.mode != null && !["ordinary", "paid"].includes(fields.mode)) ||
       (fields.action != null && !["order", "new", "replace"].includes(fields.action))) throw new Error("点歌模式或动作无效。");
   if (!priorIsCurrent && proposedAction !== "new" &&
-      (proposedAction === "replace" || !fields.mode || !(fields.song || fields.audio))) return changedSource;
+      (proposedAction === "replace" || !fields.mode || !fields.song)) return changedSource;
   const base = fields.action === "new" ? undefined : verifiedPrior;
   const mode = fields.mode ?? base?.mode;
   const args = {...base?.args};
@@ -198,17 +204,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (replacing) {
     delete args.song;
     delete args.artist;
-    delete args.audio;
     delete args.lyrics;
   }
-  if (fields.song && fields.audio) throw new Error("请选择一首歌或一个音频附件。");
   if (fields.full === true && fields.seconds != null) throw new Error("请选择整曲或试听时长。");
   if (fields.backingDb != null && fields.backingTrimDb != null) throw new Error("请选择固定伴奏增益或自动微调。");
-  if (fields.song) {
-    delete args.audio;
-    if (fields.song !== args.song) delete args.artist;
-  }
-  if (fields.audio) delete args.song;
+  if (fields.song && fields.song !== args.song) delete args.artist;
   if (fields.full === true) {
     delete args.start;
     delete args.seconds;
@@ -230,10 +230,10 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     args.song = choices[fields.choice - 1];
     delete args.artist;
   }
-  if (mode === "paid" && engine === "paid" && (args.song || args.audio) && allowPaid && !allowPaid()) {
+  if (mode === "paid" && engine === "paid" && args.song && allowPaid && !allowPaid()) {
     return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
   }
-  const rejected = await authorize({mode, ...reviewableCoverOptions(args)}, args.audio);
+  const rejected = await authorize({mode, ...reviewableCoverOptions(args)});
   if (rejected?.songConflict) {
     const {id, title} = rejected.songConflict;
     delete args.song;
@@ -257,7 +257,6 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (choices && !choices.includes(args.song) && !replacesSearch) {
     // Keep the existing search and newly supplied range or voice.
     args.song = base.args.song;
-    delete args.audio;
     save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, choices, approvedSources, singleVoiceOptions});
     return {kind:"needs_song", text:"已保留这首歌和其他选项。请从刚才的网易云搜索结果里选一个歌手或版本。"};
   }
@@ -266,21 +265,21 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions};
   save(state.drafts, actor, draft);
-  if (!args.song && !args.audio) return {kind:"missing", text:"你想翻唱哪首歌？歌名或网易云链接都可以。"};
+  if (!args.song) return {kind:"missing", text:songSourceHelp};
   if (!mode) return {kind:"missing", text:"这首用普通翻唱还是付费翻唱？"};
   if (mode !== engine) return {kind:"handoff", mode, text:"已记录歌曲和模式，请在本轮调用 " +
     (mode === "paid" ? "hoshino_paid_song_cover" : "hoshino_song_cover") + " 完成点歌。"};
   return missingAttachment(args, snapshot.requester) || {kind:"order", ...draft, draft, recording};
 }
 
-export function markPaidVoiceConfirmation(snapshot, prepared, args, label) {
+export function markPaidVoiceConfirmation(snapshot, prepared, args, label, title) {
   if (!prepared.singleVoiceOptions?.size) return;
   assertPreparedCoverCurrent(snapshot, prepared);
   const range = args.full ? (args.start ? `从第 ${args.start} 秒唱到结尾` : "整曲") :
     `从第 ${args.start ?? 0} 秒起试听 ${args.seconds ?? 45} 秒`;
   const voice = args.voice ? `，音色 ${args.voice}` : "";
   const text = `听到的是付费翻唱 ${label}，${range}${voice}。这条语音只有一份转写。确定的话，文字说一声可以付费就行。`;
-  save(state.drafts, prepared.actor, {...prepared.draft, paidVoiceConfirmation:{args:Object.freeze({...args}),text}});
+  save(state.drafts, prepared.actor, {...prepared.draft, paidVoiceConfirmation:{args:Object.freeze({...args}),text,title}});
   return {state:"awaiting_confirmation", text};
 }
 

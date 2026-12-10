@@ -18,13 +18,13 @@ SOURCE_FIELDS = ("song_id", "title", "provider", "quality", "trial", "format", "
 DOWNLOAD_ERRORS = {
     (401, "web_download_login_expired"): "网易云登录已过期，需要重新授权后再点歌。",
     (403, "web_download_login_required"): "这首歌需要网易云账号登录后才能申请完整原曲。",
-    (403, "web_download_denied"): "当前网易云账号没有这首歌的下载权限，可以上传已有音频。",
-    (403, "web_download_refused"): "网易云未向当前账号提供这首歌的完整下载，可以上传已有音频。",
+    (403, "web_download_denied"): "当前网易云账号没有下载这首歌完整原曲的权限。",
+    (403, "web_download_refused"): "网易云未向当前账号提供这首歌的完整下载。",
     (409, "web_download_owner_mismatch"): "网易云网页账号与设备绑定账号不一致，需要重新绑定。",
-    (409, "quality_unavailable"): "网易云没有提供所请求音质的完整下载，可以上传已有音频。",
-    (415, "unsupported_download_format"): "网易云只提供当前翻唱工具不支持的下载格式，可以上传 MP3 或 FLAC。",
-    (503, "download_lookup_failed"): "网易云未能取得这首歌的完整下载信息，请稍后重试或上传音频。",
-    (503, "netease_unavailable"): "网易云下载服务暂不可用（HTTP 503），请稍后重试或上传音频。",
+    (409, "quality_unavailable"): "网易云没有提供所请求音质的完整下载。",
+    (415, "unsupported_download_format"): "这首歌的网易云完整下载格式无法用于翻唱，需要 MP3 或 FLAC。",
+    (503, "download_lookup_failed"): "网易云未能取得这首歌的完整下载信息，请稍后重试。",
+    (503, "netease_unavailable"): "网易云下载服务暂不可用（HTTP 503），请稍后重试。",
 }
 
 
@@ -37,7 +37,7 @@ def download_failure(response):
     status = response.status_code
     if isinstance(reason, str) and (status, reason) in DOWNLOAD_ERRORS:
         return DOWNLOAD_ERRORS[status, reason]
-    return f"网易云未能取得完整原曲（HTTP {status}），请稍后重试或上传音频。"
+    return f"网易云未能取得完整原曲（HTTP {status}），请稍后重试。"
 
 
 def song_id(text, downloads=None, artist=None):
@@ -62,7 +62,7 @@ def song_id(text, downloads=None, artist=None):
             if not response.is_redirect:
                 break
             text = urljoin(text, response.headers["Location"])
-    raise ValueError("短链未解析出歌曲，请提供网易云数字 ID。")
+    raise ValueError("这条网易云短链接未解析出歌曲，请发完整的网易云歌曲链接或告诉我歌名。")
 
 
 def get_input_recording(base, media, song, audio, artist=None):
@@ -170,7 +170,7 @@ def get_recording(base, song):
         url = os.environ.get("HOSHINO_SONG_SOURCE_URL", "").strip()
         endpoint = urlsplit(url)
         if endpoint.scheme != "https" or not endpoint.netloc or endpoint.username or endpoint.password:
-            raise ValueError("请配置有权使用的 HTTPS 原曲接口 HOSHINO_SONG_SOURCE_URL，或上传音频。")
+            raise ValueError("当前服务未配置网易云原曲下载接口 HOSHINO_SONG_SOURCE_URL。")
         token = os.environ.get("HOSHINO_SONG_SOURCE_TOKEN", "").strip()
         headers = {"Authorization": "Bearer " + token} if token else {}
         try:
@@ -178,7 +178,7 @@ def get_recording(base, song):
                                 data=b"", headers=headers,
                                 allow_redirects=False, timeout=(12, 60))
         except requests.RequestException:
-            raise ValueError("下载接口连接失败，请稍后重试或上传音频。") from None
+            raise ValueError("网易云原曲下载接口连接失败，请稍后重试。") from None
         if res.status_code != 200:
             raise ValueError(download_failure(res))
         try:
@@ -209,14 +209,14 @@ def get_recording(base, song):
                 with requests.get(relay or meta["url"], headers=headers,
                                   allow_redirects=False, stream=True, timeout=(15, 60)) as response:
                     if response.status_code != 200:
-                        raise ValueError(f"{transport}返回 HTTP {response.status_code}，请稍后重试或上传音频。")
+                        raise ValueError(f"{transport}返回 HTTP {response.status_code}，请稍后重试。")
                     with audio.open("wb") as out:
                         for chunk in response.iter_content(131072):
                             out.write(chunk)
                             if out.tell() > meta["bytes"]:
                                 raise ValueError(f"{transport}返回的数据超过授权文件大小。")
             except requests.RequestException:
-                raise ValueError(f"{transport}传输失败，请稍后重试或上传音频。") from None
+                raise ValueError(f"{transport}传输失败，请稍后重试。") from None
             if audio.stat().st_size != meta["bytes"]:
                 raise ValueError("网易云原曲下载不完整。")
             manifest = {key: meta[key] for key in ("format", "bytes", "provider", "trial")}

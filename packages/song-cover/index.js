@@ -9,7 +9,7 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce, assertPreparedCoverCurrent } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -35,10 +35,9 @@ const parameters = {
     queueStatus: { type: "boolean", const: true, description: "查询本人在当前 QQ 会话的在途任务及最近一次结束的任务，只传 queueStatus:true" },
     jobId: { type: "string", pattern: "^[a-f0-9]{24}$", description: "在原 QQ 会话查询此任务；明确要领取时加 collect:true" },
     collect: { type: "boolean", const: true, description: "用户明确要求领取或重发成品时，与 jobId 一起传" },
-    song: { type: "string", description: "网易云歌曲 ID、歌名、官方歌曲链接或歌曲搜索页" },
+    song: { type: "string", minLength: 1, maxLength: 2048, description: "网易云歌曲链接、明确的网易云歌曲 ID，或要在网易云搜索的原歌名" },
     artist: { type: "string", minLength: 1, maxLength: 160, description: "点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。" },
     choice: { type: "integer", minimum: 1, maximum: 4, description: "点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
-    audio: { type: "string", description: "用户上传音频的 inbound 绝对路径" },
     lyrics: { type: "string", description: "可选的原文 LRC 附件绝对路径" },
     voice: { type: "string", minLength: 1, maxLength: 2048, description: "指定的 Fish 音色别名、32 位模型 ID 或官方模型链接，省略时使用配置的默认音色" },
     start: { type: "number", minimum: 0, description: "起点，单位秒" },
@@ -65,7 +64,7 @@ function validateOrderFields(args) {
 }
 
 function workerArguments(args) {
-  if (Boolean(args.song) === Boolean(args.audio)) throw new Error("请选择一首网易云歌曲或一个音频附件。");
+  if (!args.song?.trim()) throw new Error(songSourceHelp);
   if (args.full && args.seconds != null) throw new Error("请选择整首或选段时长。");
   if (args.backingDb != null && args.backingTrimDb != null) throw new Error("请选择自动配平微调或固定增益。");
   if (args.voice !== undefined) {
@@ -75,7 +74,7 @@ function workerArguments(args) {
     if (args.method === "freevc") throw new Error("选择 Fish 音色请使用 Fish 翻唱。");
   }
   const flags = {
-    song: "--song", artist: "--artist", audio: "--audio", lyrics: "--lyrics", start: "--start", seconds: "--seconds",
+    song: "--song", artist: "--artist", lyrics: "--lyrics", start: "--start", seconds: "--seconds",
     method: "--method", voice: "--voice", backingDb: "--backing-db", backingTrimDb: "--backing-trim-db"
   };
   const argv = [];
@@ -366,8 +365,8 @@ function registerGroupHooks(api) {
         (group && (!guard?.active || !guard.registerReadContext || !guard.registerGeneratedAsset))) {
       return {block:true,blockReason:"此次 QQ 翻唱缺少可信点歌人或会话。"};
     }
-    if ([event.params?.audio,event.params?.lyrics].some(path=>path != null && !requester.readAssets?.includes(path))) {
-      return {block:true,blockReason:"请在点歌消息中上传对应音频或歌词附件。"};
+    if (event.params?.lyrics != null && !requester.readAssets?.includes(event.params.lyrics)) {
+      return {block:true,blockReason:"请在点歌消息中上传对应的 LRC 歌词附件。"};
     }
     const snapshot = {sessionKey:ctx.sessionKey,sessionId:ctx.sessionId,runId,requester:{...structuredClone(requester),trigger:"user"}};
     guard?.registerReadContext?.(snapshot);
@@ -396,6 +395,9 @@ export default definePluginEntry({
           if ((qqCall || groupSession.test(toolContext.sessionKey) || toolContext.messageChannel === "qqbot" || toolContext.deliveryContext?.channel === "qqbot") &&
               (!binding || Date.now() - binding.at >= lifetimeMs || !isDeepStrictEqual(args,binding.args))) {
             throw new Error("QQ 翻唱调用未绑定到本次请求。");
+          }
+          if (Object.hasOwn(args,"audio")) {
+            return {content:[{type:"text",text:songSourceHelp}],details:{state:"missing"}};
           }
           validateOrderFields(args);
           if (args.listVoices !== undefined) {

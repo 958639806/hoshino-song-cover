@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
 import { coverPrompt, prepareCover, submitCoverOnce, markCoverChoices,
-  markPaidVoiceConfirmation, assertPreparedCoverCurrent } from "./cover-dialog.js";
+  markPaidVoiceConfirmation, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
 import { intentModelSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
@@ -21,7 +21,6 @@ const schema = {type:"object",additionalProperties:false,properties:{
   song:{type:"string",minLength:1,maxLength:2048,description:"用户指定的歌名、网易云歌曲 ID 或网易云链接。"},
   artist:{type:"string",minLength:1,maxLength:160,description:"点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。"},
   choice:{type:"integer",minimum:1,maximum:4,description:"点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
-  audio:{type:"string",minLength:1,maxLength:2048,description:"当前 QQ 消息附件的已授权路径。"},
   start:{type:"number",minimum:0},seconds:{type:"number",exclusiveMinimum:0},full:{type:"boolean"},
   voice:{type:"string",minLength:1,maxLength:2048},louder:{type:"boolean",description:"用户要求加大人声音量。"},
   jobId:{type:"string",pattern:"^[0-9a-f]{24}$"},
@@ -75,7 +74,8 @@ async function plannedPaidSong(api, payload) {
   const matches=(found.matches || []).filter(m=>/^[1-9]\d{0,14}$/u.test(String(m.id)));
   if (matches.length === 1) {
     const [match] = matches;
-    return {payload:{...resolved,song:String(match.id)}, label:match.label || `《${match.title || title}》`};
+    return {payload:{...resolved,song:String(match.id)}, label:match.label || `《${match.title || title}》`,
+      title:match.title || title};
   }
   const list=matches.slice(0,4).map((m,i)=>(i+1)+". "+String(
     m.label || [m.title,m.artist].filter(Boolean).join(" · ")).slice(0,300)).join("\n");
@@ -337,6 +337,7 @@ function createPaidCoverTool(api, toolContext) {
     const sourceSession=r.sourceSessionKey || snapshot.sessionKey;
     const scope=hash(sourceSession,r.accountId,r.senderId);
     const textResult=(state,text)=>({content:[{type:"text",text}],details:{state}});
+    if (Object.hasOwn(args,"audio")) return textResult("missing",songSourceHelp);
     const action=args.action ?? "order";
     if (["status","queue","collect","voices"].includes(action)) {
       const withId=action==="status" || action==="collect";
@@ -376,7 +377,7 @@ function createPaidCoverTool(api, toolContext) {
           [`《${recording.title}》`, recording.artists[0], recording.album].filter(Boolean).join(" · ") :
           prepared.args.song);
         return markPaidVoiceConfirmation(snapshot,prepared,
-          {...order,...(recording ? {song:recording.id} : {})},label);
+          {...order,...(recording ? {song:recording.id} : {})},label,planned.title || recording?.title || prepared.args.song);
       }
       return command(api,"submit",planned.payload);
     });

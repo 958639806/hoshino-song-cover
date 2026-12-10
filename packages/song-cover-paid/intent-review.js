@@ -1,4 +1,4 @@
-import { isCurrentQqCoverAudio, readQqCoverUtterance } from "./qq-completion.js";
+import { readQqCoverUtterance } from "./qq-completion.js";
 
 const pluginIds = ["hoshino-song-cover", "hoshino-paid-song-cover"];
 export const coverIntentPrompt = [
@@ -7,14 +7,15 @@ export const coverIntentPrompt = [
   "Accept only if this sender's current utterance, together with their own previously approved pending draft, authorizes exactly the proposal. Reject casual discussion, lyrics, quotes, forwarded requests, prices, hypotheticals, future plans, negation and withdrawn or ambiguous requests. A bare yes or a bare mode or song can only answer the corresponding pending choice. A new request must not inherit choices from a prior unrelated request. A direct /翻唱 command is equivalent to an explicit request to make a cover, except when discussing or quoting the command itself.",
   "Paid must be the sender's explicit choice for this request, either in the current utterance or in its approved pending draft. Reject paid action if spending consent is ambiguous or conditional, including a proposed charge limit which the tool cannot enforce. Accept cancellation of a pending draft only on a current request to cancel it.",
   "For proposal.action confirm, the current utterance must be typed text and plainly authorize the exact pending paid order shown in draft.awaitingPaidVoiceConfirmation. It must refer to the paid cover or explicitly authorize the charge for that cover, in any language. A bare yes, OK or go ahead could answer another question and is insufficient. Reject quoted assent, uncertainty, withdrawal, conditional consent, changed options, and messages that ask to confirm something else. Do not ask for repeated fields or any specific wording.",
-  "Compare the proposed mode, action, song or attachment, voice, range and all other supplied options to the request. Preserve song identity, edition, and specified artist. Allow ordinary translations of option names and number formats. An explicitly chosen song ID from draft.songIds resolves the draft's recording choice. Do not guess a song ID, variant, time range, mode or voice. An unset mode or song in a draft is fine when the request leaves it unknown. Default render settings do not need to be proposed. A voice message giving instructions is not itself the music to cover.",
+  "Compare the proposed mode, action, song, voice, range and all other supplied options to the request. Preserve song identity, edition, and specified artist. Allow ordinary translations of option names and number formats. An explicitly chosen song ID from draft.songIds resolves the draft's track choice. Do not guess a song ID, variant, time range, mode or voice. An unset mode or song in a draft is fine when the request leaves it unknown. Default render settings do not need to be proposed.",
   "Use a song ID only when the sender supplies a matching ID or link or chooses a uniquely identified, previously displayed search result. A title and artist alone can match several versions and must be handled as a search.",
   "If proposal.choice is present, accept only if the current sender selects that exact displayed one-based result number in draft.songIds. That verified choice supplies the song ID; the sender need not repeat it.",
   "When the sender specifies an ID or link as the recording to use, a title-only proposal must not silently discard that ID or link.",
   "If the proposal searches by song title and has no artist, but the sender clearly requests a named artist for that song, include the artist exactly as written in the utterance in an accept response: {\"decision\":\"accept\",\"artist\":\"artist from utterance\"}. This is the only permitted completion of a missing option. If proposal.artist is present, verify it matches the requested artist or a choice from the approved draft. When a unique displayed result matches the stated artist or album, the sender need not repeat the song title or ID.",
   "When recording metadata is present, check every title, artist and version explicitly supplied in the utterance against that recording, even if the sender also supplied its ID. Understand translations and known aliases across languages. Return song_conflict only if the recording conflicts and every other proposed setting is authorized. An unambiguous ID-only or link-only request can be accepted without a title.",
   "A start time plus duration describes a section. For example, start 15 with seconds 45 is the 45-second section beginning at second 15. Apply that meaning across languages and number formats.",
-  "Judge voice transcripts by their actual words. A clear title, explicit mode and duration can authorize an order even when the phrasing is clipped. A specified voice name is a rendering option, separate from the song. If proposal.audio is true, the current typed utterance must ask to cover the audio attachment itself. A spoken or typed request for a named song cannot substitute the attachment for that song.",
+  "The song source is a NetEase Cloud Music song link or a catalog search by the given title, with artist when specified. QQ voice transcripts convey the request. Treat singing, recited lyrics, requests to cover uploaded audio, and requests to use another platform link as insufficient to authorize a NetEase cover. If the user explicitly points to a different source, do not approve replacing it with a guessed song. A specified voice name is a rendering option, separate from the song.",
+  "For proposal.action=confirm only: the host pinned one NetEase song and its options. The proposal intentionally repeats no options. Accept clear consent to proceed with the pending paid cover, including references such as that song, この曲, その曲, そのまま, 这首 when the words explicitly authorize the paid cover. For example, 「その曲の有料カバーをお願いします。」 approves the paid cover just offered. The host separately checks whether an explicit reference to the pinned song is needed. If a title, artist, version, link or changed option is supplied, reject any conflict with the pending order. Keep rejecting bare acknowledgement, a different order or conditional consent.",
 ].join("\n");
 export const intentModelSchema = {
   type: "string",
@@ -94,7 +95,7 @@ function songReference(value) {
   const ids = question < 0 ? [] : new URLSearchParams(route.slice(question + 1)).getAll("id");
   const id = url.hostname !== "163cn.tv" && /^(?:m\/)?song\/?$/u.test(path) &&
     ids.length === 1 && songIdPattern.test(ids[0]) ? ids[0] : undefined;
-  return { id, url: url.href };
+  if (id || url.hostname === "163cn.tv") return { id, url: url.href };
 }
 
 function decimalDigits(text) {
@@ -161,17 +162,21 @@ function spokenCatalogChoice(text, candidates) {
 }
 
 // Send option values, never local attachment paths or the surrounding QQ prompt.
-export function reviewableCoverOptions({ audio, lyrics, ...options }) {
-  return { ...options, ...(audio ? { audio: true } : {}), ...(lyrics ? { lyrics: true } : {}) };
+export function reviewableCoverOptions({ lyrics, ...options }) {
+  return { ...options, ...(lyrics ? { lyrics: true } : {}) };
 }
 
-export async function reviewCoverIntent(api, snapshot, data, signal, audio, approvedDraftUtterances = []) {
+export async function reviewCoverIntent(api, snapshot, data, signal, approvedDraftUtterances = []) {
+  const {song} = data.proposal;
+  let reference = songReference(song);
+  if (!reference && typeof song === "string" && /^[a-z][a-z\d+.-]*:\/\//iu.test(song.trim())) {
+    return "unsupported_song_link";
+  }
   const model = modelFor(api, "intentModel");
   const fallback = modelFor(api, "intentFallbackModel");
   if (model === undefined && fallback === undefined) return "accept";
   const utterance = readQqCoverUtterance(snapshot);
   if (!utterance || model === null || fallback === null || typeof api.runtime?.llm?.complete !== "function") return "unavailable";
-  if (data.proposal.audio && !isCurrentQqCoverAudio(snapshot, audio)) return "ambiguous_audio";
   const {kind} = utterance;
   const transcripts = transcriptsOf(utterance);
   const timeout = AbortSignal.timeout(20_000);
@@ -182,7 +187,6 @@ export async function reviewCoverIntent(api, snapshot, data, signal, audio, appr
     delete data.proposal.voice;
     dropVoice = true;
   }
-  let reference = songReference(data.proposal.song);
   const fromDisplayedChoice = Number.isSafeInteger(data.proposal.choice) &&
     data.draft?.songIds?.[data.proposal.choice - 1] === data.proposal.song;
   let referenceProven = fromDisplayedChoice || hasSongReference(reference, data, utterance, approvedDraftUtterances);
@@ -294,6 +298,16 @@ export async function reviewCoverIntent(api, snapshot, data, signal, audio, appr
   }
   if (reviewSignal.aborted || readQqCoverUtterance(snapshot) !== utterance) return "unavailable";
   if (decisions.every(decision => decision === "accept" || decision?.artist)) {
+    if (data.proposal.action === "confirm" && !data.draft?.followsConfirmationSource) {
+      const {confirmedSong, confirmedTitle, confirmedReference} = data.draft ?? {};
+      const pinned = songReference(confirmedSong);
+      const original = songReference(confirmedReference);
+      const title = foldedLabel(confirmedTitle);
+      const named = title && foldedLabel(utterance.text).includes(title);
+      const linked = (pinned && containsSongReference(utterance.text, pinned)) ||
+        (original?.url && containsSongReference(utterance.text, original));
+      if (!named && !linked) return "paid_confirmation_song_needed";
+    }
     if (artistConflicts) return {utterance, songConflict:recording};
     const artist = decisions[0]?.artist;
     if (!decisions.every(decision => foldedLabel(decision?.artist) === foldedLabel(artist))) return "transcript_disagreement";

@@ -13,10 +13,10 @@ python3 -m venv "$HOME/.local/share/hoshino-cover/venv"
 | `HOSHINO_DEFAULT_VOICE_ID` | 可选，设置有权使用的 32 位 Fish 模型 ID。未配置时点歌人需明确给出音色。 |
 | `HOSHINO_VOICE_CATALOG` | 可选，指向音色目录 JSON。结构为 `{"voices":[{"id":"<32位模型ID>","title":"我的音色","nicknames":["别名"]}]}`。 |
 | `HOSHINO_SEPARATOR_URL`、`HOSHINO_SEPARATOR_MODEL` | 可信的 Gradio 分轨服务 HTTPS 根地址及该服务支持的模型名。兼容端点 `/separate_auto` 接受音频、模型名、`CPU only`，前两个结果依次为人声、伴奏 WAV 的文件对象，支持 `/gradio_api/file=` 下载。原始音频会发给该服务。 |
-| `HOSHINO_SONG_SOURCE_URL`、`HOSHINO_SONG_SOURCE_TOKEN` | 网易云按 ID 取完整录音时，指定自有授权来源的 HTTPS 接口及可选 bearer 令牌。未配置该来源时，可以使用自己上传的音频和带时间戳的 LRC。 |
+| `HOSHINO_SONG_SOURCE_URL`、`HOSHINO_SONG_SOURCE_TOKEN` | 网易云按歌曲 ID 取完整原曲时，指定有下载授权的 HTTPS 接口及可选 bearer 令牌。歌名搜索或链接解析得到的网易云歌曲 ID 会传给该接口。 |
 | `HOSHINO_FREEVC_URL` | 仅选用替代的 FreeVC 路线时使用。需要兼容 `/api/predict` 的服务，以及 `~/.local/share/hoshino-cover/voice.wav` 中的授权参考声音。 |
 
-网易云来源通过 `POST` 接收 `id`、`quality=standard`、`use=download`、`relay=1` 查询参数。成功时返回 JSON，`provider` 为 `netease`、`trial` 为 `false`，并给出 `format`（`mp3` 或 `flac`）、正整数 `bytes` 和官方 CDN 的 `url`。可选 `relayUrl` 必须和配置的 HTTPS 接口同源。源码只向配置的接口发送令牌。已缓存录音按大小和 SHA-256 核对。
+网易云来源通过 `POST` 接收 `id`、`quality=standard`、`use=download`、`relay=1` 查询参数。成功时返回 JSON，`provider` 为 `netease`、`trial` 为 `false`，并给出 `format`（`mp3` 或 `flac`）、正整数 `bytes` 和官方 CDN 的 `url`。可选 `relayUrl` 必须和配置的 HTTPS 接口同源。源码只向配置的接口发送令牌。已缓存的原曲按大小和 SHA-256 核对。
 
 ## CPU 对齐模型
 
@@ -35,9 +35,7 @@ python3 -m venv "$HOME/.local/share/hoshino-cover/venv"
 
 ```sh
 sh scripts/song-cover --help
-sh scripts/song-cover \
-  --audio "$HOME/.openclaw/media/inbound/my-song.wav" \
-  --lyrics "$HOME/.openclaw/media/inbound/my-song.lrc" --full
+sh scripts/song-cover --song '歌名' --full
 ```
 
-附件位于当前 OpenClaw 账号的 `media/inbound/` 下。首次生产完整演唱需完成以上依赖和声音配置。渲染工作数据和成品缓存保存在 `~/.local/share/hoshino-cover/`。通过 QQ 使用时，还需宿主提供可信消息绑定、队列权限以及能区分原生语音与文件的媒体适配器，详见仓库安装说明。
+首次生产完整演唱需完成以上依赖和声音配置。渲染工作数据和成品缓存保存在 `~/.local/share/hoshino-cover/`。通过 QQ 使用时，用户可发网易云链接或用文字、语音说出歌名。宿主需提供可信消息绑定、语音转写和成品投递适配器，详见仓库安装说明。

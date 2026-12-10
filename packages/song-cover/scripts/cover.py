@@ -30,7 +30,7 @@ def parse_song_id(text: str) -> str:
             candidate = parse_qs(query).get("id", [""])[0]
             if re.fullmatch(r"[1-9][0-9]{0,14}", candidate):
                 return candidate
-    raise ValueError("请输入网易云歌曲 ID、官方歌曲链接，或选择本地歌曲文件。")
+    raise ValueError("请提供网易云歌曲链接或歌名。")
 
 
 def file_key(path: Path) -> str:

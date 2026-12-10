@@ -173,9 +173,14 @@ export function readQqCoverUtterance(snapshot) {
   if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
 }
 
-export function isCurrentQqCoverAudio(snapshot, path) {
-  const origin = coverOrigin(snapshot);
-  return origin?.utterance?.kind === "text" && origin.audioInputs?.length === 1 && origin.audioInputs[0] === path;
+export function followsQqCoverInput(snapshot, earlierId) {
+  const current = coverOrigin(snapshot);
+  const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
+  if (!current || !earlier || current.to !== earlier.to || current.receivedAt < earlier.receivedAt) return false;
+  const peers = [...origins.values()].filter(origin =>
+    origin.accountId === current.accountId && origin.to === current.to &&
+    sameSession(current.sessionKey,origin) && origin.receivedAt >= earlier.receivedAt);
+  return peers.length >= 2 && peers.at(-2) === earlier && peers.at(-1) === current;
 }
 
 function coverUtterance(accepted) {
@@ -232,8 +237,6 @@ export function registerQqCoverOrigins(api) {
     const accepted = process[utteranceReader]?.(e, ctx);
     record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted);
     record.utterance = coverUtterance(accepted);
-    record.audioInputs = (e.media ?? []).filter(media => media?.messageId === record.replyToId &&
-      media.contentType?.startsWith("audio/")).map(media => media.path ?? null);
     const key = keyFor(record.accountId, record.replyToId);
     const prior = origins.get(key);
     if (prior) {
@@ -245,7 +248,6 @@ export function registerQqCoverOrigins(api) {
       }
       if ((prior.voiceTranscriptUnavailable && record.utterance) ||
           (record.voiceTranscriptUnavailable && prior.utterance)) prior.conflict = true;
-      if (!isDeepStrictEqual(prior.audioInputs, record.audioInputs)) prior.conflict = true;
       prior.utterance ??= record.utterance;
       prior.voiceTranscriptUnavailable ||= record.voiceTranscriptUnavailable;
       if (!prior.conflict) indexAdmission(prior,key,e);
