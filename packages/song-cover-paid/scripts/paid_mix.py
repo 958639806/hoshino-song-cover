@@ -198,16 +198,21 @@ def export_stereo_mix(backing, mono_vocal, target, encoding):
            "-map", "[mix]", *encoding, target)
 
 
-def mix_stems(original_vocal, converted_vocal, backing, output_dir, *, song_title,
-              voice_name="Fish", louder=False):
-    """Return original_vocal, backing, vocal, mix paths after all four exports succeed."""
-    sources = [Path(p).resolve(strict=True) for p in (original_vocal, converted_vocal, backing)]
+def paid_filenames(song_title, voice_name, louder):
     title, voice = safe_label(song_title, 120), safe_label(voice_name, 52)
     variant = "-人声加大" if louder else ""
     names = {"original_vocal": f"{title}-原曲人声.mp3", "backing": f"{title}-原曲伴奏.mp3",
              "vocal": f"{title}-{voice}人声{variant}.mp3", "mix": f"{title}-{voice}混合{variant}.mp3"}
     if len(set(names.values())) != len(names):
         raise ValueError("音色名称与分轨名称冲突。")
+    return names
+
+
+def mix_stems(original_vocal, converted_vocal, backing, output_dir, *, song_title,
+              voice_name="Fish", louder=False):
+    """Return original_vocal, backing, vocal, mix paths after all four exports succeed."""
+    sources = [Path(p).resolve(strict=True) for p in (original_vocal, converted_vocal, backing)]
+    names = paid_filenames(song_title, voice_name, louder)
     key = hashlib.sha256(json.dumps([MIX_VERSION, names, [p.suffix.lower() for p in sources]],
                                     ensure_ascii=False).encode())
     for source in sources:

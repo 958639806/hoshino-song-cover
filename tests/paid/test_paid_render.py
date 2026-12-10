@@ -26,6 +26,7 @@ class PaidRenderTest(unittest.TestCase):
         self.calls = []
         self.actions = []
         self.resolve_source = Mock(return_value=(None, self.source))
+        self.recording_title = Mock(side_effect=lambda base, song, source: source.stem)
         self.voice_api = SimpleNamespace(DEFAULT_VOICE=self.model,
                                          resolve_voice=lambda voice: voice or self.model,
                                          voice_catalog=lambda: [])
@@ -36,7 +37,7 @@ class PaidRenderTest(unittest.TestCase):
             "cover": SimpleNamespace(duration=self.duration),
             "song_source": SimpleNamespace(get_input_recording=self.resolve_source),
             "cover_voices": self.voice_api,
-            "cover_title": SimpleNamespace(catalog_title=None, saved_title=None, tagged_title=lambda _: ""),
+            "cover_title": SimpleNamespace(recording_title=self.recording_title),
             "fish_web": SimpleNamespace(run_web=self.web, MAX_MB={"split":32})}))
 
     @staticmethod
@@ -97,6 +98,45 @@ class PaidRenderTest(unittest.TestCase):
         self.assertEqual(again["usage"], {s:{"kind":"cached","credits":0} for s in ("split","convert")})
         self.assertFalse((self.root / "jobs2/mixes").exists())
         self.assertEqual([s for s, _, _ in self.calls], ["split", "convert", "convert"])
+
+    def test_same_recording_bytes_keep_different_titles_and_catalog_ids(self):
+        from cover_library import lookup
+
+        runner.seed(runner.digest_file(self.source), 0, 1, self.source, self.source, self.source, self.model)
+        self.resolve_source.side_effect = [("123", self.source), ("456", self.source), ("789", self.source)]
+        self.recording_title.side_effect = ["歌名甲", "歌名乙", "歌名甲"]
+        results = [runner.render(song.zfill(24), {"song": song, "full": True}, self.root / song, lambda _: None)
+                   for song in ("123", "456", "789")]
+        self.assertEqual([row["parts"]["file"]["fileName"] for row in results],
+                         ["歌名甲.mp3", "歌名乙.mp3", "歌名甲.mp3"])
+        self.assertEqual([row["parts"]["backing"]["fileName"] for row in results],
+                         ["歌名甲-原曲伴奏.mp3", "歌名乙-原曲伴奏.mp3", "歌名甲-原曲伴奏.mp3"])
+        self.assertEqual(self.calls, [])
+        recipes = [dict(version=runner.MIX_VERSION, sourceSha256=runner.digest_file(self.source),
+                        startFrames=0, frames=runner.INPUT_RATE, sampleRate=runner.INPUT_RATE,
+                        voiceId=self.model, louder=False, songId=song, title=title)
+                   for song, title in (("123", "歌名甲"), ("456", "歌名乙"), ("789", "歌名甲"))]
+        archives = [lookup(runner.FREE_ROOT, "paid", recipe)["mix"] for recipe in recipes]
+        self.assertEqual(len({path.parent for path in archives}), 3)
+
+    def test_legacy_paid_mix_is_migrated_with_current_names_and_without_new_charges(self):
+        from cover_library import ROLES, archive
+
+        old_mix = self.root / "旧标题.mp3"
+        old_mix.write_bytes(b"fixture mp3")
+        legacy = dict(version=runner.MIX_VERSION, sourceSha256=runner.digest_file(self.source),
+                      startFrames=0, frames=runner.INPUT_RATE, sampleRate=runner.INPUT_RATE,
+                      voiceId=self.model, louder=False)
+        archive(runner.FREE_ROOT, "paid", legacy, "旧标题", "Fish", 0, 1,
+                {role: (old_mix, "旧标题-" + role + ".mp3") for role in ROLES["paid"]})
+        self.resolve_source.return_value = ("123", self.source)
+        self.recording_title.side_effect = ["曲库标题"]
+        result = runner.render("2" * 24, {"song": "123", "full": True}, self.root / "migrated", lambda _: None)
+        self.assertTrue(result["cached"])
+        self.assertEqual(result["parts"]["file"]["fileName"], "曲库标题.mp3")
+        self.assertEqual(result["parts"]["backing"]["fileName"], "曲库标题-原曲伴奏.mp3")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(result["usage"], {s:{"kind":"cached","credits":0} for s in ("split", "convert")})
 
     def test_transient_convert_can_retry_the_same_job_with_its_split_cache(self):
         self.actions = [{"state":"ready","files":{"vocals":self.source,"backing":self.source}},

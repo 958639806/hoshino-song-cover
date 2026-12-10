@@ -7,6 +7,7 @@ import unicodedata
 from urllib.parse import parse_qs, urlsplit
 
 from cover_voices import BUILT_INS, DEFAULT_VOICE, voice_catalog
+from song_source import cached_song_title
 
 
 def label(value, limit):
@@ -33,21 +34,6 @@ def save_title(path, title):
         pending.replace(path)
 
 
-def catalog_title(song):
-    import requests
-
-    try:
-        r = requests.get("https://music.163.com/api/song/detail/", params={"ids": "[" + song + "]"},
-                         headers={"Referer": "https://music.163.com/"}, timeout=(2, 3), allow_redirects=False)
-        if r.status_code == 200:
-            for item in r.json().get("songs") or []:
-                if isinstance(item, dict) and str(item.get("id")) == song:
-                    return label(item.get("name"), 128)
-    except (requests.RequestException, ValueError, AttributeError, TypeError):
-        pass
-    return ""
-
-
 def tagged_title(source):
     import imageio_ffmpeg
 
@@ -66,31 +52,22 @@ def tagged_title(source):
 
 
 def display_title_path(base, job_id):
-    return base / "background" / "titles" / (job_id + ".txt")
+    return base / "background" / "titles" / (job_id + ".v2.txt")
 
 
-def remember_title(base, job_id, song, source):
-    """Called outside the queue transaction with the recording the worker actually decoded."""
-    if job_id and not re.fullmatch(r"[a-f0-9]{24}", job_id):
+def recording_title(base, song, source):
+    if song:
+        return label(cached_song_title(base, song), 128) or "网易云歌曲 " + song
+    return tagged_title(source) or label(source.stem, 128) or "翻唱选曲"
+
+
+def remember_title(base, job_id, title):
+    """Store the verified recording name for local-only delivery status lookups."""
+    if not job_id or not re.fullmatch(r"[a-f0-9]{24}", job_id):
         return
     try:
-        job_file = display_title_path(base, job_id) if job_id else None
-        if job_file and saved_title(job_file):
-            return
-        title = ""
-        if song and re.fullmatch(r"[1-9][0-9]{0,14}", song):
-            track_file = base / "downloads" / song / "title.txt"
-            title = saved_title(track_file)
-            if not title:
-                title = catalog_title(song) or tagged_title(source)
-                if title:
-                    save_title(track_file, title)
-        elif job_file:
-            title = tagged_title(source) or label(source.stem, 128)
-        if job_file and (title or song):
-            save_title(job_file, title or "网易云歌曲 " + song)
+        save_title(display_title_path(base, job_id), title)
     except OSError:
-        # The validated MP3 can still be sent using its source-derived fallback.
         pass
 
 
@@ -117,9 +94,11 @@ def cover_file_name(argv, job_id, *, base, include_voice=True):
     if not title:
         song = numeric_id(options.get("song", ""))
         if song:
-            title = saved_title(base / "downloads" / song / "title.txt") or "网易云歌曲 " + song
+            title = label(cached_song_title(base, song), 128) or "网易云歌曲 " + song
         elif options.get("audio"):
-            title = label(Path(options["audio"]).stem, 128)
+            if re.fullmatch(r"[a-f0-9]{24}", job_id):
+                title = saved_title(display_title_path(base, job_id).with_name(job_id + ".txt"))
+            title = title or label(Path(options["audio"]).stem, 128)
     stem = title or "翻唱选曲"
     if include_voice:
         model = options.get("voice", DEFAULT_VOICE)

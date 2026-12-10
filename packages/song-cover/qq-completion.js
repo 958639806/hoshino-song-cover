@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { lstat, open, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const minute = 60_000;
 const receiptLifetime = 60 * minute;
 const mediaRoot = join(homedir(), ".openclaw", "media", "outbound", "song-cover");
 const originKey = Symbol.for("openclaw.hoshino-song-cover.qq-origins.v1");
 const origins = process[originKey] ??= new Map();
+const utteranceReader = Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1");
 const groupManager = Symbol.for("openclaw.qqControlledMediaJobs.v1");
 const guardKey = Symbol.for("openclaw.qqGroupOwnerGuard");
 const keyFor = (account, message) => JSON.stringify([account, message]);
@@ -157,29 +159,64 @@ export function resolveQqCoverRequester(ctx,runId) {
 }
 
 export function hasUnavailableQqVoiceTranscript({requester,rawSourceId,sessionKey}) {
-  if (requester?.channel !== "qqbot" || !rawSourceId) return false;
-  const origin = verifiedOrigin(keyFor(requester.accountId,rawSourceId));
-  return Boolean(origin?.voiceTranscriptUnavailable && sameSession(sessionKey,origin) &&
-    sameId(requester.senderId,origin.senderId));
+  return Boolean(coverOrigin({requester,rawSourceId,sessionKey})?.voiceTranscriptUnavailable);
 }
 
-function unavailableVoiceTranscript(event, sourceId) {
+function coverOrigin({requester,rawSourceId,sessionKey}) {
+  if (requester?.channel !== "qqbot" || !rawSourceId) return;
+  const origin = verifiedOrigin(keyFor(requester.accountId,rawSourceId));
+  if (origin && sameSession(sessionKey,origin) && sameId(requester.senderId,origin.senderId)) return origin;
+}
+
+export function readQqCoverUtterance(snapshot) {
+  const origin = coverOrigin(snapshot);
+  if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
+}
+
+export function isCurrentQqCoverAudio(snapshot, path) {
+  const origin = coverOrigin(snapshot);
+  return origin?.utterance?.kind === "text" && origin.audioInputs?.length === 1 && origin.audioInputs[0] === path;
+}
+
+function coverUtterance(accepted) {
+  if (!["text", "voice"].includes(accepted?.kind) || !validUtteranceText(accepted.text)) return;
+  const {kind, text, source, alternateText} = accepted;
+  if (source === undefined && alternateText === undefined) return Object.freeze({kind, text});
+  if (kind !== "voice" || !["asr", "stt", "local-whisper"].includes(source)) return;
+  if (alternateText === undefined) return Object.freeze({kind, text, source});
+  if (source === "asr" && validUtteranceText(alternateText)) {
+    return Object.freeze({kind, text, source, alternateText});
+  }
+}
+
+function validUtteranceText(text) {
+  return typeof text === "string" && text.length <= 2048 && Boolean(text.trim());
+}
+
+function unavailableVoiceTranscript(event, sourceId, accepted) {
+  const facts = event.media ?? event.originalMedia;
+  if (!Array.isArray(facts)) return false;
+  const media = facts.filter(item => item?.messageId === sourceId);
+  if (media?.length !== 1) return false;
+  const [audio] = media;
+  if (typeof audio.contentType !== "string" || !audio.contentType.startsWith("audio/") ||
+      audio.transcribed === true) return false;
+  if (accepted?.kind === "voice_unavailable") return audio.nativeVoice === true;
+  if (accepted) return false;
   // For QQ voice-only input the hook falls back to the rendered QQ envelope
   // because RawBody and BodyForCommands are empty. Require exact media provenance.
   if (typeof event.content !== "string") return false;
   const envelope = /^\[qqbot(?: [^\]\r\n]*)?\] (?:(?:\(sender\)|[^\[\]\r\n]+): )?([^\r\n]+)$/u.exec(event.content.trim());
-  if (!envelope || !/^\[Voice message(?: \((?:\d+s|\d+:\d{2})\))?\] \[Voice message - transcription (?:unavailable|failed)\]$/u.test(envelope[1])) return false;
-  const media = event.media ?? event.originalMedia;
-  if (!Array.isArray(media) || media.length !== 1) return false;
-  const [audio] = media;
-  return audio?.messageId === sourceId && typeof audio.contentType === "string" &&
-    audio.contentType.startsWith("audio/") && audio.transcribed !== true;
+  return Boolean(envelope && /^\[Voice message(?: \((?:\d+s|\d+:\d{2})\))?\] \[Voice message - transcription (?:unavailable|failed)\]$/u.test(envelope[1]));
 }
 
 function indexAdmission(record,key,event) {
   const digest=createHash("sha256").update(JSON.stringify(["qqbot",record.accountId.toLowerCase(),record.to,record.replyToId])).digest("hex");
   remember(bridge.admissions,"channel-user:v1:"+digest,key);
-  if (!bridge.assets.has(key)) remember(bridge.assets,key,(event.media ?? []).map(m=>m.path).filter(p=>typeof p==="string"));
+  if (!bridge.assets.has(key)) remember(bridge.assets,key,(event.media ?? [])
+    .filter(m=>(m.messageId == null || m.messageId === record.replyToId) &&
+      !(record.utterance?.kind === "voice" && m.contentType?.startsWith("audio/")))
+    .map(m=>m.path).filter(p=>typeof p==="string"));
   if (isId(event.runId)) rememberRun(keyFor(record.sessionKey,event.runId),key);
 }
 
@@ -189,16 +226,27 @@ export function registerQqCoverOrigins(api) {
     const record = {
       accountId: ctx.accountId, senderId: e.senderId, sessionKey: ctx.sessionKey,
       to: ctx.conversationId, replyToId: e.messageId, receivedAt: e.timestamp,
-      voiceTranscriptUnavailable:unavailableVoiceTranscript(e,e.messageId),
     };
     if (!validRoute(record) || e.metadata?.originatingTo !== record.to ||
         (e.sessionKey && e.sessionKey !== record.sessionKey)) return;
+    const accepted = process[utteranceReader]?.(e, ctx);
+    record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted);
+    record.utterance = coverUtterance(accepted);
+    record.audioInputs = (e.media ?? []).filter(media => media?.messageId === record.replyToId &&
+      media.contentType?.startsWith("audio/")).map(media => media.path ?? null);
     const key = keyFor(record.accountId, record.replyToId);
     const prior = origins.get(key);
     if (prior) {
       if (prior.to !== record.to || !sameId(prior.senderId,record.senderId) || !sameSession(record.sessionKey,prior)) {
         prior.conflict = true;
       }
+      if (prior.utterance && record.utterance && !isDeepStrictEqual(prior.utterance, record.utterance)) {
+        prior.conflict = true;
+      }
+      if ((prior.voiceTranscriptUnavailable && record.utterance) ||
+          (record.voiceTranscriptUnavailable && prior.utterance)) prior.conflict = true;
+      if (!isDeepStrictEqual(prior.audioInputs, record.audioInputs)) prior.conflict = true;
+      prior.utterance ??= record.utterance;
       prior.voiceTranscriptUnavailable ||= record.voiceTranscriptUnavailable;
       if (!prior.conflict) indexAdmission(prior,key,e);
       return;
@@ -278,7 +326,9 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
   if ((delivery?.channel && delivery.channel !== "qqbot") ||
       (delivery?.accountId && delivery.accountId !== r.accountId) ||
       (delivery?.to && !sameTarget(delivery.to, origin.to))) return null;
-  return Object.freeze({ ...origin, senderId: r.senderId, runId: snapshot.runId, sourceMessageId: r.sourceMessageId });
+  const {accountId, sessionKey, to, replyToId, receivedAt} = origin;
+  return Object.freeze({accountId, sessionKey, to, replyToId, receivedAt,
+    senderId:r.senderId, runId:snapshot.runId, sourceMessageId:r.sourceMessageId});
 }
 
 async function checkArtifact(artifact) {

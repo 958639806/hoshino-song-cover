@@ -9,7 +9,7 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, markCoverChoices, submitCoverOnce, assertPreparedCoverCurrent } from "./cover-dialog.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -36,6 +36,8 @@ const parameters = {
     jobId: { type: "string", pattern: "^[a-f0-9]{24}$", description: "在原 QQ 会话查询此任务；明确要领取时加 collect:true" },
     collect: { type: "boolean", const: true, description: "用户明确要求领取或重发成品时，与 jobId 一起传" },
     song: { type: "string", description: "网易云歌曲 ID、歌名、官方歌曲链接或歌曲搜索页" },
+    artist: { type: "string", minLength: 1, maxLength: 160, description: "点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。" },
+    choice: { type: "integer", minimum: 1, maximum: 4, description: "点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
     audio: { type: "string", description: "用户上传音频的 inbound 绝对路径" },
     lyrics: { type: "string", description: "可选的原文 LRC 附件绝对路径" },
     voice: { type: "string", minLength: 1, maxLength: 2048, description: "指定的 Fish 音色别名、32 位模型 ID 或官方模型链接，省略时使用配置的默认音色" },
@@ -53,7 +55,9 @@ function validateOrderFields(args) {
   const invalid = Object.entries(args).find(([name, value]) => {
     if (!Object.hasOwn(properties, name)) return true;
     const rule = properties[name];
-    if (typeof value !== rule.type || (rule.enum && !rule.enum.includes(value))) return true;
+    if ((rule.type === "integer" ? !Number.isSafeInteger(value) : typeof value !== rule.type) ||
+        (rule.enum && !rule.enum.includes(value))) return true;
+    if (typeof value === "string") return value.length < rule.minLength || value.length > rule.maxLength;
     if (typeof value !== "number") return false;
     return !Number.isFinite(value) || value < rule.minimum || value > rule.maximum || value <= rule.exclusiveMinimum;
   });
@@ -71,7 +75,7 @@ function workerArguments(args) {
     if (args.method === "freevc") throw new Error("选择 Fish 音色请使用 Fish 翻唱。");
   }
   const flags = {
-    song: "--song", audio: "--audio", lyrics: "--lyrics", start: "--start", seconds: "--seconds",
+    song: "--song", artist: "--artist", audio: "--audio", lyrics: "--lyrics", start: "--start", seconds: "--seconds",
     method: "--method", voice: "--voice", backingDb: "--backing-db", backingTrimDb: "--backing-trim-db"
   };
   const argv = [];
@@ -432,7 +436,8 @@ export default definePluginEntry({
                   "。请在原来点歌的会话核对任务号。" }], details: { jobId: job.jobId, state: "not_found" } };
               }
             } else {
-              const prepared = prepareCover(snapshot,args,"ordinary");
+              const prepared = await prepareCover(api,snapshot,args,"ordinary",
+                {signal,assertCurrent:()=>toolContext.assertInvocationCurrent?.()});
               if (prepared.kind !== "order") {
                 return {content:[{type:"text",text:prepared.text}],details:{state:prepared.kind}};
               }
@@ -441,7 +446,12 @@ export default definePluginEntry({
               const requestKey = hashParts(scope, route.replyToId);
               try {
                 toolContext.assertInvocationCurrent?.();
-                job = await submitCoverOnce(snapshot,prepared,() => jobCommand(api, "submit", {scope,requestKey,argv,route}));
+                job = await submitCoverOnce(snapshot,prepared,() => {
+                  signal?.throwIfAborted();
+                  toolContext.assertInvocationCurrent?.();
+                  assertPreparedCoverCurrent(snapshot,prepared);
+                  return jobCommand(api, "submit", {scope,requestKey,argv,route});
+                });
               } catch (error) {
                 if (error.state !== "needs_song") throw error;
                 signal?.throwIfAborted();
@@ -451,7 +461,7 @@ export default definePluginEntry({
                   songIds.every(song => typeof song === "string" && /^[1-9]\d{0,14}$/u.test(song)) &&
                   new Set(songIds).size === songIds.length;
                 if (validChoices) markCoverChoices(snapshot,prepared,songIds);
-                const instruction = "请告诉我你指的是哪个录音。之前选的音色和范围会保留。";
+                const instruction = "\n可以直接回复序号、歌手或版本。之前选的模式、音色和范围会保留。";
                 return {content:[{type:"text",text:error.message+instruction}],
                   details:{state:"needs_song", ...(validChoices ? {songIds} : {})}};
               }

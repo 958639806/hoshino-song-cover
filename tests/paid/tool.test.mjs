@@ -14,7 +14,7 @@ const shim=(s)=>({url:"data:text/javascript,"+encodeURIComponent(s),shortCircuit
 registerHooks({resolve(s,c,next){
   if(s==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if(s==="./qq-completion.js")return shim(`export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;
-    export const hasUnavailableQqVoiceTranscript=()=>false;
+    export const hasUnavailableQqVoiceTranscript=()=>false,readQqCoverUtterance=()=>undefined,isCurrentQqCoverAudio=()=>false;
     export const registerQqCoverOrigins=(a,f)=>{a.received=f};
     export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}}
     export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value);
@@ -170,7 +170,7 @@ test("only a bound model invocation submits, then reports every paid output and 
   };
   const c=ctx("bound-create");
   await assert.rejects(invoke({action:"voices"},c,{mode:"paid",song:"12345"}),/未绑定/u);
-  await assert.rejects(invoke({mode:"paid",audio:"/wrong/inbound"},c),/授权/u);
+  assert.match((await invoke({mode:"paid",audio:"/wrong/inbound"},c)).content[0].text,/网易云歌曲链接/u);
   assert.equal(ops.length,0);
   const voices=await invoke({action:"voices"},c);
   assert.match(voices.content[0].text,/参考声（默认）/u);
@@ -197,7 +197,7 @@ test("only a bound model invocation submits, then reports every paid output and 
   const submits=ops.filter(v=>v.op==="submit").length;
   const choices=await viaTitle("同名","ambiguous");
   assert.equal(choices.details.state,"needs_song");
-  assert.match(choices.content[0].text,/同名 — 歌手甲（12345）、同名（12346）/u);
+  assert.match(choices.content[0].text,/1\. 同名 · 歌手甲\n2\. 同名/u);
   assert.equal(ops.filter(v=>v.op==="submit").length,submits);
   for(const state of ["queued","running"]){
     submitState=state;

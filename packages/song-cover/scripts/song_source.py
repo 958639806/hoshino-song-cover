@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 import re
@@ -9,10 +10,11 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from cover import file_key, lock_directory, parse_song_id
-from song_catalog import choose_song, search_title
+from song_catalog import catalog_title, choose_song, search_title
 
 
+SOURCE_VERSION = 2
+SOURCE_FIELDS = ("song_id", "title", "provider", "quality", "trial", "format", "bytes", "sha256")
 DOWNLOAD_ERRORS = {
     (401, "web_download_login_expired"): "网易云登录已过期，需要重新授权后再点歌。",
     (403, "web_download_login_required"): "这首歌需要网易云账号登录后才能申请完整原曲。",
@@ -38,13 +40,15 @@ def download_failure(response):
     return f"网易云未能取得完整原曲（HTTP {status}），请稍后重试或上传音频。"
 
 
-def song_id(text, downloads=None):
+def song_id(text, downloads=None, artist=None):
+    from cover import parse_song_id
+
     text = text.strip()
     url = urlsplit(text)
     if url.hostname != "163cn.tv":
         title = search_title(text)
         if downloads is not None and title:
-            return choose_song(downloads, title)
+            return choose_song(downloads, title, artist)
         return parse_song_id(text)
     if url.scheme == "http" and url.netloc == "163cn.tv":
         text = url._replace(scheme="https").geturl()
@@ -61,12 +65,12 @@ def song_id(text, downloads=None):
     raise ValueError("短链未解析出歌曲，请提供网易云数字 ID。")
 
 
-def get_input_recording(base, media, song, audio):
+def get_input_recording(base, media, song, audio, artist=None):
     """Resolve a NetEase recording or the file attached to this media directory."""
     if bool(song) == bool(audio):
         raise ValueError("请选择一首网易云歌曲或一份本次上传的音频。")
     if song:
-        number = song_id(str(song), base / "downloads")
+        number = song_id(str(song), base / "downloads", artist)
         return number, get_recording(base, number)
     if not isinstance(audio, (Path, str)):
         raise ValueError("请选择本次上传的音频附件。")
@@ -79,19 +83,75 @@ def get_input_recording(base, media, song, audio):
     return None, source
 
 
-def cached_recording(directory, song):
+def manifest_key(meta):
+    # Detect a partially edited or mismatched manifest, not a forged local manifest.
+    fields = [meta.get(key) for key in SOURCE_FIELDS]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def source_manifest(directory, song):
     manifest = directory / "source.json"
-    if manifest.is_file():
+    if manifest.is_symlink() or not manifest.is_file():
+        return None
+    try:
         meta = json.loads(manifest.read_text(encoding="utf8"))
-        if (meta.get("song_id") == song and meta.get("quality") == "standard"
-                and meta.get("format") in {"flac", "mp3"}):
-            source = directory / ("source." + meta["format"])
-            if source.is_file() and source.stat().st_size == meta.get("bytes") and file_key(source) == meta.get("sha256"):
-                return source
-    return None
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(meta, dict) or meta.get("song_id") != song or meta.get("quality") != "standard"
+            or meta.get("provider") != "netease" or meta.get("trial") is not False
+            or meta.get("format") not in ("flac", "mp3") or type(meta.get("bytes")) is not int
+            or meta["bytes"] <= 0 or not isinstance(meta.get("sha256"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", meta["sha256"])):
+        return None
+    if "version" not in meta:
+        return meta if "identity" not in meta else None
+    title = meta.get("title")
+    if (type(meta["version"]) is not int or meta["version"] != SOURCE_VERSION
+            or not isinstance(title, str) or len(title) > 1024
+            or any("\ud800" <= c <= "\udfff" for c in title) or meta.get("identity") != manifest_key(meta)):
+        return None
+    return meta
+
+
+def cached_song_title(base, song):
+    meta = source_manifest(base / "downloads" / song, song)
+    return meta["title"] if meta is not None and meta.get("version") == SOURCE_VERSION else ""
+
+
+def write_manifest(path, meta, title):
+    bound = {key: meta[key] for key in SOURCE_FIELDS if key != "title"}
+    bound.update(version=SOURCE_VERSION, title=title)
+    bound["identity"] = manifest_key(bound)
+    path.write_text(json.dumps(bound, ensure_ascii=False), encoding="utf-8")
+
+
+def cached_recording(directory, song):
+    from cover import file_key
+
+    meta = source_manifest(directory, song)
+    if meta is None:
+        return None
+    source = directory / ("source." + meta["format"])
+    if (source.is_symlink() or not source.is_file() or source.stat().st_size != meta["bytes"]
+            or file_key(source) != meta["sha256"]):
+        return None
+    if meta.get("version") != SOURCE_VERSION or not meta["title"]:
+        # Older manifests were written after the trusted download endpoint checked the upstream ID.
+        # Their detached title files were never tied to that verification.
+        title = catalog_title(song)
+        if title:
+            with tempfile.TemporaryDirectory(dir=directory) as staging:
+                pending = Path(staging) / "source.json"
+                write_manifest(pending, meta, title)
+                pending.replace(directory / pending.name)
+    return source
 
 
 def get_recording(base, song):
+    from cover import file_key, lock_directory
+
+    if not isinstance(song, str) or not re.fullmatch(r"[1-9][0-9]{0,14}", song):
+        raise ValueError("请输入有效的网易云歌曲 ID。")
     directory = base / "downloads" / song
     with ExitStack() as stack:
         # Both engines share this cache and the same download entitlement.
@@ -121,11 +181,17 @@ def get_recording(base, song):
             raise ValueError("下载接口连接失败，请稍后重试或上传音频。") from None
         if res.status_code != 200:
             raise ValueError(download_failure(res))
-        meta = res.json()
-        if (meta.get("provider") != "netease" or meta.get("trial") is not False
-                or meta.get("format") not in {"mp3", "flac"} or type(meta.get("bytes")) is not int
-                or meta["bytes"] <= 0):
+        try:
+            meta = res.json()
+        except ValueError:
+            meta = None
+        if (not isinstance(meta, dict) or meta.get("provider") != "netease" or meta.get("trial") is not False
+                or meta.get("format") not in ("mp3", "flac") or type(meta.get("bytes")) is not int
+                or meta["bytes"] <= 0 or not isinstance(meta.get("url"), str)):
             raise ValueError("接口未返回该曲的完整下载授权。")
+        for key in ("id", "song_id", "songId"):
+            if key in meta and str(meta[key]) != song:
+                raise ValueError("下载接口返回的曲目与请求的网易云歌曲 ID 不一致。")
         cdn = urlsplit(meta["url"])
         if cdn.scheme != "https" or not re.fullmatch(r"m\d+\.music\.126\.net", cdn.netloc):
             raise ValueError("下载地址不是预期的网易云 CDN。")
@@ -155,8 +221,10 @@ def get_recording(base, song):
                 raise ValueError("网易云原曲下载不完整。")
             manifest = {key: meta[key] for key in ("format", "bytes", "provider", "trial")}
             manifest.update(song_id=song, quality="standard", sha256=file_key(audio))
+            if "sha256" in meta and meta["sha256"] != manifest["sha256"]:
+                raise ValueError("网易云原曲与下载接口返回的文件校验值不一致。")
             header = Path(staging) / "source.json"
-            header.write_text(json.dumps(manifest))
+            write_manifest(header, manifest, catalog_title(song))
             final = directory / audio.name
             audio.replace(final)
             header.replace(directory / header.name)

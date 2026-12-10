@@ -18,7 +18,7 @@ from song_source import get_input_recording
 from fish_lines import lyric_language, lyrics_for, separate_phrase
 from cover_voices import resolve_voice, voice_catalog
 from cover_progress import JOB_ENV, report as report_progress
-from cover_title import display_title_path, remember_title, saved_title, tagged_title
+from cover_title import recording_title, remember_title
 from cover_library import archive, label, lookup, ordinary_recipe, sha
 from existing_fish_split import verified_fish_split
 from render_resources import model_admission, protect_gateway
@@ -174,9 +174,10 @@ def make_cover(args):
         raise ValueError("指定 Fish 音色时请选择 Fish 翻唱。")
     voice_id = resolve_voice(requested_voice) if args.method == "fish" else None
 
-    song, source = get_input_recording(BASE, MEDIA, args.song, args.audio)
+    song, source = get_input_recording(BASE, MEDIA, args.song, args.audio, artist=getattr(args, "artist", None))
     source_key = file_key(source)
-    remember_title(BASE, os.environ.get(JOB_ENV), song, source)
+    title = recording_title(BASE, song, source)
+    remember_title(BASE, os.environ.get(JOB_ENV), title)
     total = duration(source)
     # Optional operator-authored scores are scoped to the exact recording digest.
     recipe = BASE / "recipes" / source_key
@@ -249,11 +250,12 @@ def make_cover(args):
     validate_output(Path("cover.mp3"), 0, args.backing_trim_db if auto else args.backing_db)
     key = digest("cover-v1", source_key, start, seconds, voice_key)
     export_version = "mp3-tp1-" + BALANCE_VERSION if auto else "mp3-tp1"
-    def output_for(job_key):
-        export_id = digest(MIX_VERSION, export_version, job_key, args.backing_db, args.backing_trim_db)[:24]
-        return MEDIA / "outbound/song-cover" / (export_id + ".mp3")
+    def exports_for(job_key):
+        legacy = digest(MIX_VERSION, export_version, job_key, args.backing_db, args.backing_trim_db)
+        export_id = digest(legacy, song, title)[:24]
+        return MEDIA / "outbound/song-cover" / (export_id + ".mp3"), ordinary_recipe(legacy[:24])
 
-    result = output_for(key)
+    result, legacy = exports_for(key)
     work = BASE / "cache" / "jobs" / key
     stems = BASE / "cache" / "stems" / digest(source_key, origin, stop)
     full_stems = stems.parent / digest(source_key, 0., total)
@@ -264,7 +266,8 @@ def make_cover(args):
             and not (result.is_file() and (work / (result.stem + ".json")).is_file())
             and not all((stems / name).is_file() for name in ("guide.wav", "back.wav"))
             and not full_stems_cover(full_stems, stop, total)
-            and not lookup(BASE, "ordinary", ordinary_recipe(result.stem))):
+            and not lookup(BASE, "ordinary", ordinary_recipe(result.stem))
+            and not lookup(BASE, "ordinary", legacy)):
         paid_split = verified_fish_split(split_folder, source, source_key, total)
         if paid_split:
             key = digest(key, paid_split[2]["provider"], paid_split[2]["originalVocalSha256"],
@@ -272,7 +275,7 @@ def make_cover(args):
             if start > 0:
                 key = digest(key, "mp3-decoded-trim-v1")
             work = BASE / "cache" / "jobs" / key
-            result = output_for(key)
+            result, legacy = exports_for(key)
             origin = 0.
     receipt = work / (result.stem + ".json")
     route = ("fish-score" if use_score else "fish-phoneme") if args.method == "fish" else "bs-roformer-freevc"
@@ -281,13 +284,14 @@ def make_cover(args):
     with lock_directory(work), model_admission(BASE) as reserve_model:
         identity = ordinary_recipe(result.stem)
         archived = lookup(BASE, "ordinary", identity)
-        if archived and (not result.is_file() or sha(result) != sha(archived["mix"])):
+        previous = archived or lookup(BASE, "ordinary", legacy)
+        if previous and (not result.is_file() or sha(result) != sha(previous["mix"])):
             result.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=result.parent) as tmp:
                 restored = Path(tmp) / "restored.mp3"
-                shutil.copyfile(archived["mix"], restored)
+                shutil.copyfile(previous["mix"], restored)
                 restored.replace(result)
-        reused = archived is not None or (result.is_file() and receipt.is_file())
+        reused = previous is not None or (result.is_file() and receipt.is_file())
         if not reused:
             dry, backing = work / "sung.wav", work / "back.wav"
             if use_score:
@@ -389,14 +393,10 @@ def make_cover(args):
                 atomic_report(receipt, measure)
         report_progress("verifying")
         actual = check_length(result, seconds, .12)
-        current_job = os.environ.get(JOB_ENV, "")
-        title = saved_title(display_title_path(BASE, current_job)) if re.fullmatch(r"[a-f0-9]{24}", current_job) else ""
-        if not title and song:
-            title = saved_title(BASE / "downloads" / song / "title.txt")
-        title = title or tagged_title(source) or ("网易云歌曲 " + song if song else source.stem)
         voice = "FreeVC" if args.method == "freevc" else next(
             (v["name"] for v in voice_catalog() if v["id"] == voice_id), "Fish " + voice_id[:8])
         settings = dict(version=MIX_VERSION, export=export_version, sourceSha256=source_key,
+                        songId=song,
                         start=start, seconds=seconds, method=args.method, voiceId=voice_id, vocalRecipe=voice_key,
                         backingDb=args.backing_db, backingTrimDb=args.backing_trim_db, cacheId=result.stem)
         if paid_split:
@@ -418,6 +418,7 @@ def main():
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--song")
     src.add_argument("--audio", type=Path)
+    parser.add_argument("--artist", help="按网易云歌名搜索时限定歌手")
     parser.add_argument("--method", choices=["fish","freevc"], default="fish")
     parser.add_argument("--voice", help="Fish 音色别名、模型 ID 或模型链接，未指定时使用配置的默认音色")
     parser.add_argument("--lyrics", type=Path, help="已上传的 UTF-8 原文 LRC 歌词")

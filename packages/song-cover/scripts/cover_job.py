@@ -112,7 +112,7 @@ def checked_args(args):
             raise ValueError("翻唱参数重复。")
         if flag == "--full" and not sep:
             pass
-        elif flag not in {"--song","--audio","--lyrics","--method","--voice","--start","--seconds",
+        elif flag not in {"--song","--artist","--audio","--lyrics","--method","--voice","--start","--seconds",
                            "--backing-db","--backing-trim-db"} or not value:
             raise ValueError("翻唱参数无效。")
         elif flag == "--method" and value not in {"fish","freevc"}:
@@ -135,7 +135,7 @@ def checked_args(args):
             if flag in {"--backing-db", "--backing-trim-db"} and not -24 <= number <= 24:
                 raise ValueError("伴奏增益需要在 -24 到 24 dB 之间。")
         options[flag] = value
-    if (("--audio" in options) == ("--song" in options) or
+    if (("--audio" in options) == ("--song" in options) or ("--artist" in options and "--song" not in options) or
             ("--seconds" in options and "--full" in options) or
             ("--backing-trim-db" in options and "--backing-db" in options)):
         raise ValueError("翻唱输入或参数组合无效。")
@@ -480,6 +480,7 @@ def handle(command, data):
         request = check_hex(data.get("requestKey"), 64)
         raw_args = args = checked_args(data.get("argv"))
         options = json.loads(args)
+        artist = next((arg[9:] for arg in options if arg.startswith("--artist=")), None)
         selection_error = None
         for index, arg in enumerate(options):
             title = search_title(arg[7:]) if arg.startswith("--song=") else None
@@ -489,8 +490,9 @@ def handle(command, data):
                 bound = reader.execute("SELECT 1 FROM requests WHERE scope=? AND key=?", (scope, request)).fetchone()
             if not bound:
                 try:
-                    options[index] = "--song=" + choose_song(ROOT.parent / "downloads", title)
-                    args = json.dumps(sorted(options), ensure_ascii=False)
+                    options[index] = "--song=" + choose_song(ROOT.parent / "downloads", title, artist)
+                    args = json.dumps(sorted(arg for arg in options if not arg.startswith("--artist=")),
+                                      ensure_ascii=False)
                 except ValueError as exc:
                     selection_error = exc
             break

@@ -5,7 +5,8 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
-import { prepareCover, submitCoverOnce, markCoverChoices } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, submitCoverOnce, markCoverChoices, assertPreparedCoverCurrent } from "./cover-dialog.js";
+import { intentModelSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
@@ -17,6 +18,8 @@ const schema = {type:"object",additionalProperties:false,properties:{
   action:{type:"string",enum:["order","new","replace","cancel","status","queue","collect","voices"],description:"默认 order。另开点歌用 new，保留模式和范围换曲用 replace。status 可省略任务号查询最近一单。"},
   mode:{type:"string",enum:["ordinary","paid"],description:"只传点歌人已明确选择的模式。"},
   song:{type:"string",minLength:1,maxLength:2048,description:"用户指定的歌名、网易云歌曲 ID 或网易云链接。"},
+  artist:{type:"string",minLength:1,maxLength:160,description:"点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。"},
+  choice:{type:"integer",minimum:1,maximum:4,description:"点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
   audio:{type:"string",minLength:1,maxLength:2048,description:"当前 QQ 消息附件的已授权路径。"},
   start:{type:"number",minimum:0},seconds:{type:"number",exclusiveMinimum:0},full:{type:"boolean"},
   voice:{type:"string",minLength:1,maxLength:2048},louder:{type:"boolean",description:"用户要求加大人声音量。"},
@@ -65,17 +68,17 @@ function payer(api,r) {
 }
 
 async function plannedPaidSong(api, payload) {
-  if (!payload.title) return {payload};
-  const found=await command(api,"lookup-song",{title:payload.title});
+  const {title,artist,...resolved} = payload;
+  if (!title) return {payload:resolved};
+  const found=await command(api,"lookup-song",{title,...(artist ? {artist} : {})});
   const matches=(found.matches || []).filter(m=>/^[1-9]\d{0,14}$/u.test(String(m.id)));
   if (matches.length === 1) {
-    const {title, ...resolved} = payload;
     return {payload:{...resolved,song:String(matches[0].id)}};
   }
-  const list=matches.slice(0,4).map(m=>String(m.title).slice(0,160)+
-    (m.artist ? " — "+String(m.artist).slice(0,100) : "")+"（"+m.id+"）").join("、");
-  const message=list ? "有多个同名录音："+list+"。请选一首，可直接回复歌曲 ID。"
-    : "曲库中没有找到《"+payload.title+"》。请提供网易云链接或歌曲 ID。";
+  const list=matches.slice(0,4).map((m,i)=>(i+1)+". "+String(
+    m.label || [m.title,m.artist].filter(Boolean).join(" · ")).slice(0,300)).join("\n");
+  const message=list ? "网易云搜到多个同名结果。\n"+list+"\n可以直接回复序号、歌手或版本，其他选项会保留。"
+    : "网易云没有找到"+(artist ? artist+"的" : "")+"《"+title+"》。可以发网易云歌曲链接，或换个歌名再搜。";
   return {state:"needs_song",text:message+"本次未提交收费任务。",songIds:matches.slice(0,4).map(m=>String(m.id))};
 }
 
@@ -98,7 +101,13 @@ function hooks(api) {
     map.set(key,value);
   };
   registerQqCoverOrigins(api);
-  api.on("before_prompt_build",(event,ctx)=>{bindQqCoverPrompt(event,ctx);});
+  api.on("before_prompt_build",(event,ctx)=>{
+    const requester=bindQqCoverPrompt(event,ctx);
+    if (api.config?.plugins?.entries?.["hoshino-song-cover"]?.enabled === true) return;
+    if ([ctx.requester?.channel,ctx.channel,ctx.messageProvider,ctx.channelId].includes("qqbot")) {
+      return {appendContext:coverPrompt(requester ? {...ctx,requester} : ctx)};
+    }
+  });
   api.on("before_tool_call",(event,ctx)=>{
     const tool=event.toolName.replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__)/u, "");
     const run=ctx.runId || event.runId, call=event.toolCallId || ctx.toolCallId;
@@ -304,7 +313,9 @@ function recovery(api) {
   });
 }
 
-const configSchema={type:"object",additionalProperties:false,properties:{allowedPayers:{type:"array",items:{
+const configSchema={type:"object",additionalProperties:false,properties:{intentModel:intentModelSchema,
+  intentFallbackModel:{...intentModelSchema, description:"Fallback reviewer when the primary model is unavailable."},
+  allowedPayers:{type:"array",items:{
   type:"object",additionalProperties:false,required:["accountId","senderId"],
   properties:{accountId:{type:"string",minLength:1},senderId:{type:"string",minLength:1}}
 }}}};
@@ -340,11 +351,9 @@ function createPaidCoverTool(api, toolContext) {
     }
     if (!["order","new","replace","cancel"].includes(action) || args.jobId!==undefined ||
         Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))) throw new Error("付费翻唱参数无效。");
-    if (args.audio && !r.readAssets?.includes(args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
-    const prepared=prepareCover(snapshot,args,"paid");
+    const prepared=await prepareCover(api,snapshot,args,"paid",{signal,assertCurrent:checkCurrent,allowPaid:()=>payer(api,r)});
     if (prepared.kind!=="order") return textResult(prepared.kind,prepared.text);
     if (!payer(api,r)) return textResult("denied","此 QQ 账号没有使用付费翻唱额度的授权。");
-    if (prepared.args.audio && !r.readAssets?.includes(prepared.args.audio)) throw new Error("请在当前点歌消息附上已授权的音频。");
     const job=await submitCoverOnce(snapshot,prepared,async()=>{
       const payload={...prepared.args,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route};
       if (payload.song && !/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(payload.song)) {
@@ -352,11 +361,12 @@ function createPaidCoverTool(api, toolContext) {
         delete payload.song;
       }
       const planned=await plannedPaidSong(api,payload);
+      checkCurrent();
+      assertPreparedCoverCurrent(snapshot,prepared);
       if (planned.state==="needs_song") {
         markCoverChoices(snapshot,prepared,planned.songIds);
         return planned;
       }
-      checkCurrent();
       return command(api,"submit",planned.payload);
     });
     if (job.state==="needs_song") return textResult(job.state,job.text);

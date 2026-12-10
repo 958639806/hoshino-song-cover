@@ -13,8 +13,8 @@ ROLES = {"ordinary": {"mix"}, "paid": {"mix", "original_vocal", "backing", "voca
 
 
 def ordinary_recipe(cache_id):
-    # The renderer's export key already encompasses source, timing, voice,
-    # tuned vocal version, accompaniment settings, mixing and encoding versions.
+    # New export keys bind the display name and song ID alongside the render recipe.
+    # Accept legacy keys so existing job receipts can restore their exact audio.
     if not re.fullmatch(r"[0-9a-f]{24}", cache_id):
         raise ValueError("无效的普通翻唱缓存标识。")
     return {"ordinaryExportId": cache_id}
@@ -40,7 +40,7 @@ def recipe_key(recipe):
 
 
 def lookup(base, kind, recipe):
-    """Find by exact recipe, even if a later metadata lookup gives the song another name."""
+    """Find and verify the files for the caller's exact recipe."""
     category = base / "library" / KINDS[kind]
     if category.is_symlink() or category.parent.is_symlink():
         raise ValueError("无效的成品库目录。")

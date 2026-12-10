@@ -11,6 +11,25 @@ def normalized(text):
     return unicodedata.normalize("NFKC", text).strip().casefold()
 
 
+def artist_key(text):
+    return "".join(ch for ch in normalized(text) if not ch.isspace())
+
+
+def catalog_title(song):
+    try:
+        reply = requests.get("https://music.163.com/api/song/detail/", params={"ids": "[" + song + "]"},
+                             headers={"Referer": "https://music.163.com/"}, timeout=(2, 3), allow_redirects=False)
+        if reply.status_code == 200:
+            for item in reply.json().get("songs") or []:
+                if isinstance(item, dict) and str(item.get("id")) == song:
+                    name = item.get("name")
+                    if isinstance(name, str) and 0 < len(name.strip()) <= 1024:
+                        return name.strip()
+    except (requests.RequestException, ValueError, AttributeError, TypeError):
+        pass
+    return ""
+
+
 def search_title(text):
     text = text.strip()
     url = urlsplit(text)
@@ -25,36 +44,49 @@ def search_title(text):
     return None
 
 
+def song_label(track, artists):
+    def display(text, limit):
+        return " ".join(text.split())[:limit] if isinstance(text, str) else ""
+
+    label = f"《{display(track.get('name'), 160)}》"
+    album = track.get("album")
+    duration = track.get("duration")
+    details = ["、".join(display(name, 32) for name in artists)[:100]]
+    if isinstance(album, dict):
+        details.append(display(album.get("name"), 64))
+    if type(duration) is int and duration > 0:
+        minute, second = divmod(round(duration / 1000), 60)
+        details.append(f"{minute}:{second:02}")
+    return " · ".join([label, *filter(None, details)])
+
+
 class SongChoicesRequired(ValueError):
     def __init__(self, matches):
         self.song_ids = [match["id"] for match in matches[:4]]
-        choices = []
-        for match in matches[:4]:
-            artist = re.sub(r"[\s/\\]+", " ", match.get("artist", "")).strip() or "未知歌手"
-            choices.append(f"{artist[:22]}（{match['id']}）")
-        super().__init__("找到多个同名录音，请用歌曲 ID 选择：" + "、".join(choices) + "。")
+        choices = [f"{index}. {match['label']}" for index, match in enumerate(matches[:4], 1)]
+        super().__init__("网易云搜到多个同名结果。\n" + "\n".join(choices))
 
 
-def choose_song(downloads, title):
-    matches = lookup_songs(downloads, title)
+def choose_song(downloads, title, artist=None):
+    matches = lookup_songs(downloads, title, artist=artist)
     if len(matches) == 1:
         return matches[0]["id"]
     if not matches:
-        raise ValueError("网易云曲库没有找到同名录音，请提供官方歌曲链接或歌曲 ID。")
+        label = f"{artist}的《{title}》" if artist else f"《{title}》"
+        raise ValueError(f"网易云没有找到{label}。可以发网易云歌曲链接，或换个歌名再搜。")
     raise SongChoicesRequired(matches)
 
 
-def lookup_songs(downloads, title):
+def lookup_songs(_downloads, title, *, artist=None):
     if not isinstance(title, str) or not 0 < len(title.strip()) <= 160:
         raise ValueError("请指定单一歌曲名。")
     title = title.strip()
     name = normalized(title)
+    if artist is not None and (not isinstance(artist, str) or not 0 < len(artist.strip()) <= 160):
+        raise ValueError("请指定一个要搜索的歌手名称。")
+    performer = artist_key(artist) if artist else ""
+    terms = f"{title} {artist.strip()}" if performer else title
     matches = {}
-    for path in downloads.glob("[0-9]*/title.txt"):
-        if re.fullmatch(r"[1-9][0-9]{0,14}", path.parent.name):
-            label = path.read_text(encoding="utf-8").strip()
-            if normalized(label) == name:
-                matches[path.parent.name] = {"id": path.parent.name, "title": label}
 
     # Stop once ambiguity is established. A partial search cannot establish uniqueness.
     deadline = time.monotonic() + 7
@@ -62,7 +94,7 @@ def lookup_songs(downloads, title):
     try:
         while (remaining := deadline - time.monotonic()) > .1:
             reply = requests.get("https://music.163.com/api/search/get",
-                                 params={"s": title, "type": 1, "limit": 100, "offset": offset},
+                                 params={"s": terms, "type": 1, "limit": 100, "offset": offset},
                                  headers={"Referer": "https://music.163.com", "User-Agent": "Mozilla/5.0"},
                                  timeout=(min(2, remaining / 2), min(4, remaining / 2)))
             reply.raise_for_status()
@@ -84,9 +116,12 @@ def lookup_songs(downloads, title):
                     continue
                 number = str(track.get("id"))
                 if re.fullmatch(r"[1-9][0-9]{0,14}", number):
-                    artists = "、".join(a["name"] for a in track.get("artists") or []
-                                      if isinstance(a, dict) and isinstance(a.get("name"), str))
-                    matches[number] = {"id": number, "title": track["name"], "artist": artists}
+                    artists = [a["name"] for a in track.get("artists") or []
+                               if isinstance(a, dict) and isinstance(a.get("name"), str)]
+                    if performer and all(artist_key(value) != performer for value in artists):
+                        continue
+                    matches[number] = {"id": number, "title": track["name"], "artist": "、".join(artists),
+                                       "label": song_label(track, artists)}
             offset += len(rows)
             if len(matches) > 1 or offset >= result["songCount"]:
                 return list(matches.values())[:10]
@@ -94,6 +129,4 @@ def lookup_songs(downloads, title):
                 break
     except (requests.RequestException, ValueError):
         pass
-    if len(matches) > 1:
-        return list(matches.values())[:10]
-    raise ValueError("网易云曲库搜索未能确认唯一录音，请提供官方歌曲链接或歌曲 ID。")
+    raise ValueError("网易云搜索暂时无法确认结果，请稍后再搜，或发网易云歌曲链接。")

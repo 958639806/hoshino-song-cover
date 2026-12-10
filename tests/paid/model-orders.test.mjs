@@ -105,9 +105,12 @@ test("QQ text only records an ingress receipt; a model tool call binds exactly t
   const nonOwner={senderIsOwner:false};
   p.api.pluginConfig={allowedPayers:[{accountId:"another-account",senderId:sender}]};
   receipt("allowlisted","用积分做个试听");
-  assert.equal((await call("allowlisted",{action:"new",mode:"paid",song:"11001",seconds:30},nonOwner)).details.state,"denied");
+  const order={action:"new",mode:"paid",song:"11001",seconds:30};
+  const commandsBeforeDenial=ops.length;
+  assert.equal((await call("allowlisted",order,nonOwner)).details.state,"denied");
+  assert.equal(ops.length,commandsBeforeDenial);
   p.api.pluginConfig.allowedPayers[0].accountId=account;
-  assert.equal((await call("allowlisted",{mode:"paid"},nonOwner)).details.state,"accepted");
+  assert.equal((await call("allowlisted",order,nonOwner)).details.state,"accepted");
   assert.equal(ops.filter(x=>x.op==="submit").length,2);
   prompt("run-mixed","choose");
   prompt("run-mixed","another-message");

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import soundfile as sf
@@ -17,16 +17,137 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "packages/song-cover/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import cover
+import cover_title
 import cover_voices
 import fish_lines
 import freevc
 import song_source
+import song_catalog
 import score_guide
 import separation
 import worker
 
 
 class PublicWorker(unittest.TestCase):
+    def set_legacy_source(self, base, requested, *, embedded_id=None):
+        folder = base / "downloads" / requested
+        folder.mkdir(parents=True)
+        source = folder / "source.mp3"
+        source.write_bytes(b"example recording")
+        meta = dict(song_id=embedded_id or requested, quality="standard", provider="netease",
+                    trial=False, format="mp3", bytes=source.stat().st_size, sha256=cover.file_key(source))
+        (folder / "source.json").write_text(json.dumps(meta), encoding="utf-8")
+        (folder / "title.txt").write_text("另一首歌", encoding="utf-8")
+        return source
+
+    def test_legacy_source_title_is_confirmed_and_saved_only_for_the_matching_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            source = self.set_legacy_source(base, "123")
+            wrong = self.set_legacy_source(base, "234", embedded_id="456")
+            with patch.object(song_source, "catalog_title", return_value="示例曲") as catalog:
+                self.assertIsNone(song_source.cached_recording(wrong.parent, "234"))
+                catalog.assert_not_called()
+                self.assertEqual(song_source.get_recording(base, "123"), source)
+                self.assertEqual(song_source.get_recording(base, "123"), source)
+                catalog.assert_called_once_with("123")
+            self.assertEqual(cover_title.recording_title(base, "123", source), "示例曲")
+            self.assertEqual(cover_title.cover_file_name(["--song=123"], "a" * 24, base=base, include_voice=False),
+                             "示例曲.mp3")
+
+            manifest = source.parent / "source.json"
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            meta["title"] = "标题不对应"
+            manifest.write_text(json.dumps(meta), encoding="utf-8")
+            self.assertIsNone(song_source.cached_recording(source.parent, "123"))
+            self.assertEqual(song_source.cached_song_title(base, "123"), "")
+
+    def test_legacy_source_remains_available_offline_without_using_unverified_titles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            source = self.set_legacy_source(base, "123")
+            job_id = "b" * 24
+            old_job_title = base / "background" / "titles" / (job_id + ".txt")
+            old_job_title.parent.mkdir(parents=True)
+            old_job_title.write_text("不可信旧文件名", encoding="utf-8")
+            with patch.object(song_source, "catalog_title", return_value=""), \
+                    patch.object(song_source.requests, "post") as post:
+                self.assertEqual(song_source.get_recording(base, "123"), source)
+                post.assert_not_called()
+            with patch.object(cover_title, "tagged_title") as tags:
+                self.assertEqual(cover_title.recording_title(base, "123", source), "网易云歌曲 123")
+                tags.assert_not_called()
+            self.assertEqual(cover_title.cover_file_name(["--song=123"], job_id, base=base, include_voice=False),
+                             "网易云歌曲 123.mp3")
+
+    def test_search_ignores_detached_legacy_title_and_catalog_rejects_wrong_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            self.set_legacy_source(base, "123")
+            result = {"code": 200, "result": {"songCount": 1, "songs": [{"id": 456, "name": "另一首歌"}]}}
+            reply = SimpleNamespace(raise_for_status=lambda: None, status_code=200, json=lambda: result)
+            with patch.object(song_catalog.requests, "get", return_value=reply):
+                self.assertEqual(song_catalog.choose_song(base / "downloads", "另一首歌"), "456")
+            reply.json = lambda: {"songs": [{"id": 456, "name": "不是目标 ID"}]}
+            with patch.object(song_catalog.requests, "get", return_value=reply):
+                self.assertEqual(song_catalog.catalog_title("123"), "")
+
+    def test_download_rejects_a_response_for_another_song_before_fetching(self):
+        meta = dict(id=456, provider="netease", trial=False, format="mp3",
+                    bytes=17, url="https://m1.music.126.net/test")
+        reply = SimpleNamespace(status_code=200, json=lambda: meta)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"HOSHINO_SONG_SOURCE_URL": "https://fixture.example/v1/source"}), \
+                patch.object(song_source.requests, "post", return_value=reply), \
+                patch.object(song_source.requests, "get") as get:
+            with self.assertRaisesRegex(ValueError, "ID 不一致"):
+                song_source.get_recording(Path(tmp), "123")
+            get.assert_not_called()
+
+    def test_netease_search_filters_artist_and_lists_numbered_versions(self):
+        rows = [
+            {"id": 11001, "name": "雨爱", "artists": [{"name": "另一位歌手"}]},
+            {"id": 11002, "name": "雨爱", "artists": [{"name": "DJ冷冰冰"}],
+             "album": {"name": "单曲版"}, "duration": 181000},
+            {"id": 11003, "name": "雨爱", "artists": [{"name": "DJ冷冰冰"}],
+             "album": {"name": "加长版"}, "duration": 246000},
+        ]
+        result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
+        reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+        with patch.object(song_catalog.requests, "get", return_value=reply) as get:
+            with self.assertRaises(song_catalog.SongChoicesRequired) as exc:
+                song_catalog.choose_song(Path("."), "雨爱", "DJ 冷冰冰")
+            self.assertEqual(exc.exception.song_ids, ["11002", "11003"])
+            self.assertIn("1. 《雨爱》 · DJ冷冰冰 · 单曲版 · 3:01", str(exc.exception))
+            self.assertIn("2. 《雨爱》 · DJ冷冰冰 · 加长版 · 4:06", str(exc.exception))
+            self.assertEqual(get.call_args.kwargs["params"]["s"], "雨爱 DJ 冷冰冰")
+
+    def test_beijing_response_without_id_is_still_accepted_and_bound_to_request(self):
+        body = b"example recording"
+        meta = dict(provider="netease", trial=False, format="mp3",
+                    bytes=len(body), url="https://m1.music.126.net/test")
+        reply = SimpleNamespace(status_code=200, json=lambda: meta)
+        content = SimpleNamespace(status_code=200, iter_content=lambda _: iter([body]))
+        stream = MagicMock()
+        stream.__enter__.return_value = content
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"HOSHINO_SONG_SOURCE_URL": "https://fixture.example/v1/source"}), \
+                patch.object(song_source.requests, "post", return_value=reply) as post, \
+                patch.object(song_source.requests, "get", return_value=stream), \
+                patch.object(song_source, "catalog_title", return_value="示例曲"):
+            base = Path(tmp)
+            source = song_source.get_recording(base, "123")
+            self.assertEqual(source.read_bytes(), body)
+            self.assertEqual(post.call_args.kwargs["params"]["id"], "123")
+            manifest = json.loads((source.parent / "source.json").read_text(encoding="utf-8"))
+            self.assertEqual((manifest["version"], manifest["song_id"], manifest["title"]), (2, "123", "示例曲"))
+            self.assertEqual(song_source.get_recording(base, "123"), source)
+            post.assert_called_once()
+            meta["sha256"] = "a" * 64
+            with self.assertRaisesRegex(ValueError, "文件校验值不一致"):
+                song_source.get_recording(base, "456")
+            self.assertFalse((base / "downloads/456/source.mp3").exists())
+
     def test_explicit_model_voice_and_cached_take(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -91,6 +212,22 @@ class PublicWorker(unittest.TestCase):
                 convert_mock.assert_called_once()
             mp3, = (media / "outbound/song-cover").glob("*.mp3")
             self.assertAlmostEqual(cover.duration(mp3), 2.0, delta=0.12)
+
+            # Equal audio bytes still get separate catalog identities and archive names.
+            with patch.object(worker, "BASE", base), patch.object(worker, "MEDIA", media), \
+                    patch.object(worker, "get_input_recording", side_effect=[("123", source), ("456", source)]), \
+                    patch.object(cover_title, "cached_song_title", side_effect=["示例曲甲", "示例曲乙"]), \
+                    patch.object(separation, "separate") as split_again, \
+                    patch.object(freevc, "convert_on_cpu") as convert_again, \
+                    redirect_stdout(StringIO()):
+                worker.make_cover(args)
+                worker.make_cover(args)
+                split_again.assert_not_called()
+                convert_again.assert_not_called()
+            archive = base / "library" / "普通翻唱"
+            files = sorted(path.name for path in archive.glob("*/*/*.mp3"))
+            self.assertEqual(files, ["Example - FreeVC翻唱.mp3", "示例曲乙 - FreeVC翻唱.mp3", "示例曲甲 - FreeVC翻唱.mp3"])
+            self.assertEqual(len(list((media / "outbound/song-cover").glob("*.mp3"))), 3)
 
 
 if __name__ == "__main__":

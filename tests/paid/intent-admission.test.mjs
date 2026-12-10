@@ -1,0 +1,667 @@
+import assert from "node:assert/strict";
+import child from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { PassThrough, Writable } from "node:stream";
+import test from "node:test";
+
+registerHooks({resolve(specifier, context, next) {
+  if (specifier !== "openclaw/plugin-sdk/plugin-entry") return next(specifier, context);
+  const stub = "export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})";
+  return {url:"data:text/javascript," + encodeURIComponent(stub), shortCircuit:true};
+}});
+
+const paid = (await import("../../packages/song-cover-paid/index.js")).default;
+const ordinary = (await import("../../packages/song-cover/index.js")).default;
+const sourceReader = Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1");
+const title = "夜の紙ひこうき";
+const paidPreview = {mode:"paid", song:title, seconds:45};
+
+function setup(t, complete, handleCommand) {
+  const sources = new WeakMap(), requests = [], commands = [];
+  const originalReader = process[sourceReader], originalSpawn = child.spawn, originalFetch = globalThis.fetch;
+  process[sourceReader] = event => sources.get(event);
+  globalThis.fetch = async url => {
+    if (url.hostname === "163cn.tv") {
+      return new Response(null, {status:302, headers:{location:"https://music.163.com/song?id=3442281398"}});
+    }
+    assert.equal(url.origin, "https://music.163.com");
+    assert.equal(url.pathname, "/api/song/detail/");
+    const [id] = JSON.parse(url.searchParams.get("ids"));
+    if (id === 99999) return new Response(null, {status:503});
+    const names = {1911300549:"命に嫌われている", 3442281398:"雨爱"};
+    const artists = {3442281398:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
+    return Response.json({songs:[{id, name:names[id] ?? title,
+      alias:id === 1911300549 ? ["Hated by Life"] : [],
+      artists:[{name:artists[id] ?? "カンザキイオリ"}]}]});
+  };
+  child.spawn = (_exe, argv) => {
+    const proc = new EventEmitter();
+    proc.stdout = new PassThrough();
+    proc.stdin = new Writable({write(data, _, done) {
+      const operation = argv.at(-1), payload = JSON.parse(data);
+      commands.push({operation, payload});
+      const defaultReply = operation === "lookup-song" ? {matches:[{title, id:"11001"}]} :
+        {state:"queued", jobId:"d".repeat(24)};
+      done();
+      Promise.resolve(handleCommand?.(operation, payload) ?? defaultReply).then(reply => {
+        proc.stdout.end(JSON.stringify(reply));
+        proc.emit("close", 0);
+      });
+    }});
+    return proc;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    if (originalReader === undefined) delete process[sourceReader];
+    else process[sourceReader] = originalReader;
+    child.spawn = originalSpawn;
+    globalThis.fetch = originalFetch;
+    syncBuiltinESMExports();
+  });
+
+  let sequence = 0;
+  function connect(accountId, {senderId = "a".repeat(32), configured = [ordinary, paid], conflicting = false,
+    intentFallbackModel} = {}) {
+    const prompts = new Map();
+    const sessionKey = "agent:main:main", to = "qqbot:c2c:" + senderId;
+    const intentModel = "review-provider/intent-model";
+    const entries = Object.fromEntries(configured.map(plugin => [plugin.id, {
+      config:{intentModel:conflicting && plugin === paid ? "other-provider/other-model" : intentModel,
+        ...(intentFallbackModel ? {intentFallbackModel} : {})},
+    }]));
+    const hosts = new Map();
+    for (const plugin of [ordinary, paid]) {
+      const hooks = {};
+      const api = {
+        on:(name, callback) => { hooks[name] = callback; },
+        registerService() {},
+        registerTool(factory) { this.createTool = factory; },
+        config:{plugins:{entries}},
+        pluginConfig:entries[plugin.id]?.config ?? {},
+        runtime:{
+          channel:{outbound:{loadAdapter:async () => null}},
+          llm:{complete:async request => {
+            requests.push(request);
+            return complete(request);
+          }},
+        },
+      };
+      plugin.register(api);
+      hosts.set(plugin, {api, hooks});
+    }
+
+    function receive(text, source = {kind:"text", text}, id = "intent-test-" + ++sequence, media = []) {
+      const event = {messageId:id, senderId, content:text, timestamp:Date.now(), metadata:{originatingTo:to}, media};
+      const context = {accountId, sessionKey, channelId:"qqbot", conversationId:to};
+      if (source) sources.set(event, source);
+      for (const {hooks} of hosts.values()) hooks.message_received(event, context);
+      for (const [plugin,{hooks}] of hosts) {
+        const prompt = hooks.before_prompt_build?.({currentUserMessageId:"channel-user:v1:" + createHash("sha256")
+          .update(JSON.stringify(["qqbot",accountId,to,id])).digest("hex")},
+        {accountId,sessionKey,runId:"intent-run-" + accountId + "-" + id,channel:"qqbot",senderId,trigger:"user"});
+        prompts.set(`${plugin.id}:${id}`, prompt?.appendContext);
+      }
+      return id;
+    }
+
+    async function call(id, args, {plugin = paid, owner = true, signal} = {}) {
+      const {api, hooks} = hosts.get(plugin);
+      const runId = "intent-run-" + accountId + "-" + id, callId = "intent-call-" + ++sequence;
+      const requester = {channel:"qqbot", accountId, senderId, sourceMessageId:id, senderIsOwner:owner, trigger:"user"};
+      const pre = await hooks.before_tool_call({
+        toolName:plugin.id.replaceAll("-", "_"), toolCallId:callId, params:args,
+      }, {sessionKey, runId, requester, trigger:"user"});
+      assert.equal(pre?.block, undefined, pre?.blockReason);
+      return api.createTool({agentId:"main", sessionKey, runId, requesterSenderId:senderId,
+        agentAccountId:accountId, deliveryContext:{channel:"qqbot", accountId, to}}).execute(callId, args, signal);
+    }
+
+    return {call, intentModel, receive, prompts};
+  }
+
+  return {commands, connect, requests};
+}
+
+test("the paid tool reviews the verified current utterance before creating a job", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}));
+  const {call, intentModel, receive} = connect("paid-intent-confirmed");
+  const utterance = "『夜の紙ひこうき』を有料で45秒カバーして。";
+  receive("另一条独立消息");
+  const id = receive("渲染后的消息正文\n引用的历史正文", {kind:"voice", text:utterance});
+  assert.equal((await call(id, paidPreview)).details.state, "accepted");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].model, intentModel);
+  assert.equal(requests[0].execution, undefined);
+  assert.equal(requests[0].signal.aborted, false);
+  const userPrompt = requests[0].messages.find(message => message.role === "user").content;
+  assert.ok(userPrompt.includes(utterance));
+  assert.ok(userPrompt.includes(title));
+  assert.match(userPrompt, /45/u);
+  assert.doesNotMatch(userPrompt, /渲染后的消息正文|引用的历史正文|另一条独立消息|paid-intent-confirmed|intent-test-/u);
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song", "submit"]);
+  assert.equal(commands[1].payload.route.replyToId, id);
+  assert.equal(commands[1].payload.song, "11001");
+  assert.equal(commands[1].payload.seconds, 45);
+
+  assert.equal((await call(id, paidPreview)).details.state, "duplicate");
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+  assert.equal(requests.length, 1);
+});
+
+test("the paid tool does not queue when the verified speaker is not clearly ordering", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"reject"}', stopReason:"stop"}));
+  const {call, receive} = connect("paid-intent-negative");
+  for (const text of [
+    "If I asked for a paid cover of this song, what would it cost?",
+    "他说「付费翻唱《夜の紙ひこうき》45 秒」。我只是转述。",
+    "『夜の紙ひこうき』の有料カバーはまだ作らないで。",
+  ]) {
+    const result = await call(receive(text), {action:"new", ...paidPreview});
+    assert.equal(result.details.state, "unconfirmed_intent");
+  }
+  assert.equal(requests.length, 3);
+  assert.deepEqual(commands, []);
+});
+
+test("missing provenance, an invalid model result, and a model error fail closed", async t => {
+  let mode = "malformed";
+  const {commands, connect, requests} = setup(t, () => {
+    if (mode === "error") throw new Error("synthetic model unavailable");
+    if (mode === "truncated") return {text:'{"decision":"accept"}', stopReason:"length"};
+    if (mode === "ambiguous") return {text:'{"decision":"reject","decision":"accept"}', stopReason:"stop"};
+    return {text:'{"decision":"accept","extra":true}', stopReason:"stop"};
+  });
+  const {call, receive} = connect("paid-intent-unavailable");
+  const text = "Make a paid 45-second cover of this song.";
+  const unproven = await call(receive(text, null), paidPreview);
+  assert.equal(unproven.details.state, "unverified_intent");
+  assert.equal(requests.length, 0);
+
+  assert.equal((await call(receive(text), paidPreview)).details.state, "unverified_intent");
+  mode = "truncated";
+  assert.equal((await call(receive(text), paidPreview)).details.state, "unverified_intent");
+  mode = "ambiguous";
+  assert.equal((await call(receive(text), paidPreview)).details.state, "unverified_intent");
+  mode = "error";
+  const unavailable = await call(receive(text), paidPreview);
+  assert.equal(unavailable.details.state, "unverified_intent");
+  assert.doesNotMatch(JSON.stringify(unavailable), /synthetic model unavailable/u);
+  assert.equal(requests.length, 4);
+  assert.deepEqual(commands, []);
+});
+
+test("a draft supplies the song and range across turns while the later QQ message supplies paid consent", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}));
+  const {call, receive} = connect("paid-intent-approved-draft");
+  const first = receive("Make a 45-second cover of “" + title + "”.");
+  assert.equal((await call(first, {song:title, seconds:45}, {plugin:ordinary})).details.state, "missing");
+  const latest = receive("Okay, choose the paid version.");
+  assert.equal((await call(latest, {mode:"paid"})).details.state, "accepted");
+  const prompt = requests.at(-1).messages.find(message => message.role === "user").content;
+  assert.ok(prompt.includes("Okay, choose the paid version."));
+  assert.ok(prompt.includes(title));
+  assert.match(prompt, /45/u);
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+  assert.equal(commands.at(-1).payload.route.replyToId, latest);
+  assert.equal(commands.at(-1).payload.seconds, 45);
+});
+
+test("a rejection leaves the existing draft available, and the paid tool checks payer authority first", async t => {
+  let decision = "accept";
+  const {commands, connect, requests} = setup(t, () => ({text:JSON.stringify({decision}), stopReason:"stop"}));
+  const {call, receive} = connect("paid-intent-draft-rejection");
+  const first = receive("普通或付费都还没选，请先记下《" + title + "》45 秒。");
+  assert.equal((await call(first, {song:title, seconds:45}, {plugin:ordinary})).details.state, "missing");
+
+  const requestCount = requests.length;
+  const ownerOnly = receive("付费翻唱《" + title + "》45 秒。");
+  assert.equal((await call(ownerOnly, paidPreview, {owner:false})).details.state, "denied");
+  assert.equal(requests.length, requestCount);
+  decision = "reject";
+  const rejection = receive("别换成《午夜钢琴》，也别开始扣费。");
+  const rejected = await call(rejection, {action:"replace", song:"午夜钢琴", mode:"paid", full:true});
+  assert.equal(rejected.details.state, "unconfirmed_intent");
+  assert.deepEqual(commands, []);
+
+  decision = "accept";
+  const next = receive("还是按之前那首，走付费。");
+  assert.equal((await call(next, {mode:"paid"})).details.state, "accepted");
+  const prompt = requests.at(-1).messages.find(message => message.role === "user").content;
+  assert.ok(prompt.includes(title));
+  assert.doesNotMatch(prompt, /午夜钢琴/u);
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song", "submit"]);
+  assert.equal(commands[1].payload.seconds, 45);
+});
+
+test("configuring the ordinary plugin protects access through the paid tool as well", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"reject"}', stopReason:"stop"}));
+  const {call, receive} = connect("intent-shared-protection", {configured:[ordinary]});
+  const result = await call(receive("Could we discuss pricing for a cover?"), paidPreview);
+  assert.equal(result.details.state, "unconfirmed_intent");
+  assert.equal(requests.length, 1);
+  assert.deepEqual(commands, []);
+});
+
+test("conflicting reviewer configuration fails closed in both plugins", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}));
+  const {call, receive} = connect("intent-model-conflict", {conflicting:true});
+  const paidId = receive("Please make a paid cover.");
+  assert.equal((await call(paidId, paidPreview)).details.state, "unverified_intent");
+  const ordinaryId = receive("Please make an ordinary cover.");
+  const ordinaryPreview = {...paidPreview, mode:"ordinary"};
+  assert.equal((await call(ordinaryId, ordinaryPreview, {plugin:ordinary})).details.state, "unverified_intent");
+  assert.deepEqual(commands, []);
+  assert.deepEqual(requests, []);
+});
+
+test("an older or cancelled review cannot submit after the model responds", {timeout:2000}, async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const cancelledStarted = Promise.withResolvers(), cancelledFinish = Promise.withResolvers();
+  const accept = {text:'{"decision":"accept"}', stopReason:"stop"};
+  const {commands, connect} = setup(t, request => {
+    const data = JSON.parse(request.messages[0].content);
+    if (data.utterance.text === "Finish the old paid order.") {
+      started.resolve();
+      return finish.promise;
+    }
+    if (data.utterance.text === "Finish the cancelled paid order.") {
+      cancelledStarted.resolve();
+      return cancelledFinish.promise;
+    }
+    return accept;
+  });
+  const {call, receive} = connect("intent-concurrent-orders");
+  const oldOrder = call(receive("Finish the old paid order."), paidPreview);
+  await started.promise;
+  const freshId = receive("Play the new paid 45-second preview now.");
+  assert.equal((await call(freshId, {action:"new", ...paidPreview})).details.state, "accepted");
+  finish.resolve(accept);
+  assert.equal((await oldOrder).details.state, "conflict");
+
+  const abort = new AbortController();
+  const cancelled = call(receive("Finish the cancelled paid order."), paidPreview, {signal:abort.signal});
+  const rejected = assert.rejects(cancelled, {name:"AbortError"});
+  await cancelledStarted.promise;
+  abort.abort();
+  cancelledFinish.resolve(accept);
+  await rejected;
+
+  const submissions = commands.filter(({operation}) => operation === "submit");
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].payload.route.replyToId, freshId);
+});
+
+test("a paid lookup cannot create a job after a newer draft changes the selection", {timeout:2000}, async t => {
+  const lookupStarted = Promise.withResolvers(), lookupFinished = Promise.withResolvers();
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}), operation => {
+    if (operation !== "lookup-song") return;
+    lookupStarted.resolve();
+    return lookupFinished.promise;
+  });
+  const {call, receive} = connect("intent-stale-recording-search");
+  const oldOrder = call(receive("Use paid and make 45 seconds of “" + title + "”."), paidPreview);
+  const rejected = assert.rejects(oldOrder, /点歌.*(?:更新|变化|失效)|最新/u);
+  await lookupStarted.promise;
+
+  const latest = receive("Start a different cover request for 《纸月亮》, the whole track.");
+  assert.equal((await call(latest, {action:"new", song:"纸月亮", full:true}, {plugin:ordinary})).details.state, "missing");
+  lookupFinished.resolve({matches:[{title,id:"11001"}]});
+  await rejected;
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song"]);
+});
+
+test("a paid lookup cannot create a job when the same QQ source becomes disputed", {timeout:2000}, async t => {
+  const lookupStarted = Promise.withResolvers(), lookupFinished = Promise.withResolvers();
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}), operation => {
+    if (operation !== "lookup-song") return;
+    lookupStarted.resolve();
+    return lookupFinished.promise;
+  });
+  const {call, receive} = connect("intent-conflicting-source");
+  const id = receive("Use paid and make 45 seconds of “" + title + "”.");
+  const order = call(id, paidPreview);
+  const rejected = assert.rejects(order, /QQ|意图|来源|点歌/u);
+  await lookupStarted.promise;
+
+  const conflict = "Do not make or charge for this cover.";
+  receive(conflict, {kind:"text", text:conflict}, id);
+  lookupFinished.resolve({matches:[{title,id:"11001"}]});
+  await rejected;
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song"]);
+});
+
+test("verified speech recognition failure guides the reply before a cover tool is called", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call, receive, prompts} = connect("verified-speech-failure", {configured:[paid]});
+  const id = "failed-native-voice";
+  const audio = {messageId:id, contentType:"audio/silk", nativeVoice:true};
+  receive("markdown and merged dialogue without the legacy envelope", {kind:"voice_unavailable"}, id, [audio]);
+  assert.match(prompts.get(`${paid.id}:${id}`), /QQ 已确认当前这条原生语音转写失败/u);
+  assert.deepEqual(commands, []);
+  assert.deepEqual(requests, []);
+  assert.equal((await call(id, paidPreview)).details.state, "missing");
+  assert.deepEqual(commands, []);
+
+  const wrong = "voice-marker-without-native-proof";
+  receive("A normal sound attachment", {kind:"voice_unavailable"}, wrong,
+    [{messageId:wrong,contentType:"audio/mp3"}]);
+  assert.doesNotMatch(prompts.get(`${paid.id}:${wrong}`), /QQ 已确认/u);
+  assert.equal((await call(wrong, paidPreview)).details.state, "unverified_intent");
+  assert.deepEqual(commands, []);
+});
+
+test("native QQ voice needs consistent intent across its same-message transcriptions", async t => {
+  const primary = "『夜の紙ひこうき』を有料で45秒カバーして。";
+  const negated = "『夜の紙ひこうき』を有料で45秒カバーしないで。";
+  const equivalent = "夜の紙ひこうきを有料で四十五秒カバーして。";
+  const {commands, connect, requests} = setup(t, request => {
+    const {utterance} = JSON.parse(request.messages[0].content);
+    return {text:JSON.stringify({decision:utterance.text === negated ? "reject" : "accept"})};
+  });
+  const {call, receive} = connect("intent-dual-voice");
+  const voice = alternateText => ({kind:"voice", source:"asr", text:primary, alternateText});
+  const rejected = await call(receive(primary, voice(negated)), paidPreview);
+  assert.equal(rejected.details.state, "transcript_disagreement");
+  assert.deepEqual(commands, []);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(request => JSON.parse(request.messages[0].content).utterance), [
+    {kind:"voice", text:primary}, {kind:"voice", text:negated},
+  ]);
+
+  const invalid = await call(receive(primary, {...voice(equivalent), source:"local-whisper"}), paidPreview);
+  assert.equal(invalid.details.state, "unverified_intent");
+  assert.equal(requests.length, 2);
+
+  const accepted = await call(receive(primary, voice(equivalent)), paidPreview);
+  assert.equal(accepted.details.state, "accepted");
+  assert.equal(requests.length, 4);
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song", "submit"]);
+});
+
+test("neither tool can queue a model-guessed ID or a link absent from the original QQ message", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const songId = "1911300549";
+  const {call, receive} = connect("intent-unproven-song-id");
+  const titleOnly = "用普通版翻唱《雨爱》，试听 45 秒。";
+  const ordinaryArgs = {mode:"ordinary", song:songId, seconds:45};
+  assert.equal((await call(receive(titleOnly), ordinaryArgs, {plugin:ordinary})).details.state, "unproven_song_id");
+  const link = "https://music.163.com/#/song?id=" + songId;
+  assert.equal((await call(receive("付费翻唱《雨爱》45秒。"), {...paidPreview, song:link})).details.state, "unproven_song_id");
+  for (const text of [
+    "用歌曲 ID 1" + songId + "，付费试听。",
+    "从 " + songId + ".5 秒开始付费试听《雨爱》。",
+    "付费翻唱 https://music.163.com/playlist?id=" + songId + "。",
+  ]) {
+    assert.equal((await call(receive(text), {...paidPreview, song:songId})).details.state, "unproven_song_id");
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(commands, []);
+});
+
+test("a QQ requester can give a song ID in Unicode digits or in an exact NetEase link", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const songId = "1911300549";
+  const {call, receive} = connect("intent-current-song-id");
+  const link = "https://music.163.com/#/song?id=" + songId;
+  for (const [text, proposal] of [
+    ["付费翻唱（歌曲ID：１９１１３００５４９），试听45秒。", songId],
+    ["نسخة مدفوعة للأغنية ١٩١١٣٠٠٥٤٩ لمدة ٤٥ ثانية", songId],
+    ["有料版で45秒カバーして：「" + link + "」。", songId],
+    ["Please make a paid 45-second cover of (" + link + ").", link],
+  ]) {
+    assert.equal((await call(receive(text), {...paidPreview, song:proposal})).details.state, "accepted");
+  }
+  assert.equal(requests.length, 4);
+  assert.deepEqual(commands.map(({payload}) => payload.song), [songId, songId, songId, link]);
+});
+
+test("a verified draft can carry a confirmed ID forward, while two voice transcripts must agree on new IDs", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const songId = "1911300549";
+  const {call, receive} = connect("intent-draft-song-id");
+  const initial = receive("Please cover NetEase song 1911300549 for 45 seconds.");
+  assert.equal((await call(initial, {song:songId, seconds:45}, {plugin:ordinary})).details.state, "missing");
+  assert.equal((await call(receive("Please use paid."), {mode:"paid"})).details.state, "accepted");
+
+  const text = "Pay to cover NetEase song 1911300549 for 45 seconds.";
+  const differentId = {kind:"voice", source:"asr", text, alternateText:"Pay to cover NetEase song 1911300548 for 45 seconds."};
+  assert.equal((await call(receive(text, differentId), {action:"new", ...paidPreview, song:songId})).details.state, "unproven_song_id");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(commands.map(({payload}) => payload.song), [songId]);
+});
+
+test("the reviewer checks conflicting song titles against catalog identity and remembers the other choices", async t => {
+  const {commands, connect, requests} = setup(t, request => {
+    const {utterance, proposal, recording} = JSON.parse(request.messages[0].content);
+    if (proposal.song === "1911300549") {
+      assert.deepEqual(recording, {id:"1911300549", title:"命に嫌われている",
+        aliases:["Hated by Life"], artists:["カンザキイオリ"]});
+      if (utterance.text.includes("雨爱")) return {text:'{"decision":"song_conflict"}'};
+    } else {
+      assert.equal(proposal.seconds, 45);
+      assert.equal(proposal.mode, "paid");
+    }
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-recording-mismatch");
+  const rejected = await call(receive("Make a paid 45-second cover of 雨爱 (ID 1911300549)."),
+    {...paidPreview, song:"1911300549"});
+  assert.equal(rejected.details.state, "song_conflict");
+  assert.match(rejected.content[0].text, /命に嫌われている/u);
+  assert.deepEqual(commands, []);
+  assert.equal((await call(receive("Use the correct song 《" + title + "》."), {song:title})).details.state, "accepted");
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+  assert.equal(requests.length, 2);
+  const unavailable = await call(receive("Please pay to cover NetEase ID 99999."), {...paidPreview, song:"99999"});
+  assert.equal(unavailable.details.state, "catalog_unavailable");
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+  assert.equal(requests.length, 2);
+});
+
+test("a catalog ID resolved from a spoken title and artist is kept as the exact recording", async t => {
+  const {commands, connect, requests} = setup(t, request => {
+    const data = JSON.parse(request.messages[0].content);
+    assert.equal(data.referenceProven, true);
+    assert.equal(data.recording.title, "雨爱");
+    assert.equal(data.recording.artists[0], "DJ冷冰冰");
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-catalog-resolution");
+  const result = await call(receive("普通版で、DJ冷冰冰の《雨爱》を15秒から45秒だけカバーしてください。"),
+    {mode:"ordinary", song:"3442281398", start:15, seconds:45}, {plugin:ordinary});
+  assert.equal(result.details.state, "queued");
+  assert.equal(commands[0].operation, "submit");
+  assert.ok(commands[0].payload.argv.includes("--song=3442281398"));
+  assert.equal(requests.length, 1);
+});
+
+test("a rate-limited reviewer yields to the verified fallback, but a rejection never does", async t => {
+  const fallback = "openai/gpt-6.1-sol";
+  const {commands, connect, requests} = setup(t, request => {
+    const message = JSON.parse(request.messages[0].content).utterance.text;
+    if (message.startsWith("Do not")) return {text:'{"decision":"reject"}'};
+    if (request.model === fallback) return {text:'{"decision":"accept"}'};
+    throw Object.assign(new Error("synthetic 429"), {code:"LLM_PROVIDER_ERROR"});
+  });
+  const {call, intentModel, receive} = connect("intent-provider-failover", {intentFallbackModel:fallback});
+  assert.equal((await call(receive("Please make a paid cover of “" + title + "”."), paidPreview)).details.state, "accepted");
+  assert.equal((await call(receive("Do not make a paid cover."), paidPreview)).details.state, "unconfirmed_intent");
+  assert.deepEqual(requests.map(({model}) => model), [intentModel, fallback, intentModel]);
+  assert.deepEqual(requests[1].execution, {mode:"isolated-agent-runtime", timeoutMs:15_000});
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+});
+
+test("an ID suggested by the catalog requires the current requester to select it", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
+    operation === "lookup-song" ? {matches:[{title,id:"11001"}, {title,id:"11002"}]} : undefined);
+  const {call, receive} = connect("intent-selected-song-id");
+  const order = receive("Please make a paid 45-second cover of “" + title + "”.");
+  assert.equal((await call(order, paidPreview)).details.state, "needs_song");
+  assert.equal((await call(receive(title), {song:"11002"})).details.state, "unproven_song_id");
+  assert.equal((await call(receive("Pick 11002."), {song:"11002"})).details.state, "accepted");
+  assert.deepEqual(commands.map(({operation, payload}) => [operation, payload.song]), [
+    ["lookup-song", undefined], ["submit", "11002"],
+  ]);
+  assert.equal(requests.length, 2);
+});
+
+test("a trusted catalog choice can be selected by its displayed artist", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
+    operation === "lookup-song" ? {matches:[{title,id:"11001"}, {title,id:"11002"}]} : undefined);
+  const {call, receive} = connect("intent-artist-choice");
+  assert.equal((await call(receive("Please make a paid 45-second cover of “" + title + "”."), paidPreview))
+    .details.state, "needs_song");
+  const selected = await call(receive("Please use カンザキイオリ."), {song:"11002"});
+  assert.equal(selected.details.state, "accepted");
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+  assert.equal(commands.at(-1).payload.song, "11002");
+});
+
+test("a pending choice resolves from the spoken artist and drops an unmentioned default voice", async t => {
+  const {commands, connect} = setup(t, request => {
+    const data = JSON.parse(request.messages[0].content);
+    if (data.utterance.text.includes("カンザキイオリ")) {
+      assert.deepEqual(data.draft.songIds, ["11001", "11002"]);
+      assert.equal(data.proposal.song, "11002");
+      assert.equal(Object.hasOwn(data.proposal, "voice"), false);
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation =>
+    operation === "lookup-song" ? {matches:[{title,id:"11001"}, {title,id:"11002"}]} : undefined);
+  const {call, receive} = connect("intent-artist-choice-options");
+  assert.equal((await call(receive("Please make a paid 45-second cover of “" + title + "”."), paidPreview))
+    .details.state, "needs_song");
+  const selected = await call(receive("Please use カンザキイオリ."),
+    {song:title, seconds:45, voice:"星野（中配）"});
+  assert.equal(selected.details.state, "accepted");
+  const submitted = commands.find(({operation}) => operation === "submit");
+  assert.equal(submitted.payload.song, "11002");
+  assert.equal(Object.hasOwn(submitted.payload, "voice"), false);
+});
+
+test("a disputed earlier QQ message cannot supply a song or paid mode to a later order", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call, receive} = connect("intent-disputed-draft");
+  const mode = "Use paid for a 45-second cover.";
+  const first = receive(mode);
+  assert.equal((await call(first, {mode:"paid", seconds:45})).details.state, "missing");
+
+  const correction = "I did not choose a paid cover.";
+  receive(correction, {kind:"text", text:correction}, first);
+  assert.equal((await call(receive(title), {song:title})).details.state, "unverified_intent");
+  assert.equal(requests.length, 1);
+  assert.deepEqual(commands, []);
+
+  const newTitle = "《纸月亮》";
+  const next = await call(receive("用普通版翻唱" + newTitle + "，整首。"),
+    {action:"new", song:"纸月亮", mode:"ordinary", full:true}, {plugin:ordinary});
+  assert.ok(["accepted", "queued"].includes(next.details.state));
+  const request = JSON.parse(requests.at(-1).messages[0].content);
+  assert.equal(Object.hasOwn(request,"draft"), false);
+});
+
+test("QQ instructions and their attachments cannot replace a NetEase song", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call, receive} = connect("intent-attachments");
+  const text = "Please make a paid cover of this exact audio attachment.";
+  const source = {kind:"text", text};
+  const first = "/fixtures/paper-moon.wav", second = "/fixtures/night.wav";
+  const audio = (messageId, path) => ({messageId, path, contentType:"audio/wav"});
+  const ambiguous = "intent-ambiguous-audio";
+  receive(text, source, ambiguous, [audio(ambiguous,first), audio(ambiguous,second)]);
+  assert.equal((await call(ambiguous,{mode:"paid",audio:first})).details.state, "missing");
+  assert.deepEqual(commands, []);
+  assert.deepEqual(requests, []);
+
+  const single = "intent-single-audio";
+  receive(text, source, single, [audio(single,first), audio("previous-message",second)]);
+  const result = await call(single,{mode:"paid",audio:first});
+  assert.equal(result.details.state, "missing");
+  assert.match(result.content[0].text, /网易云歌曲链接/u);
+  assert.deepEqual(commands, []);
+  assert.deepEqual(requests, []);
+});
+
+test("a Japanese request can recover the artist omitted by the dialogue model", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept","artist":"DJ冷冰冰"}'}));
+  const {call, receive} = connect("intent-net-ease-japanese-artist");
+  const result = await call(receive("普通版で、DJ冷冰冰の《雨爱》を第15秒から45秒間カバーしてください。"),
+    {mode:"ordinary", song:"雨爱", start:15, seconds:45}, {plugin:ordinary});
+  assert.equal(result.details.state, "queued");
+  assert.ok(commands[0].payload.argv.includes("--song=雨爱"));
+  assert.ok(commands[0].payload.argv.includes("--artist=DJ冷冰冰"));
+});
+
+test("paid song search keeps the artist separate and submits the exact NetEase result", async t => {
+  const {commands, connect} = setup(t, request => {
+    assert.equal(JSON.parse(request.messages[0].content).proposal.artist, "カンザキイオリ");
+    return {text:'{"decision":"accept"}'};
+  }, (operation, payload) => {
+    if (operation === "lookup-song") {
+      assert.deepEqual(payload, {title, artist:"カンザキイオリ"});
+      return {matches:[{title,id:"11002"}]};
+    }
+  });
+  const {call, receive} = connect("intent-net-ease-paid-artist");
+  assert.equal((await call(receive(`有料でカンザキイオリの『${title}』をカバーして。`),
+    {...paidPreview, artist:"カンザキイオリ"})).details.state, "accepted");
+  const submitted = commands.find(({operation}) => operation === "submit");
+  assert.equal(submitted.payload.song, "11002");
+  assert.equal(Object.hasOwn(submitted.payload,"artist"), false);
+});
+
+test("the reviewer cannot invent an artist and two voice readings must support the same artist", async t => {
+  const {commands, connect} = setup(t, request => {
+    const {utterance} = JSON.parse(request.messages[0].content);
+    const artist = utterance.text.includes("カンザキイオリ") ? "カンザキイオリ" : "DJ冷冰冰";
+    return {text:JSON.stringify({decision:"accept", artist})};
+  });
+  const {call, receive} = connect("intent-net-ease-unclear-artist");
+  const request = `カンザキイオリの『${title}』を有料でカバーして。`;
+  const id = receive(request, {kind:"voice",text:request,source:"asr",alternateText:`DJ冷冰冰の『${title}』を有料でカバーして。`});
+  assert.equal((await call(id, paidPreview)).details.state, "transcript_disagreement");
+  assert.equal((await call(receive(`Please make a paid cover of ${title}.`), paidPreview)).details.state, "unverified_intent");
+  assert.deepEqual(commands, []);
+});
+
+test("a pending NetEase search keeps its range when the sender chooses the first result in Japanese", async t => {
+  const {commands, connect} = setup(t, request => {
+    const {proposal, draft, referenceProven} = JSON.parse(request.messages[0].content);
+    if (proposal.choice) {
+      assert.deepEqual(draft.songIds, ["11001","11002"]);
+      assert.equal(proposal.choice, 1);
+      assert.equal(proposal.song, "11001");
+      assert.equal(referenceProven, true);
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => operation === "lookup-song" ? {matches:[
+    {title,id:"11001",label:`《${title}》 · 单曲 · 3:01`},
+    {title,id:"11002",label:`《${title}》 · 专辑 · 4:06`},
+  ]} : undefined);
+  const {call, receive} = connect("intent-net-ease-candidate-number");
+  const first = await call(receive(`有料で『${title}』を15秒から45秒カバーして。`), {...paidPreview,start:15});
+  assert.equal(first.details.state,"needs_song");
+  assert.match(first.content[0].text, /1\. .*3:01\n2\. .*4:06/u);
+  assert.equal((await call(receive("一つ目にして。"), {choice:1})).details.state,"accepted");
+  const submitted = commands.find(item => item.operation === "submit").payload;
+  assert.equal(submitted.song, "11001");
+  assert.equal(submitted.start, 15);
+  assert.equal(submitted.seconds, 45);
+});
+
+test("an explicit NetEase share link still identifies the song without a search query", async t => {
+  const link = "https://163cn.tv/example";
+  const {commands, connect} = setup(t, request => {
+    const data = JSON.parse(request.messages[0].content);
+    assert.equal(data.recording.id, "3442281398");
+    assert.equal(data.referenceProven, true);
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-net-ease-link-first");
+  const result = await call(receive(`用付费版翻唱 ${link}，试听四十五秒。`), {mode:"paid",song:link,seconds:45});
+  assert.equal(result.details.state,"accepted");
+  assert.deepEqual(commands.map(item => item.operation), ["submit"]);
+  assert.equal(commands[0].payload.song, link);
+});

@@ -10,7 +10,7 @@ import shutil
 import tempfile
 
 from cover_runtime import load_ordinary_helpers
-from paid_mix import MIX_VERSION, ffmpeg, input_audio, mix_stems, safe_label
+from paid_mix import MIX_VERSION, ffmpeg, input_audio, mix_stems, paid_filenames, safe_label
 from fish_web import persist
 
 FREE_ROOT = Path.home() / ".local/share/hoshino-cover"
@@ -103,14 +103,9 @@ def frames(value, *, positive=False):
 
 def source_info(params):
     from song_source import get_input_recording
-    from cover_title import catalog_title, saved_title, tagged_title
+    from cover_title import recording_title
     number, source = get_input_recording(FREE_ROOT, MEDIA, params.get("song"), params.get("audio"))
-    if number:
-        title = (saved_title(FREE_ROOT / "downloads" / number / "title.txt") or
-                 tagged_title(source) or catalog_title(number) or "网易云歌曲 " + number)
-    else:
-        title = tagged_title(source) or source.stem
-    return source, title
+    return number, source, recording_title(FREE_ROOT, number, source)
 
 
 def read_job_usage(job_id, job_dir):
@@ -239,7 +234,7 @@ def render(job_id, params, job_dir, update):
     update("准备原曲")
     model = resolve_voice(params.get("voice"))
     voice = next((row["name"] for row in voice_catalog() if row["id"] == model), "Fish " + model[:8])
-    source, title = source_info(params)
+    song, source, title = source_info(params)
     total = frames(duration(source), positive=True)
     start = frames(params.get("start", 0))
     if start >= total:
@@ -249,10 +244,17 @@ def render(job_id, params, job_dir, update):
     count = total - start if params.get("full") else min(frames(params.get("seconds", 45), positive=True), total-start)
     seconds = count / INPUT_RATE
     source_hash = digest_file(source)
-    recipe = dict(version=MIX_VERSION, sourceSha256=source_hash,
+    legacy = dict(version=MIX_VERSION, sourceSha256=source_hash,
                   startFrames=start, frames=count, sampleRate=INPUT_RATE, voiceId=model,
                   louder=params.get("louder") is True)
+    recipe = dict(legacy, songId=song, title=title)
     tracks = lookup(FREE_ROOT, "paid", recipe)
+    if not tracks:
+        previous = lookup(FREE_ROOT, "paid", legacy)
+        if previous:
+            names = paid_filenames(title, voice, recipe["louder"])
+            tracks = archive(FREE_ROOT, "paid", recipe, title, voice, start / INPUT_RATE, seconds,
+                             {role: (path, names[role]) for role, path in previous.items()})
     if tracks:
         update("复用已验证的付费翻唱成品")
         for step in ("split","convert"):
@@ -282,7 +284,7 @@ def render(job_id, params, job_dir, update):
         record_stage(job_id, job_dir, "convert", stage, reused=True)
     update("匹配人声响度并混音")
     tracks = mix_stems(stems["vocals"], converted["converted"], stems["backing"], job_dir / "mixes",
-                       song_title=title, voice_name=voice, louder=params.get("louder") is True)
+                       song_title=title, voice_name=voice, louder=recipe["louder"])
     tracks = archive(FREE_ROOT, "paid", recipe, title, voice, start / INPUT_RATE, seconds,
                      {role: (path, path.name) for role, path in tracks.items()})
     return dict(finished(tracks, title, cached=False), usage=read_job_usage(job_id, job_dir))
