@@ -30,10 +30,12 @@ function setup(t, complete, handleCommand) {
     assert.equal(url.pathname, "/api/song/detail/");
     const [id] = JSON.parse(url.searchParams.get("ids"));
     if (id === 99999) return new Response(null, {status:503});
-    const names = {1911300549:"命に嫌われている", 3442281398:"雨爱"};
-    const artists = {3442281398:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
+    const names = {1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱"};
+    const artists = {3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
+    const albums = {3442281398:"雨爱", 3442281400:"深夜特别版"};
     return Response.json({songs:[{id, name:names[id] ?? title,
       alias:id === 1911300549 ? ["Hated by Life"] : [],
+      ...(albums[id] ? {album:{name:albums[id]}} : {}),
       artists:[{name:artists[id] ?? "カンザキイオリ"}]}]});
   };
   child.spawn = (_exe, argv) => {
@@ -460,21 +462,63 @@ test("the reviewer checks conflicting song titles against catalog identity and r
   assert.equal(requests.length, 2);
 });
 
-test("a catalog ID resolved from a spoken title and artist is kept as the exact recording", async t => {
+test("a guessed catalog ID is restored to title and artist search even if both match", async t => {
   const {commands, connect, requests} = setup(t, request => {
     const data = JSON.parse(request.messages[0].content);
-    assert.equal(data.referenceProven, true);
-    assert.equal(data.recording.title, "雨爱");
-    assert.equal(data.recording.artists[0], "DJ冷冰冰");
-    return {text:'{"decision":"accept"}'};
+    assert.equal(data.proposal.song, "雨爱");
+    assert.equal(Object.hasOwn(data, "recording"), false);
+    return {text:'{"decision":"accept","artist":"DJ冷冰冰"}'};
   });
   const {call, receive} = connect("intent-catalog-resolution");
   const result = await call(receive("普通版で、DJ冷冰冰の《雨爱》を15秒から45秒だけカバーしてください。"),
     {mode:"ordinary", song:"3442281398", start:15, seconds:45}, {plugin:ordinary});
   assert.equal(result.details.state, "queued");
   assert.equal(commands[0].operation, "submit");
-  assert.ok(commands[0].payload.argv.includes("--song=3442281398"));
+  assert.ok(commands[0].payload.argv.includes("--song=雨爱"));
+  assert.ok(commands[0].payload.argv.includes("--artist=DJ冷冰冰"));
   assert.equal(requests.length, 1);
+});
+
+test("two displayed tracks with the same title and artist cannot authorize a guessed ID", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
+    operation === "lookup-song" ? {matches:[{title:"雨爱",id:"3442281398"},{title:"雨爱",id:"3442281400"}]} : undefined);
+  const {call, receive} = connect("intent-same-artist");
+  const query = {mode:"paid",song:"雨爱",artist:"DJ冷冰冰",seconds:45};
+  assert.equal((await call(receive("付费翻唱DJ冷冰冰的《雨爱》，试听45秒。"), query)).details.state,"needs_song");
+  assert.equal((await call(receive("就用 DJ冷冰冰的《雨爱》。"), {song:"3442281398"})).details.state,"unproven_song_id");
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song"]);
+  assert.equal((await call(receive("一つ目にして。"), {choice:1})).details.state,"accepted");
+  assert.equal(commands.at(-1).payload.song,"3442281398");
+});
+
+test("mentioning a uniquely displayed album selects it and preserves the range", async t => {
+  const {commands, connect} = setup(t, request => {
+    const {utterance, recording} = JSON.parse(request.messages[0].content);
+    if (utterance.text.includes("深夜特别版")) assert.equal(recording.album,"深夜特别版");
+    return {text:'{"decision":"accept"}'};
+  }, operation => operation === "lookup-song" ? {matches:[
+    {title:"雨爱",id:"3442281398",label:"雨爱 · DJ冷冰冰 · 雨爱"},
+    {title:"雨爱",id:"3442281400",label:"雨爱 · DJ冷冰冰 · 深夜特别版"},
+  ]} : undefined);
+  const {call, receive} = connect("intent-displayed-album");
+  const query = {mode:"paid",song:"雨爱",artist:"DJ冷冰冰",start:15,seconds:45};
+  assert.equal((await call(receive("付费翻唱DJ冷冰冰的《雨爱》，15秒起试听45秒。"), query)).details.state,"needs_song");
+  assert.equal((await call(receive("アルバム『深夜特别版』で。"), {song:"深夜特别版"})).details.state,"accepted");
+  assert.equal(commands.at(-1).payload.song,"3442281400");
+  assert.equal(commands.at(-1).payload.start,15);
+  assert.equal(commands.at(-1).payload.seconds,45);
+});
+
+test("one failed lookup cannot turn an artist into a unique displayed result", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
+    operation === "lookup-song" ? {matches:[{title:"雨爱",id:"3442281398"},{title:"雨爱",id:"99999"}]} : undefined);
+  const {call, receive} = connect("intent-partial-catalog");
+  assert.equal((await call(receive("付费翻唱《雨爱》。"), {mode:"paid",song:"雨爱"})).details.state,"needs_song");
+  assert.equal((await call(receive("就用 DJ冷冰冰。"), {song:"3442281398"})).details.state,"catalog_unavailable");
+  assert.equal((await call(receive("就用 DJ冷冰冰。"), {artist:"DJ冷冰冰"})).details.state,"catalog_unavailable");
+  assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song"]);
+  assert.equal((await call(receive("第一项。"), {choice:1})).details.state,"accepted");
+  assert.equal(commands.at(-1).payload.song,"3442281398");
 });
 
 test("a rate-limited reviewer yields to the verified fallback, but a rejection never does", async t => {

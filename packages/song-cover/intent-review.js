@@ -7,12 +7,11 @@ export const coverIntentPrompt = [
   "Accept only if this sender's current utterance, together with their own previously approved pending draft, authorizes exactly the proposal. Reject casual discussion, lyrics, quotes, forwarded requests, prices, hypotheticals, future plans, negation and withdrawn or ambiguous requests. A bare yes or a bare mode or song can only answer the corresponding pending choice. A new request must not inherit choices from a prior unrelated request. A direct /翻唱 command is equivalent to an explicit request to make a cover, except when discussing or quoting the command itself.",
   "Paid must be the sender's explicit choice for this request, either in the current utterance or in its approved pending draft. Reject paid action if spending consent is ambiguous or conditional, including a proposed charge limit which the tool cannot enforce. Accept cancellation of a pending draft only on a current request to cancel it.",
   "Compare the proposed mode, action, song or attachment, voice, range and all other supplied options to the request. Preserve song identity, edition, and specified artist. Allow ordinary translations of option names and number formats. An explicitly chosen song ID from draft.songIds resolves the draft's recording choice. Do not guess a song ID, variant, time range, mode or voice. An unset mode or song in a draft is fine when the request leaves it unknown. Default render settings do not need to be proposed. A voice message giving instructions is not itself the music to cover.",
-  "A catalog ID or link must be supplied by the sender. If only a song title is given, keep the title and let the catalog search resolve it.",
+  "Use a song ID only when the sender supplies a matching ID or link or chooses a uniquely identified, previously displayed search result. A title and artist alone can match several versions and must be handled as a search.",
   "If proposal.choice is present, accept only if the current sender selects that exact displayed one-based result number in draft.songIds. That verified choice supplies the song ID; the sender need not repeat it.",
   "When the sender specifies an ID or link as the recording to use, a title-only proposal must not silently discard that ID or link.",
-  "If the proposal searches by song title and has no artist, but the sender clearly requests a named artist for that song, include the artist exactly as written in the utterance in an accept response: {\"decision\":\"accept\",\"artist\":\"artist from utterance\"}. This is the only permitted completion of a missing option. If proposal.artist is present, verify it matches the requested artist or a choice from the approved draft. When a catalog entry confirms a candidate artist, accept the choice based on that artist without requiring the sender to repeat the song title or ID.",
+  "If the proposal searches by song title and has no artist, but the sender clearly requests a named artist for that song, include the artist exactly as written in the utterance in an accept response: {\"decision\":\"accept\",\"artist\":\"artist from utterance\"}. This is the only permitted completion of a missing option. If proposal.artist is present, verify it matches the requested artist or a choice from the approved draft. When a unique displayed result matches the stated artist or album, the sender need not repeat the song title or ID.",
   "When recording metadata is present, check every title, artist and version explicitly supplied in the utterance against that recording, even if the sender also supplied its ID. Understand translations and known aliases across languages. Return song_conflict only if the recording conflicts and every other proposed setting is authorized. An unambiguous ID-only or link-only request can be accepted without a title.",
-  "If proposal referenceProven is false, the proposal supplied a catalog ID or link that was not in the utterance. Accept it only when the utterance names the same recording through its title, artist or edition. Otherwise reject. A named artist can identify the edition. Do not accept a merely possible match.",
   "A start time plus duration describes a section. For example, start 15 with seconds 45 is the 45-second section beginning at second 15. Apply that meaning across languages and number formats.",
   "Judge voice transcripts by their actual words. A clear title, explicit mode and duration can authorize an order even when the phrasing is clipped. A specified voice name is a rendering option, separate from the song. If proposal.audio is true, the current typed utterance must ask to cover the audio attachment itself. A spoken or typed request for a named song cannot substitute the attachment for that song.",
 ].join("\n");
@@ -59,6 +58,7 @@ async function lookupRecording(reference, signal) {
   const recording = Array.isArray(catalog?.songs) && catalog.songs.find(row => String(row?.id) === id);
   const title = catalogLabel(recording?.name);
   if (!title) return;
+  const album = catalogLabel(recording.album?.name);
   return {
     id,
     title,
@@ -67,6 +67,7 @@ async function lookupRecording(reference, signal) {
     artists: Array.isArray(recording.artists) ? recording.artists.slice(0, 8)
       .flatMap(artist => [artist?.name, ...(Array.isArray(artist?.alias) ? artist.alias.slice(0, 3) : [])])
       .map(catalogLabel).filter(Boolean) : [],
+    ...(album ? {album} : {}),
   };
 }
 
@@ -134,21 +135,28 @@ function foldedLabel(value) {
     .replace(/[\p{P}\p{Z}\p{C}]/gu, "") : "";
 }
 
-function catalogIdentityMentioned(utterance, recording) {
-  const names = [recording?.title, ...(recording?.aliases ?? [])]
-    .map(foldedLabel).filter(name => name.length >= 2);
-  return names.length > 0 && transcriptsOf(utterance).every(text => {
-    const folded = foldedLabel(text);
-    return names.some(name => folded.includes(name));
+function hasLabel(foldedUtterance, labels) {
+  return labels.some(label => {
+    const folded = foldedLabel(label);
+    return folded.length >= 2 && foldedUtterance.includes(folded);
   });
 }
 
-function catalogArtistMentioned(utterance, recording) {
-  const names = (recording?.artists ?? []).map(foldedLabel).filter(name => name.length >= 2);
-  return names.length > 0 && transcriptsOf(utterance).every(text => {
-    const folded = foldedLabel(text);
-    return names.some(name => folded.includes(name));
-  });
+function spokenCatalogChoice(text, candidates) {
+  const folded = foldedLabel(text);
+  const titles = new Set(candidates.flatMap(candidate => [candidate.title, ...candidate.aliases]).map(foldedLabel));
+  const artists = new Set(candidates.flatMap(candidate => candidate.artists).map(foldedLabel));
+  // Repeating a shared title is not evidence for the one album or performer
+  // that also happens to use that name.
+  const filters = [
+    candidates.filter(candidate => !titles.has(foldedLabel(candidate.album)) &&
+      !artists.has(foldedLabel(candidate.album)) && hasLabel(folded, [candidate.album])),
+    candidates.filter(candidate => hasLabel(folded, candidate.artists.filter(artist => !titles.has(foldedLabel(artist))))),
+    candidates.filter(candidate => hasLabel(folded, [candidate.title, ...candidate.aliases])),
+  ].filter(matches => matches.length);
+  if (!filters.length) return;
+  const matched = candidates.filter(candidate => filters.every(matches => matches.includes(candidate)));
+  return matched.length === 1 ? matched[0] : undefined;
 }
 
 // Send option values, never local attachment paths or the surrounding QQ prompt.
@@ -180,49 +188,52 @@ export async function reviewCoverIntent(api, snapshot, data, signal, audio, appr
   let recording;
   let artistConflicts = false;
   let replacementSong;
-  if (!reference && data.proposal.action === "order" && data.draft?.songIds?.length >= 2 &&
+  if ((!reference || !referenceProven) && data.proposal.action === "order" && data.draft?.songIds?.length >= 2 &&
       typeof data.proposal.song === "string") {
-    // A displayed catalog choice may be answered by artist or edition rather
-    // than its numeric ID. Resolve only among the IDs the worker returned.
-    const candidates = (await Promise.all(data.draft.songIds.map(async id => {
+    if (reference && !data.draft.songIds.includes(reference.id)) return "unproven_song_id";
+    // A partial response cannot establish that a title, artist or album identifies
+    // only one of the songs shown to the user.
+    const candidates = await Promise.all(data.draft.songIds.map(async id => {
       try {
         return await lookupRecording({id:String(id)}, reviewSignal);
       } catch {
         return undefined;
       }
-    }))).filter(Boolean);
-    const byArtist = candidates.filter(candidate => catalogArtistMentioned(utterance, candidate));
-    const selected = byArtist.length ? byArtist :
-      candidates.filter(candidate => catalogIdentityMentioned(utterance, candidate));
-    if (selected.length === 1) {
-      recording = selected[0];
+    }));
+    if (candidates.some(candidate => !candidate)) return "catalog_unavailable";
+    const selections = transcripts.map(text => spokenCatalogChoice(text, candidates));
+    const selected = selections[0];
+    if (!selections.every(candidate => candidate === selected)) return "transcript_disagreement";
+    if (selected) {
+      if (reference && reference.id !== selected.id) return "unproven_song_id";
+      recording = selected;
       reference = {id:recording.id};
       referenceProven = true;
       replacementSong = recording.id;
       data.proposal.song = recording.id;
+    } else if (reference) {
+      return "unproven_song_id";
     }
   }
   if (reference) {
     try { recording ||= await lookupRecording(reference, reviewSignal); }
     catch { /* A missing catalog answer cannot establish recording identity. */ }
     if (!recording) return "catalog_unavailable";
-    artistConflicts = Boolean(data.proposal.artist && !recording.artists.some(name =>
-      foldedLabel(name) === foldedLabel(data.proposal.artist)));
     if (!referenceProven) {
-      const trustedChoice = data.draft?.songIds?.includes(data.proposal.song);
-      const titleMentioned = catalogIdentityMentioned(utterance, recording);
-      const artistMentioned = catalogArtistMentioned(utterance, recording);
-      if ((trustedChoice && artistMentioned) || (titleMentioned && artistMentioned)) {
-        referenceProven = true;
+      // Restore a title search even when this guessed ID matches the artist.
+      // Multiple recordings can share the same title and artist.
+      const labels = [recording.title, ...recording.aliases];
+      if (!transcripts.every(text => hasLabel(foldedLabel(text), labels))) {
+        return "unproven_song_id";
       }
-      // A model may resolve a spoken title to an ID. Never carry that ID into
-      // the worker unless the user supplied it. Revert to the spoken catalog
-      // title so the normal search must still disambiguate the recording.
-      if (!referenceProven) {
-        if (data.draft?.songIds) return "unproven_song_id";
-        if (!titleMentioned) return "unproven_song_id";
-        replacementSong = recording.title;
-      }
+      replacementSong = recording.title;
+      data.proposal.song = replacementSong;
+      reference = undefined;
+      recording = undefined;
+      referenceProven = true;
+    } else {
+      artistConflicts = Boolean(data.proposal.artist && !recording.artists.some(name =>
+        foldedLabel(name) === foldedLabel(data.proposal.artist)));
     }
   }
   const models = [...new Set([model, fallback].filter(Boolean))];
