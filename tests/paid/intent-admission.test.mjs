@@ -30,8 +30,8 @@ function setup(t, complete, handleCommand) {
     assert.equal(url.pathname, "/api/song/detail/");
     const [id] = JSON.parse(url.searchParams.get("ids"));
     if (id === 99999) return new Response(null, {status:503});
-    const names = {1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱"};
-    const artists = {3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
+    const names = {73001:"流光纸船", 1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱"};
+    const artists = {73001:"北岛节拍", 3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
     const albums = {3442281398:"雨爱", 3442281400:"深夜特别版"};
     return Response.json({songs:[{id, name:names[id] ?? title,
       alias:id === 1911300549 ? ["Hated by Life"] : [],
@@ -193,6 +193,43 @@ test("missing provenance, an invalid model result, and a model error fail closed
   assert.doesNotMatch(JSON.stringify(unavailable), /synthetic model unavailable/u);
   assert.equal(requests.length, 4);
   assert.deepEqual(commands, []);
+});
+
+test("the ordinary tool accepts one valid fenced JSON decision after a model thinking block", async t => {
+  const {commands,connect} = setup(t, () => ({
+    text:'<think>The sender specified the title and artist.</think>\r\n```json\r\n{"artist":"北岛节拍","decision":"accept"}\r\n```',
+    stopReason:"stop",
+  }));
+  const {call,receive} = connect("ordinary-wrapped-review-decision");
+  const order = await call(receive("用普通版翻唱北岛节拍的《流光纸船》，试听30秒。"),
+    {mode:"ordinary",song:"流光纸船",seconds:30},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.deepEqual(commands.map(row => row.operation),["submit","status"]);
+  assert.ok(commands[0].payload.argv.includes("--artist=北岛节拍"));
+});
+
+test("a wrapped rejection or a non-unique decision cannot authorize a typed paid order", async t => {
+  let output = '```json\n{"decision":"reject"}\n```';
+  const {commands,connect} = setup(t, () => ({text:output,stopReason:"stop"}));
+  const {call,receive} = connect("paid-wrapped-review-decision");
+  assert.equal((await call(receive("Do not make a paid cover of "+title+"."),paidPreview)).details.state,
+    "unconfirmed_intent");
+
+  for (const invalid of [
+    "accept",
+    'Here is the decision: {"decision":"accept"}',
+    '```json\n{"decision":"accept"}\n``` followed by prose',
+    '```json\n{"decision":"reject","decision":"accept"}\n```',
+    '```json\n{"artist":"Test","decision":"accept","artist":"Other"}\n```',
+    '```json\n{"decision":"reject"}\n{"decision":"accept"}\n```',
+    '<think>{"decision":"reject"}</think>\n{"decision":"accept"}',
+    '<think><think>Unclear.</think></think>\n{"decision":"accept"}',
+  ]) {
+    output = invalid;
+    assert.equal((await call(receive("Make a paid cover of "+title+" for 45 seconds."),paidPreview)).details.state,
+      "unverified_intent");
+  }
+  assert.deepEqual(commands,[]);
 });
 
 test("a draft supplies the song and range across turns while the later QQ message supplies paid consent", async t => {
@@ -670,6 +707,24 @@ test("a rate-limited reviewer yields to the verified fallback, but a rejection n
   assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
 });
 
+test("malformed fallback output gets one fresh formatting attempt without resubmitting the order", async t => {
+  const fallback = "review-provider/backup";
+  let backupCalls = 0;
+  const {commands,connect} = setup(t, request => {
+    if (request.model !== fallback) throw new Error("primary unavailable");
+    backupCalls++;
+    if (backupCalls === 1) return {text:"The output was not a JSON decision.",stopReason:"stop"};
+    assert.match(request.systemPrompt,/one plain JSON object with the final decision/u);
+    return {text:'{"decision":"accept"}',stopReason:"stop"};
+  });
+  const {call,receive} = connect("ordinary-format-retry",{intentFallbackModel:fallback});
+  const text = `用普通版翻唱《${title}》，试听四十秒。`;
+  const result = await call(receive(text),{mode:"ordinary",song:title,seconds:40},{plugin:ordinary});
+  assert.equal(result.details.state,"queued");
+  assert.equal(backupCalls,2);
+  assert.equal(commands.filter(row => row.operation === "submit").length,1);
+});
+
 test("an ID suggested by the catalog requires the current requester to select it", async t => {
   const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
     operation === "lookup-song" ? {matches:[{title,id:"11001"}, {title,id:"11002"}]} : undefined);
@@ -875,6 +930,160 @@ test("speech approved only for discovery never submits even when NetEase finds o
   }
   assert.deepEqual(commands.map(row => row.operation),["lookup-song","lookup-song"]);
   assert.equal(requests.length,8);
+});
+
+test("a QQ title disagreement keeps the agreed options and offers a read-only NetEase choice", async t => {
+  const primary = "用普通版翻唱北岛节拍的流光纸船，从10秒开始试听30秒。";
+  const alternate = "用普通版翻唱 北岛节拍的留光纸船 从10秒开始,试停30秒";
+  const artist = "北岛节拍";
+  const id = "73001";
+  const accept = {text:'{"decision":"accept"}'};
+  const reject = {text:'{"decision":"reject"}'};
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal,draft} = JSON.parse(request.messages[0].content);
+    assert.equal(proposal.mode,"ordinary");
+    assert.equal(proposal.start,10);
+    assert.equal(proposal.seconds,30);
+    if (proposal.lookupOnly) {
+      assert.equal(utterance.text,alternate);
+      assert.equal(proposal.unresolvedTitle,true);
+      assert.equal(proposal.song,undefined);
+      assert.equal(proposal.artist,artist);
+      assert.match(request.systemPrompt,/proposal\.song is intentionally absent/u);
+      return accept;
+    }
+    if (proposal.choice) {
+      assert.equal(proposal.song,id);
+      assert.equal(draft.spokenCandidates,true);
+      assert.deepEqual(draft.songIds,[id]);
+      return utterance.text === "第一项" ? accept : reject;
+    }
+    assert.equal(proposal.song,"流光纸船");
+    assert.equal(utterance.text,primary);
+    return accept;
+  }, (operation,payload) => {
+    if (operation === "lookup-song") {
+      assert.deepEqual(payload,{title:"流光纸船",artist,spokenCandidates:true});
+      return {matches:[{id,title:"流光纸船",label:"《流光纸船》 · 北岛节拍"}]};
+    }
+  });
+  const {call,receive} = connect("voice-live-title-split");
+  const first = receive(primary,{kind:"voice",source:"asr",text:primary,alternateText:alternate});
+  const offered = await call(first,{mode:"ordinary",song:"流光纸船",artist,start:10,seconds:30},{plugin:ordinary});
+  assert.equal(offered.details.state,"needs_song");
+  assert.match(offered.content[0].text,/1\. 《流光纸船》 · 北岛节拍/u);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  assert.deepEqual(requests.map(request => JSON.parse(request.messages[0].content).utterance.text),
+    [primary,alternate]);
+  assert.equal((await call(receive("好的"),{choice:1},{plugin:ordinary})).details.state,"unconfirmed_intent");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  assert.equal((await call(receive("第一项"),{choice:1},{plugin:ordinary})).details.state,"queued");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit","status"]);
+  assert.ok(commands[1].payload.argv.includes("--song="+id));
+  assert.ok(commands[1].payload.argv.includes("--start=10"));
+  assert.ok(commands[1].payload.argv.includes("--seconds=30"));
+});
+
+test("a fallback reviewing the split title only authorizes NetEase discovery", async t => {
+  const primary = "请付费翻唱北岛节拍的《流光纸船》，从10秒开始试听30秒。";
+  const alternate = "请付费翻唱北岛节拍的《留光纸船》，从10秒开始试听30秒。";
+  const fallback = "review-provider/backup";
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    if (utterance.text === alternate) {
+      assert.equal(proposal.song,undefined);
+      assert.equal(proposal.lookupOnly,true);
+      assert.equal(proposal.unresolvedTitle,true);
+    } else {
+      assert.equal(utterance.text,primary);
+      assert.equal(proposal.song,"流光纸船");
+    }
+    if (request.model !== fallback) throw new Error("primary unavailable");
+    return {text:'{"decision":"accept"}'};
+  }, (operation,payload) => {
+    assert.equal(operation,"lookup-song");
+    assert.deepEqual(payload,{title:"流光纸船",artist:"北岛节拍",spokenCandidates:true});
+    return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
+  const {call,receive} = connect("paid-fallback-title-split",{intentFallbackModel:fallback});
+  const first = receive(primary,{kind:"voice",source:"asr",text:primary,alternateText:alternate});
+  const result = await call(first,{mode:"paid",song:"流光纸船",artist:"北岛节拍",start:10,seconds:30});
+  assert.equal(result.details.state,"needs_song");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  assert.equal(requests.length,4);
+  assert.equal(requests.filter(request => request.model === fallback).length,2);
+});
+
+test("a split spoken title with no reviewer cannot submit in either mode", async t => {
+  const {commands,connect} = setup(t, () => assert.fail("an unconfigured reviewer was called"));
+  const {call,receive} = connect("voice-title-split-no-review",{configured:[]});
+  for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+    const text = `用${mode === "paid" ? "付费" : "普通"}版翻唱北岛节拍的《流光纸船》，从10秒开始试听30秒。`;
+    const input = receive(text,{kind:"voice",source:"asr",text,alternateText:text.replace("流光","留光")});
+    const result = await call(input,{mode,song:"流光纸船",artist:"北岛节拍",start:10,seconds:30},{plugin});
+    assert.equal(result.details.state,"unverified_intent");
+  }
+  assert.deepEqual(commands,[]);
+});
+
+test("a title-only discovery review still rejects a withdrawal or conflicting artist, mode, or range", async t => {
+  const primary = "用付费版翻唱北岛节拍的流光纸船，从10秒开始试听30秒。";
+  const alternate = "用付费版翻唱 北岛节拍的留光纸船 从10秒开始,试停30秒";
+  const variants = [
+    `${alternate}。Actually, don't make it. やっぱり注文しないでください。`,
+    alternate.replace("北岛节拍","云上节拍"),
+    alternate.replace("付费","普通"),
+    alternate.replace("30秒","35秒"),
+  ];
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    if (proposal.lookupOnly) {
+      assert.equal(proposal.unresolvedTitle,true);
+      assert.equal(proposal.song,undefined);
+      assert.equal(proposal.mode,"paid");
+      assert.equal(proposal.artist,"北岛节拍");
+      assert.equal(proposal.start,10);
+      assert.equal(proposal.seconds,30);
+    }
+    return {text:JSON.stringify({decision:utterance.text === primary ? "accept" : "reject"})};
+  });
+  const {call,receive} = connect("voice-live-title-split-negative");
+  for (const alternateText of variants) {
+    const first = receive(primary,{kind:"voice",source:"asr",text:primary,alternateText});
+    const result = await call(first,{mode:"paid",song:"流光纸船",artist:"北岛节拍",start:10,seconds:30});
+    assert.equal(result.details.state,"transcript_disagreement");
+  }
+  assert.equal(requests.length,2*variants.length);
+  assert.deepEqual(commands,[]);
+});
+
+test("read-only recovery requires independent agreement on an inferred artist", async t => {
+  const primary = "用普通版翻唱北岛节拍的流光纸船，从10秒开始试听30秒。";
+  const artist = "北岛节拍";
+  const accept = {text:'{"decision":"accept"}'};
+  const reject = {text:'{"decision":"reject"}'};
+  let inferredArtist;
+  const {commands,connect} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    if (utterance.text === primary) return {text:JSON.stringify({decision:"accept",artist})};
+    if (!proposal.lookupOnly) return reject;
+    if (!inferredArtist) return accept;
+    return {text:JSON.stringify({decision:"accept",artist:inferredArtist})};
+  });
+  const {call,receive} = connect("voice-live-title-inferred-artist");
+  const args = {mode:"ordinary",song:"流光纸船",start:10,seconds:30};
+  const run = performer => call(receive(primary,{kind:"voice",source:"asr",text:primary,
+    alternateText:`用普通版翻唱 ${performer} 的留光纸船 从10秒开始,试停30秒`}),args,{plugin:ordinary});
+
+  assert.equal((await run(artist)).details.state,"transcript_disagreement");
+  inferredArtist = "云上节拍";
+  assert.equal((await run(inferredArtist)).details.state,"transcript_disagreement");
+  assert.deepEqual(commands,[]);
+
+  inferredArtist = "北岛 节拍";
+  assert.equal((await run(inferredArtist)).details.state,"needs_song");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  assert.equal(commands[0].payload.artist,artist);
 });
 
 test("a link to another music platform does not become a NetEase search", async t => {
