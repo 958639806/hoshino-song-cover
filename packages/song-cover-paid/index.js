@@ -5,7 +5,8 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
-import { coverPrompt, prepareCover, submitCoverOnce, markCoverChoices, assertPreparedCoverCurrent } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, submitCoverOnce, markCoverChoices,
+  markPaidVoiceConfirmation, assertPreparedCoverCurrent } from "./cover-dialog.js";
 import { intentModelSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
@@ -15,7 +16,7 @@ const id = "hoshino-paid-song-cover";
 const name = "hoshino_paid_song_cover";
 const description = "按当前 QQ 对话的含义填写翻唱请求。沿用点歌人在本会话已说明的曲目、范围和模式，只有明确选择付费时才占用 Fish 额度。查询、领取和列音色单独调用。";
 const schema = {type:"object",additionalProperties:false,properties:{
-  action:{type:"string",enum:["order","new","replace","cancel","status","queue","collect","voices"],description:"默认 order。另开点歌用 new，保留模式和范围换曲用 replace。status 可省略任务号查询最近一单。"},
+  action:{type:"string",enum:["order","new","replace","confirm","cancel","status","queue","collect","voices"],description:"默认 order。另开点歌用 new，保留模式和范围换曲用 replace。对现有待确认的付费点歌表示同意时，只传 confirm。status 可省略任务号查询最近一单。"},
   mode:{type:"string",enum:["ordinary","paid"],description:"只传点歌人已明确选择的模式。"},
   song:{type:"string",minLength:1,maxLength:2048,description:"用户指定的歌名、网易云歌曲 ID 或网易云链接。"},
   artist:{type:"string",minLength:1,maxLength:160,description:"点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。"},
@@ -73,7 +74,8 @@ async function plannedPaidSong(api, payload) {
   const found=await command(api,"lookup-song",{title,...(artist ? {artist} : {})});
   const matches=(found.matches || []).filter(m=>/^[1-9]\d{0,14}$/u.test(String(m.id)));
   if (matches.length === 1) {
-    return {payload:{...resolved,song:String(matches[0].id)}};
+    const [match] = matches;
+    return {payload:{...resolved,song:String(match.id)}, label:match.label || `《${match.title || title}》`};
   }
   const list=matches.slice(0,4).map((m,i)=>(i+1)+". "+String(
     m.label || [m.title,m.artist].filter(Boolean).join(" · ")).slice(0,300)).join("\n");
@@ -349,7 +351,7 @@ function createPaidCoverTool(api, toolContext) {
       if (action==="collect" && ["succeeded","failed"].includes(job.state)) void process[stateKey]?.({scope,jobId:job.jobId,route});
       return result(job,false);
     }
-    if (!["order","new","replace","cancel"].includes(action) || args.jobId!==undefined ||
+    if (!["order","new","replace","confirm","cancel"].includes(action) || args.jobId!==undefined ||
         Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))) throw new Error("付费翻唱参数无效。");
     const prepared=await prepareCover(api,snapshot,args,"paid",{signal,assertCurrent:checkCurrent,allowPaid:()=>payer(api,r)});
     if (prepared.kind!=="order") return textResult(prepared.kind,prepared.text);
@@ -367,9 +369,18 @@ function createPaidCoverTool(api, toolContext) {
         markCoverChoices(snapshot,prepared,planned.songIds);
         return planned;
       }
+      if (prepared.singleVoiceOptions?.size) {
+        const {scope,requestKey,route,...order} = planned.payload;
+        const recording = prepared.recording;
+        const label = planned.label || (recording ?
+          [`《${recording.title}》`, recording.artists[0], recording.album].filter(Boolean).join(" · ") :
+          prepared.args.song);
+        return markPaidVoiceConfirmation(snapshot,prepared,
+          {...order,...(recording ? {song:recording.id} : {})},label);
+      }
       return command(api,"submit",planned.payload);
     });
-    if (job.state==="needs_song") return textResult(job.state,job.text);
+    if (job.state==="needs_song" || job.state==="awaiting_confirmation") return textResult(job.state,job.text);
     if (job.state==="succeeded") void process[stateKey]?.({scope,jobId:job.jobId,route});
     return result(job,true);
   }};

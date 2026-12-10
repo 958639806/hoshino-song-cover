@@ -131,7 +131,7 @@ test("the paid tool reviews the verified current utterance before creating a job
   const {call, intentModel, receive} = connect("paid-intent-confirmed");
   const utterance = "『夜の紙ひこうき』を有料で45秒カバーして。";
   receive("另一条独立消息");
-  const id = receive("渲染后的消息正文\n引用的历史正文", {kind:"voice", text:utterance});
+  const id = receive("渲染后的消息正文\n引用的历史正文", {kind:"text", text:utterance});
   assert.equal((await call(id, paidPreview)).details.state, "accepted");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].model, intentModel);
@@ -380,6 +380,74 @@ test("native QQ voice needs consistent intent across its same-message transcript
   assert.equal(accepted.details.state, "accepted");
   assert.equal(requests.length, 4);
   assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song", "submit"]);
+});
+
+test("one speech transcript waits for typed paid approval and confirms exactly once", async t => {
+  const {commands, connect, requests} = setup(t, request => {
+    const data = JSON.parse(request.messages[0].content);
+    if (data.proposal.action === "confirm") {
+      assert.match(data.draft.awaitingPaidVoiceConfirmation, /试听 45 秒/u);
+      return {text:JSON.stringify({decision:data.utterance.text === "Go ahead with the paid cover." ? "accept" : "reject"})};
+    }
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("voice-paid-one-confirmation");
+  const spoken = `有料で『${title}』を15秒から45秒カバーして。`;
+  const speech = {kind:"voice",text:spoken,source:"local-whisper"};
+  const first = receive(spoken,speech);
+  const pending = await call(first,{...paidPreview,start:15});
+  assert.equal(pending.details.state,"awaiting_confirmation");
+  assert.match(pending.content[0].text,/第 15 秒起试听 45 秒/u);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  assert.equal((await call(first,{action:"confirm"})).details.state,"awaiting_confirmation");
+  assert.equal((await call(receive(spoken,speech),{action:"confirm"})).details.state,"awaiting_confirmation");
+  assert.equal((await call(receive("Yes"),{action:"confirm"})).details.state,"unconfirmed_intent");
+  assert.equal((await call(receive("Go ahead with the paid cover."),{action:"confirm"},{owner:false})).details.state,"denied");
+  const confirmation = receive("Go ahead with the paid cover.");
+  assert.equal((await call(confirmation,{action:"confirm"})).details.state,"accepted");
+  assert.equal((await call(confirmation,{action:"confirm"})).details.state,"duplicate");
+  assert.equal((await call(receive("Go ahead with the paid cover."),{action:"confirm"})).details.state,"missing");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit"]);
+  const order = commands[1].payload;
+  assert.equal(order.song,"11001");
+  assert.equal(order.start,15);
+  assert.equal(order.seconds,45);
+  assert.equal(order.route.replyToId,confirmation);
+  assert.equal(requests.length,3);
+});
+
+test("speech supplying a song before the paid mode is chosen remains guarded", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call, receive} = connect("voice-then-paid-mode");
+  const spoken = `『${title}』を45秒カバーして。`;
+  assert.equal((await call(receive(spoken,{kind:"voice",text:spoken}),
+    {song:title,seconds:45},{plugin:ordinary})).details.state,"missing");
+  assert.equal((await call(receive("有料版で。"),{mode:"paid"})).details.state,"awaiting_confirmation");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+});
+
+test("paid voice confirmation pins the original recording when a short link is supplied", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call, receive} = connect("voice-paid-redirect");
+  const link = "https://163cn.tv/example";
+  const spoken = `付费翻唱 ${link}，试听四十五秒。`;
+  const pending = await call(receive(spoken,{kind:"voice",text:spoken}),
+    {song:link,mode:"paid",seconds:45});
+  assert.equal(pending.details.state,"awaiting_confirmation");
+  assert.match(pending.content[0].text,/《雨爱》 · DJ冷冰冰/u);
+  globalThis.fetch = () => assert.fail("Confirmation must use the pinned song ID");
+  assert.equal((await call(receive("可以用付费版唱。"),{action:"confirm"})).details.state,"accepted");
+  assert.deepEqual(commands.map(row => row.operation),["submit"]);
+  assert.equal(commands[0].payload.song,"3442281398");
+});
+
+test("without a review model a verified lone speech transcript cannot authorize payment", async t => {
+  const {commands, connect} = setup(t, () => assert.fail("an unconfigured reviewer was called"));
+  const {call, receive} = connect("voice-paid-without-review",{configured:[]});
+  const spoken = `『${title}』を有料でカバーして。`;
+  assert.equal((await call(receive(spoken,{kind:"voice",text:spoken}),paidPreview)).details.state,"awaiting_confirmation");
+  assert.equal((await call(receive("有料でお願いします。"),{action:"confirm"})).details.state,"unverified_intent");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
 });
 
 test("neither tool can queue a model-guessed ID or a link absent from the original QQ message", async t => {
