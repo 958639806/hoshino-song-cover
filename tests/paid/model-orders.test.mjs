@@ -182,7 +182,7 @@ test("a native QQ voice with unavailable transcription cannot advance an order",
       receipt(id,envelope+marker);
       const result=await call(id,order,explicit);
       assert.equal(result.details.state,"missing");
-      assert.match(result.content[0].text,/语音没有转写成功/u);
+      assert.match(result.content[0].text,/没听清.*网易云歌曲链接/u);
       const status=mode==="ordinary"?{jobId}:{action:"status"};
       await call(id,status,explicit);
       assert.equal(ops.at(-1).op,"status");

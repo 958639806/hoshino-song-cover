@@ -178,6 +178,14 @@ function hasLabel(foldedUtterance, labels) {
   });
 }
 
+function hasSpokenTitle(text, song) {
+  const title = foldedLabel(song);
+  if ([...title].length === 1) {
+    return text.normalize("NFKC").toLocaleLowerCase().split(/[\p{P}\p{Z}\p{C}]+/u).includes(title);
+  }
+  return Boolean(title && foldedLabel(text).includes(title));
+}
+
 function spokenCatalogChoice(text, candidates, requireTitle) {
   const folded = foldedLabel(text);
   const titles = new Set(candidates.flatMap(candidate => [candidate.title, ...candidate.aliases]).map(foldedLabel));
@@ -213,12 +221,16 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   const canLookUpSpokenTitle = utterance?.kind === "voice" && !reference &&
     (!data.draft?.songIds?.length || data.proposal.action !== "order") &&
     ["order", "new", "replace"].includes(data.proposal.action) && typeof song === "string";
-  const hasTitle = canLookUpSpokenTitle ? transcripts.map(text => hasLabel(foldedLabel(text), [song])) : [];
+  const hasTitle = canLookUpSpokenTitle ? transcripts.map(text => hasSpokenTitle(text, song)) : [];
   const titleDisagreement = hasTitle.length === 2 && hasTitle[0] !== hasTitle[1];
+  const inheritedTitle = data.proposal.action === "order" && song === data.draft?.song &&
+    approvedDraftUtterances.length > 0;
+  const unprovenSpokenTitle = hasTitle.length > 0 && !hasTitle.some(Boolean) && !inheritedTitle;
   const model = modelFor(api, "intentModel");
   const fallback = modelFor(api, "intentFallbackModel");
   if (model === undefined && fallback === undefined) {
-    return titleDisagreement || data.draft?.spokenCandidates ? "unavailable" : "accept";
+    if (utterance?.kind === "voice") return "voice_review_required";
+    return data.draft?.spokenCandidates ? "unavailable" : "accept";
   }
   if (!utterance || model === null || fallback === null || typeof api.runtime?.llm?.complete !== "function") return "unavailable";
   const {kind} = utterance;
@@ -336,18 +348,22 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   }
   const firstSignal = models.length > 1 ?
     AbortSignal.any([reviewSignal, AbortSignal.timeout(7_000)]) : reviewSignal;
+  const reviewerByTranscript = transcripts.map(() => models[0]);
   let decisions = await Promise.all(transcripts.map((text, index) =>
-    reviewTranscript(text, models[0], firstSignal, proposals[index])));
+    reviewTranscript(text, reviewerByTranscript[index], firstSignal, proposals[index])));
   const reviewUnavailable = decision => decision === "unavailable" || decision === "invalid_format";
   if (models.length > 1 && !reviewSignal.aborted && decisions.some(reviewUnavailable) &&
       !decisions.some(decision => ["reject", "song_conflict"].includes(decision))) {
     api.logger?.warn?.("QQ cover intent review primary was unavailable; trying the configured fallback.");
-    decisions = await Promise.all(decisions.map((decision, index) => reviewUnavailable(decision) ?
-      reviewTranscript(transcripts[index], models[1], reviewSignal, proposals[index]) : decision));
+    decisions = await Promise.all(decisions.map((decision, index) => {
+      if (!reviewUnavailable(decision)) return decision;
+      reviewerByTranscript[index] = models[1];
+      return reviewTranscript(transcripts[index], reviewerByTranscript[index], reviewSignal, proposals[index]);
+    }));
     if (!reviewSignal.aborted && decisions.includes("invalid_format") &&
         !decisions.some(decision => ["reject", "song_conflict"].includes(decision))) {
       decisions = await Promise.all(decisions.map((decision, index) => decision === "invalid_format" ?
-        reviewTranscript(transcripts[index], models[1], reviewSignal, proposals[index], true) : decision));
+        reviewTranscript(transcripts[index], reviewerByTranscript[index], reviewSignal, proposals[index], true) : decision));
     }
   }
   if (reviewSignal.aborted || readQqCoverUtterance(snapshot) !== utterance) return "unavailable";
@@ -366,6 +382,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
     const artist = decisions[0]?.artist;
     if (!decisions.every(decision => foldedLabel(decision?.artist) === foldedLabel(artist))) return "transcript_disagreement";
     return {utterance, ...(titleDisagreement ? {lookupOnly:true} : {}),
+      ...(unprovenSpokenTitle ? {unprovenSpokenTitle:true} : {}),
       ...(replacementSong ? {replacementSong} : {}), ...(dropVoice ? {dropVoice} : {}),
       ...(recording ? {recording} : {}),
       ...(artist ? {artist} : {})};
@@ -374,7 +391,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   // An unfamiliar literal title can still be used for read-only discovery.
   if (canLookUpSpokenTitle && hasTitle.every(Boolean) && decisions.every(decision => decision === "reject")) {
     const lookupProposal = {...data.proposal, lookupOnly:true};
-    const lookups = await Promise.all(transcripts.map(text => reviewTranscript(text, models[0], reviewSignal, lookupProposal)));
+    const lookups = await Promise.all(transcripts.map((text, index) =>
+      reviewTranscript(text, reviewerByTranscript[index], reviewSignal, lookupProposal)));
     if (reviewSignal.aborted || readQqCoverUtterance(snapshot) !== utterance) return "unavailable";
     const artist = lookups[0]?.artist;
     if (lookups.every(decision => (decision === "accept" || decision?.artist) &&

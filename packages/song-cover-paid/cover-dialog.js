@@ -13,7 +13,7 @@ const guidance = [
   "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。分辨当前点歌人自己的请求、引用或转发的内容、聊天、询价、假设、否定和延后。只有当前点歌人明确要求制作时才调用下单工具。其他人的发言和旧任务不能替当前点歌人选择歌曲、模式或范围。",
   "普通与付费都从网易云选歌，支持网易云歌曲链接或按歌名搜索，可加歌手。QQ 语音及同条语音的候补转写只用来理解点歌人的话。如果点歌人要求翻唱某个上传的音频或其他平台链接，请对方给出网易云歌曲链接或歌名。只有唱歌、朗读歌词或背景音乐时，不视为点歌。保留原语种歌名和音色名。",
   "如果两份转写只在歌名上有出入，而点歌意图、模式、歌手及选项一致，用其中一份原样歌名调用翻唱工具查询网易云候选，将工具查到的版本交给点歌人选择。如果转写在是否点歌、普通或付费、歌手或其他选项上有出入，只核对有疑问的部分。",
-  "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清这条语音，请对方重发或改用文字。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
+  "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清，请对方发网易云歌曲链接，或用文字补充歌名和翻唱要求。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
   "点歌人补充一项时在自己的待定点歌上继续。普通是 hoshino_song_cover 的 mode=\"ordinary\"，付费是 hoshino_paid_song_cover 的 mode=\"paid\"；付费必须是点歌人明确作出的选择。模式尚未知时用普通工具暂存，模式字段留空。字段齐全直接受理，缺歌或模式只问所缺项。取消待定点歌时只传 action=\"cancel\"。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
   "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。按名称点歌时把原歌名放在 song，已指定歌手就另填 artist。例如「DJ冷冰冰的《雨爱》」传 {\"song\":\"雨爱\",\"artist\":\"DJ冷冰冰\"}。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本，不要要求重新提供歌名、ID、模式或时长。试听 45 秒传 seconds:45，整曲传 full:true。只有用户明确提了音色才传 voice。参数校验失败时，按 schema 修正本轮调用并读回执。",
@@ -68,7 +68,7 @@ export function coverPrompt(ctx) {
   const requester = ctx?.requester;
   if (requester?.sourceMessageId &&
       hasUnavailableQqVoiceTranscript({requester, rawSourceId:requester.sourceMessageId, sessionKey:ctx.sessionKey})) {
-    return guidance + "\nQQ 已确认当前这条原生语音转写失败。只说明没听清，再请点歌人重发或用文字。";
+    return guidance + "\nQQ 已确认当前这条原生语音转写失败。只说明没听清，再请点歌人发网易云歌曲链接，或用文字告诉你歌名和翻唱要求。";
   }
   // 2026.12.3 supplies senderId/accountId on the prompt hook. The tool hook
   // uses a separately verified requester object for all mutations.
@@ -97,7 +97,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     throw new Error("确认这单时只传 action=confirm。");
   }
   if (hasUnavailableQqVoiceTranscript(snapshot)) {
-    return {kind:"missing", text:"这条语音没有转写成功。请重发语音，或用文字告诉我你想怎么翻唱。"};
+    return {kind:"missing", text:"这条语音没听清。可以发网易云歌曲链接，或打字告诉我歌名和翻唱要求。"};
   }
   const source = JSON.stringify([actor, sourceId]);
   const receipt = read(state.receipts, source);
@@ -125,6 +125,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   let utterance;
   let recording;
   let lookupAuthorized;
+  let needsSpokenTitle;
   async function authorize(proposal) {
     signal?.throwIfAborted();
     assertCurrent?.();
@@ -158,6 +159,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (outcome === "unproven_song_id") return {kind:"unproven_song_id", text:"当前点歌消息没有核验到这个歌曲 ID 或链接。歌名清楚时请用原歌名重新调用，其他选项照旧。歌名也不清楚时，只核对歌曲。"};
     if (outcome === "reject") return {kind:"unconfirmed_intent", text:"这次工具调用和本轮发言核验未通过。按这条消息的实际意思回复。确实在点歌时，只询问有疑问的选项。"};
     if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的歌曲，本次未提交。"};
+    if (outcome === "voice_review_required") return {kind:"unverified_intent",
+      text:"语音点歌还未配置意图核验。可以发网易云歌曲链接，或用文字告诉我歌名和翻唱要求。本次没有入队。"};
     if (outcome === "unavailable") return {kind:"unverified_intent", text:"翻唱工具已收到这次请求，但意图核验服务暂时不可用。这次没有入队，请稍后再试。"};
     if (outcome.utterance) {
       utterance = outcome.utterance;
@@ -169,6 +172,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       approvedSources = new Map(proposedAction === "new" ? undefined : verifiedPrior?.approvedSources);
       approvedSources.set(source, [origin, outcome.utterance]);
       if (outcome.replacementSong) args.song = outcome.replacementSong;
+      if (outcome.unprovenSpokenTitle) {
+        needsSpokenTitle = true;
+        delete args.song;
+        delete args.lyrics;
+      }
       if (outcome.artist) args.artist = outcome.artist;
       if (outcome.dropVoice) delete args.voice;
     }
@@ -214,7 +222,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   if (fields.full === true && fields.seconds != null) throw new Error("请选择整曲或试听时长。");
   if (fields.backingDb != null && fields.backingTrimDb != null) throw new Error("请选择固定伴奏增益或自动微调。");
-  if (fields.song && fields.song !== args.song) delete args.artist;
+  if (fields.song && args.song && fields.song !== args.song) delete args.artist;
   if (fields.full === true) {
     delete args.start;
     delete args.seconds;
@@ -278,6 +286,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const lookupOnly = Boolean(lookupAuthorized || (!choices && args.song === base?.args.song && base?.lookupOnly));
   const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions, spokenSong, lookupOnly};
   save(state.drafts, actor, draft);
+  if (needsSpokenTitle) return {kind:"needs_song",
+    text:"这条语音里的歌名暂时无法确认。可以再说一次歌名、打字告诉我歌名，或发网易云歌曲链接。已核对的翻唱设置会保留。"};
   if (!args.song) return {kind:"missing", text:songSourceHelp};
   if (!mode) return {kind:"missing", text:"这首用普通翻唱还是付费翻唱？"};
   if (mode !== engine) return {kind:"handoff", mode, text:"已记录歌曲和模式，请在本轮调用 " +

@@ -198,16 +198,15 @@ function validUtteranceText(text) {
   return typeof text === "string" && text.length <= 2048 && Boolean(text.trim());
 }
 
-function unavailableVoiceTranscript(event, sourceId, accepted) {
+function unavailableVoiceTranscript(event, sourceId, accepted, utterance) {
   const facts = event.media ?? event.originalMedia;
   if (!Array.isArray(facts)) return false;
   const media = facts.filter(item => item?.messageId === sourceId);
   if (media?.length !== 1) return false;
   const [audio] = media;
-  if (typeof audio.contentType !== "string" || !audio.contentType.startsWith("audio/") ||
-      audio.transcribed === true) return false;
-  if (accepted?.kind === "voice_unavailable") return audio.nativeVoice === true;
-  if (accepted) return false;
+  if (typeof audio.contentType !== "string" || !audio.contentType.startsWith("audio/")) return false;
+  if (audio.nativeVoice === true) return !utterance;
+  if (audio.transcribed === true || accepted) return false;
   // For QQ voice-only input the hook falls back to the rendered QQ envelope
   // because RawBody and BodyForCommands are empty. Require exact media provenance.
   if (typeof event.content !== "string") return false;
@@ -235,8 +234,8 @@ export function registerQqCoverOrigins(api) {
     if (!validRoute(record) || e.metadata?.originatingTo !== record.to ||
         (e.sessionKey && e.sessionKey !== record.sessionKey)) return;
     const accepted = process[utteranceReader]?.(e, ctx);
-    record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted);
     record.utterance = coverUtterance(accepted);
+    record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted, record.utterance);
     const key = keyFor(record.accountId, record.replyToId);
     const prior = origins.get(key);
     if (prior) {

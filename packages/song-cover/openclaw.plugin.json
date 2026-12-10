@@ -2,7 +2,7 @@
   "id": "hoshino-song-cover",
   "name": "星野翻唱",
   "description": "用指定的 Fish 音色演唱，省略时使用配置的默认音色，跟随原曲咬字力度和编曲自动混音，返回 MP3。",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "skills": ["."],
   "activation": {"onStartup": true},
   "contracts": {"tools": ["hoshino_song_cover"], "conversationAccess": ["read"]},

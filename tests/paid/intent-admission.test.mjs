@@ -392,6 +392,20 @@ test("verified speech recognition failure guides the reply before a cover tool i
   assert.deepEqual(commands, []);
 });
 
+test("same-message native voice metadata without a trusted transcript cannot submit", async t => {
+  const {commands,connect}=setup(t, () => assert.fail("a missing native transcript reached the reviewer"));
+  const {call,receive,prompts}=connect("native-voice-without-trust-frame",{configured:[]});
+  for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+    const id="native-no-frame-"+mode;
+    receive("听说过这个新版本吗？",null,id,[{messageId:id,contentType:"audio/silk",nativeVoice:true,transcribed:true}]);
+    assert.match(prompts.get(`${plugin.id}:${id}`),/网易云歌曲链接/u);
+    const result=await call(id,{mode,song:title,seconds:45},{plugin});
+    assert.equal(result.details.state,"missing");
+    assert.match(result.content[0].text,/网易云歌曲链接/u);
+  }
+  assert.deepEqual(commands,[]);
+});
+
 test("native QQ voice needs consistent intent across its same-message transcriptions", async t => {
   const primary = "『夜の紙ひこうき』を有料で45秒カバーして。";
   const negated = "『夜の紙ひこうき』を有料で45秒カバーしないで。";
@@ -543,13 +557,37 @@ test("paid voice confirmation pins the original recording when a short link is s
   assert.equal(commands[0].payload.song,"3442281398");
 });
 
-test("without a review model a verified lone speech transcript cannot authorize payment", async t => {
+test("without a review model no verified speech can submit, while legacy typed requests still work", async t => {
   const {commands, connect} = setup(t, () => assert.fail("an unconfigured reviewer was called"));
-  const {call, receive} = connect("voice-paid-without-review",{configured:[]});
-  const spoken = `『${title}』を有料でカバーして。`;
-  assert.equal((await call(receive(spoken,{kind:"voice",text:spoken}),paidPreview)).details.state,"awaiting_confirmation");
-  assert.equal((await call(receive("有料でお願いします。"),{action:"confirm"})).details.state,"unverified_intent");
-  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  for (const [mode,plugin,state] of [["ordinary",ordinary,"queued"],["paid",paid,"accepted"]]) {
+    const {call,receive}=connect("voice-without-review-"+mode,{configured:[]});
+    const text=mode === "paid" ? `『${title}』を有料で45秒カバーして。` : `『${title}』を通常版で45秒カバーして。`;
+    const args={mode,song:title,seconds:45};
+    const before=commands.length;
+    for (const voice of [
+      {kind:"voice",text,source:"local-whisper"},
+      {kind:"voice",text,source:"asr",alternateText:text+" Actually, cancel it."},
+    ]) {
+      const result=await call(receive(text,voice),args,{plugin});
+      assert.equal(result.details.state,"unverified_intent");
+      assert.match(result.content[0].text,/语音点歌还未配置意图核验/u);
+    }
+    assert.equal(commands.length,before);
+    assert.equal((await call(receive(text),args,{plugin})).details.state,state);
+    assert.equal(commands.slice(before).filter(({operation}) => operation === "submit").length,1);
+  }
+});
+
+test("without a review model a voice reply cannot choose from an existing song search", async t => {
+  const {commands,connect}=setup(t, () => assert.fail("an unconfigured reviewer was called"),
+    operation => operation === "lookup-song" ? {matches:[{id:"11001",title},{id:"11002",title}]} : undefined);
+  const {call,receive}=connect("voice-choice-without-review",{configured:[]});
+  const order=await call(receive(`『${title}』を有料で45秒カバーして。`),paidPreview);
+  assert.equal(order.details.state,"needs_song");
+  const text="一つ目にしてください。";
+  const selection=await call(receive(text,{kind:"voice",text,source:"local-whisper"}),{choice:1});
+  assert.equal(selection.details.state,"unverified_intent");
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
 });
 
 test("neither tool can queue a model-guessed ID or a link absent from the original QQ message", async t => {
@@ -932,6 +970,37 @@ test("speech approved only for discovery never submits even when NetEase finds o
   assert.equal(requests.length,8);
 });
 
+test("spoken-title discovery retries with the reviewer that rejected the original proposal", async t => {
+  const fallback = "review-provider/backup";
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    assert.equal(proposal.song,"留光纸船");
+    const withdrawal = utterance.text.startsWith("不要");
+    if (request.model !== fallback && !withdrawal) {
+      assert.equal(proposal.lookupOnly,undefined);
+      throw new Error("primary unavailable");
+    }
+    return {text:JSON.stringify({decision:proposal.lookupOnly && !withdrawal ? "accept" : "reject"})};
+  }, (operation,payload) => {
+    assert.equal(operation,"lookup-song");
+    assert.deepEqual(payload,{title:"留光纸船",spokenCandidates:true});
+    return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
+  const {call,receive,intentModel} = connect("voice-same-raw-title-reviewer",{intentFallbackModel:fallback});
+  const text = "请付费翻唱《留光纸船》，试听30秒。";
+  const request = receive(text,{kind:"voice",source:"asr",text,alternateText:text.replace("试听30秒","试听三十秒")});
+  const args = {mode:"paid",song:"留光纸船",seconds:30};
+  assert.equal((await call(request,args)).details.state,"needs_song");
+  assert.deepEqual(requests.map(({model}) => model),[intentModel,intentModel,fallback,fallback,fallback,fallback]);
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
+
+  const denial = "不要付费翻唱《留光纸船》。";
+  const rejected = await call(receive(denial,{kind:"voice",text:denial}),{...args,action:"new"});
+  assert.equal(rejected.details.state,"unconfirmed_intent");
+  assert.deepEqual(requests.slice(6).map(({model}) => model),[intentModel,intentModel]);
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
+});
+
 test("a QQ title disagreement keeps the agreed options and offers a read-only NetEase choice", async t => {
   const primary = "用普通版翻唱北岛节拍的流光纸船，从10秒开始试听30秒。";
   const alternate = "用普通版翻唱 北岛节拍的留光纸船 从10秒开始,试停30秒";
@@ -1024,6 +1093,98 @@ test("a split spoken title with no reviewer cannot submit in either mode", async
     assert.equal(result.details.state,"unverified_intent");
   }
   assert.deepEqual(commands,[]);
+});
+
+test("two model approvals cannot submit a corrected title absent from both transcriptions", async t => {
+  const {commands,connect,requests} = setup(t, () => ({text:'{"decision":"accept"}'}), (operation,payload) => {
+    if (operation === "lookup-song") return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
+  for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+    const {call,receive} = connect("voice-both-titles-unproven-"+mode);
+    const text = `用${mode === "paid" ? "付费" : "普通"}版翻唱北岛节拍的《留光纸船》，从10秒开始试听30秒。`;
+    const input = receive(text,{kind:"voice",source:"asr",text,alternateText:text.replace("留光","琉光")});
+    const before = commands.length;
+    const result = await call(input,{mode,song:"流光纸船",artist:"北岛节拍",start:10,seconds:30},{plugin});
+    assert.equal(result.details.state,"needs_song");
+    assert.match(result.content[0].text,/说一次歌名.*网易云歌曲链接/u);
+    assert.equal(commands.length,before);
+
+    const order = await call(receive("歌名是《流光纸船》。"),{song:"流光纸船"},{plugin});
+    assert.ok(["queued","accepted"].includes(order.details.state));
+    const {payload} = commands.slice(before).find(command => command.operation === "submit");
+    assert.ok(plugin === ordinary ?
+      ["--song=流光纸船","--start=10","--seconds=30"].every(flag => payload.argv.includes(flag)) :
+      payload.song === "73001" && payload.start === 10 && payload.seconds === 30);
+    assert.equal(JSON.parse(requests.at(-1).messages[0].content).draft.mode,mode);
+  }
+});
+
+test("a single spoken draft leaves a corrected title unset when the sender later supplies the mode", async t => {
+  const {commands,connect}=setup(t, () => ({text:'{"decision":"accept"}'}));
+  const direct=connect("voice-single-title-unproven-direct");
+  const directText="用普通版翻唱《留光纸船》，从10秒开始试听30秒。";
+  const directInput=direct.receive(directText,{kind:"voice",source:"local-whisper",text:directText});
+  const directOrder=await direct.call(directInput,{mode:"ordinary",song:"流光纸船",start:10,seconds:30},{plugin:ordinary});
+  assert.equal(directOrder.details.state,"needs_song");
+  assert.deepEqual(commands,[]);
+
+  const {call,receive}=connect("voice-single-title-unproven-draft");
+  const text="帮我翻唱北岛节拍的《留光纸船》，从10秒开始试听30秒。";
+  const input=receive(text,{kind:"voice",source:"local-whisper",text});
+  const first=await call(input,{song:"流光纸船",artist:"北岛节拍",start:10,seconds:30},{plugin:ordinary});
+  assert.equal(first.details.state,"needs_song");
+
+  const mode="通常版でお願いします。";
+  const selected=receive(mode,{kind:"voice",source:"asr",text:mode,alternateText:"普通版でお願いします。"});
+  assert.equal((await call(selected,{mode:"ordinary"},{plugin:ordinary})).details.state,"missing");
+  assert.deepEqual(commands,[]);
+
+  const order=await call(receive("歌名是《流光纸船》。"),{song:"流光纸船"},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.deepEqual(commands.map(({operation}) => operation),["submit","status"]);
+  assert.ok(["--song=流光纸船","--artist=北岛节拍","--start=10","--seconds=30"]
+    .every(flag => commands[0].payload.argv.includes(flag)));
+});
+
+test("a single spoken paid request needs a genuine title and a separate payment confirmation", async t => {
+  const {commands,connect}=setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+    if (operation === "lookup-song") return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
+  const {call,receive}=connect("voice-single-title-unproven-paid");
+  const text="用付费版翻唱北岛节拍的《留光纸船》，从10秒开始试听30秒。";
+  const input=receive(text,{kind:"voice",source:"local-whisper",text});
+  const first=await call(input,{mode:"paid",song:"流光纸船",artist:"北岛节拍",start:10,seconds:30});
+  assert.equal(first.details.state,"needs_song");
+  assert.deepEqual(commands,[]);
+
+  const pending=await call(receive("歌名是《流光纸船》。"),{song:"流光纸船"});
+  assert.equal(pending.details.state,"awaiting_confirmation");
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
+  assert.equal(commands[0].payload.artist,"北岛节拍");
+});
+
+test("voice mode selection can keep a trusted draft title that the sender does not repeat", async t => {
+  const {commands,connect,requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call,receive} = connect("voice-mode-for-trusted-title");
+  const first = await call(receive("帮我翻唱《流光纸船》，试听30秒。"),{song:"流光纸船",seconds:30},{plugin:ordinary});
+  assert.equal(first.details.state,"missing");
+  const text = "通常版でお願いします。";
+  const input = receive(text,{kind:"voice",source:"asr",text,alternateText:"普通版でお願いします。"});
+  const order = await call(input,{mode:"ordinary"},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.deepEqual(commands.map(({operation}) => operation),["submit","status"]);
+  assert.ok(commands[0].payload.argv.includes("--song=流光纸船"));
+  assert.equal(requests.length,3);
+});
+
+test("a one-character quoted title can be verified across two transcriptions", async t => {
+  const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call,receive} = connect("voice-one-character-title");
+  const text = "用普通版翻唱《光》，试听30秒。";
+  const input = receive(text,{kind:"voice",source:"asr",text,alternateText:"通常版で『光』を30秒カバーして。"});
+  const order = await call(input,{mode:"ordinary",song:"光",seconds:30},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.ok(commands[0].payload.argv.includes("--song=光"));
 });
 
 test("a title-only discovery review still rejects a withdrawal or conflicting artist, mode, or range", async t => {
