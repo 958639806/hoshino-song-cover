@@ -10,7 +10,8 @@ import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, cap
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
   rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, prepareCover, offerSpokenChoices, selectCoverSong, submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
+  submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -461,23 +462,27 @@ export default definePluginEntry({
                 submit:payload => jobCommand(api, "submit", payload),
                 async plan() {
                   let order = args;
+                  let selected;
                   const song = args.song.trim();
                   if (!/^(?:[a-z][\w+.-]*:|[/\\]|\p{Nd}+$)/iu.test(song)) {
                     const found = await jobCommand(api, "lookup-song", {title:song,
                       ...(args.artist ? {artist:args.artist} : {}),
                       ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
                     checkCurrent();
-                    const selected = selectCoverSong(snapshot, prepared, found);
+                    selected = selectCoverSong(snapshot, prepared, found);
                     if (!selected.id) return {reply:selected};
                     order = {...args, song:selected.id};
                     delete order.artist;
                   }
+                  const range = holdCoverRange(snapshot, prepared, selected ?? prepared.recording);
+                  if (range) return {reply:range};
                   return {payload:{scope, requestKey, argv:workerArguments(order), route}};
                 },
               });
-              if (job.state === "needs_song") {
+              if (job.state === "needs_song" || job.state === "needs_range") {
                 const {text, songIds} = job;
-                return {content:[{type:"text",text}],details:{state:"needs_song", ...(songIds ? {songIds} : {})}};
+                rememberQqCoverReceipt(route,{kind:job.state,text});
+                return {content:[{type:"text",text}],details:{state:job.state, ...(songIds ? {songIds} : {})}};
               }
               routeBound = job.deliveryRouteBound === true;
               if (job.state === "queued" || job.state === "running") {

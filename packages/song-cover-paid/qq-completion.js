@@ -334,7 +334,7 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
 }
 
 export function rememberQqCoverReceipt(route, result) {
-  if (["cancelled","submission_pending","unverified_intent"].includes(result.kind) && validRoute(route) &&
+  if (["cancelled","submission_pending","unverified_intent","needs_range"].includes(result.kind) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});

@@ -894,7 +894,8 @@ test("native QQ voice supplies NetEase song and artist search terms without supp
   const ordinaryText = "请用普通版翻唱 DJ冷冰冰的《雨爱》，从十五秒开始试听四十五秒。";
   const paidText = "DJ冷冰冰の『雨爱』を15秒から45秒間、有料版でカバーしてください。";
   for (const [plugin, mode, source, state] of [
-    [ordinary, "ordinary", {kind:"voice", source:"local-whisper", text:ordinaryText}, "queued"],
+    [ordinary, "ordinary", {kind:"voice", source:"asr", text:ordinaryText,
+      alternateText:"用普通版翻唱DJ冷冰冰的雨爱，从第15秒开始试听45秒。"}, "queued"],
     [paid, "paid", {kind:"voice", source:"asr", text:paidText,
       alternateText:"DJ冷冰冰の雨爱を十五秒から四十五秒間、有料版でカバーしてください。"}, "accepted"],
   ]) {
@@ -908,7 +909,7 @@ test("native QQ voice supplies NetEase song and artist search terms without supp
   assert.ok(orders[1].payload.argv.includes(`--song=${songId}`));
   assert.equal(orders[3].payload.song, songId);
   assert.doesNotMatch(JSON.stringify(commands), /native-qq-voice|--audio/u);
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
 });
 
 for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
@@ -960,6 +961,185 @@ for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
   });
 }
 
+const rangeTrack = {id:"3442281398",title:"雨爱",artist:"DJ冷冰冰",label:"《雨爱》 · DJ冷冰冰"};
+function pendingRangeFields(request) {
+  const {draft} = JSON.parse(request.messages[0].content);
+  return (Array.isArray(draft?.pendingRange) ? [...draft.pendingRange] :
+    Object.keys(draft?.pendingRange ?? {})).sort();
+}
+
+for (const seconds of [45,50]) {
+  test(`one speech transcript can confirm a possible track and ${seconds} seconds in one reply`, async t => {
+    const spoken = "Haz una versión normal de Yu Ai, como muestra de 50 segundos.";
+    const reply = `La primera opción, ${seconds} segundos.`;
+    const {commands,connect,requests} = setup(t, request => {
+      const {utterance,proposal} = JSON.parse(request.messages[0].content);
+      if (utterance.text === reply && proposal.choice === 1 && proposal.seconds === seconds) {
+        return {text:'{"decision":"accept","confirmedRangeFields":["seconds"]}'};
+      }
+      return {text:'{"decision":"accept"}'};
+    }, (operation,payload) => {
+      if (operation === "lookup-song") {
+        assert.deepEqual(payload,{title:"Yu Ai",spokenCandidates:true});
+        return {matches:[{...rangeTrack,spokenCandidate:true}]};
+      }
+    });
+    const {call,receive} = connect("ordinary-spoken-choice-and-duration-"+seconds);
+    const offered = await call(receive(spoken,{kind:"voice",source:"local-whisper",text:spoken}),
+      {mode:"ordinary",song:"Yu Ai",seconds:50},{plugin:ordinary});
+    assert.equal(offered.details.state,"needs_song");
+    assert.match(offered.content[0].text,/《雨爱》/u);
+    assert.match(offered.content[0].text,/50\s*秒/u);
+    assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+
+    const order = await call(receive(reply),{choice:1,seconds},{plugin:ordinary});
+    assert.equal(order.details.state,"queued");
+    assert.deepEqual(pendingRangeFields(requests.at(-1)),["seconds"]);
+    assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit","status"]);
+    assert.ok(commands[1].payload.argv.includes("--song="+rangeTrack.id));
+    assert.ok(commands[1].payload.argv.includes("--seconds="+seconds));
+  });
+}
+
+test("choosing the song alone retains the track and waits only for the single-ASR duration", async t => {
+  const spoken = "Haz una versión normal de Yu Ai, como muestra de 50 segundos.";
+  const correction = "Que sean 45 segundos.";
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    if (utterance.text === correction && proposal.seconds === 45) {
+      return {text:'{"decision":"accept","confirmedRangeFields":["seconds"]}'};
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => {
+    if (operation === "lookup-song") return {matches:[{...rangeTrack,spokenCandidate:true}]};
+  });
+  const {call,receive,payloadReply,toolReply} = connect("ordinary-spoken-choice-without-duration");
+  const offered = await call(receive(spoken,{kind:"voice",source:"local-whisper",text:spoken}),
+    {mode:"ordinary",song:"Yu Ai",seconds:50},{plugin:ordinary});
+  assert.equal(offered.details.state,"needs_song");
+
+  const selection = receive("La primera opción.");
+  const pending = await call(selection,{choice:1,seconds:50},{plugin:ordinary});
+  assert.equal(pending.details.state,"needs_range");
+  assert.match(pending.content[0].text,/50\s*秒/u);
+  assert.deepEqual(pendingRangeFields(requests.at(-1)),["seconds"]);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  const receipt = pending.content[0].text;
+  const stale = "已经受理，正在排队。";
+  assert.deepEqual(payloadReply(ordinary,selection,{text:stale}),{payload:{text:receipt}});
+  const outbound = {action:"send",final:true,message:stale,replyTo:selection};
+  assert.deepEqual(toolReply(ordinary,selection,outbound),{params:{...outbound,message:receipt}});
+  assert.equal(payloadReply(ordinary,selection,{text:stale},{accountId:"another"}),undefined);
+
+  const order = await call(receive(correction),{seconds:45},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit","status"]);
+  assert.ok(commands[1].payload.argv.includes("--song="+rangeTrack.id));
+  assert.ok(commands[1].payload.argv.includes("--seconds=45"));
+});
+
+test("one speech transcript waits for explicit range even on a unique literal NetEase match", async t => {
+  const spoken = "请用普通版翻唱《雨爱》，从第十五秒开始试听五十秒。";
+  const startCorrection = "第20秒开始。";
+  const durationCorrection = "45秒。";
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    const confirmedRangeFields = utterance.text === startCorrection && proposal.start === 20 ? ["start"] :
+      utterance.text === durationCorrection && proposal.seconds === 45 ? ["seconds"] : undefined;
+    return {text:JSON.stringify({decision:"accept",confirmedRangeFields})};
+  }, operation => {
+    if (operation === "lookup-song") return {matches:[rangeTrack]};
+  });
+  const {call,receive} = connect("ordinary-one-transcript-partial-range");
+  const first = await call(receive(spoken,{kind:"voice",source:"local-whisper",text:spoken}),
+    {mode:"ordinary",song:rangeTrack.title,start:15,seconds:50},{plugin:ordinary});
+  assert.equal(first.details.state,"needs_range");
+  assert.match(first.content[0].text,/《雨爱》/u);
+  assert.match(first.content[0].text,/15\s*秒/u);
+  assert.match(first.content[0].text,/50\s*秒/u);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+
+  const partiallyConfirmed = await call(receive(startCorrection),{start:20},{plugin:ordinary});
+  assert.equal(partiallyConfirmed.details.state,"needs_range");
+  assert.match(partiallyConfirmed.content[0].text,/50\s*秒/u);
+  assert.deepEqual(pendingRangeFields(requests.at(-1)),["seconds","start"]);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+
+  const order = await call(receive(durationCorrection),{seconds:45},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.deepEqual(pendingRangeFields(requests.at(-1)),["seconds"]);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit","status"]);
+  assert.ok(["--song="+rangeTrack.id,"--start=20","--seconds=45"]
+    .every(flag => commands[1].payload.argv.includes(flag)));
+});
+
+test("a typed request for the whole song supersedes an unresolved spoken preview", async t => {
+  const spoken = "请用普通版翻唱《雨爱》，从第十五秒开始试听五十秒。";
+  const corrected = "やっぱり曲全体をお願いします。";
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    if (utterance.text === corrected && proposal.full === true) {
+      return {text:'{"decision":"accept","confirmedRangeFields":["full"]}'};
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => {
+    if (operation === "lookup-song") return {matches:[rangeTrack]};
+  });
+  const {call,receive} = connect("ordinary-spoken-preview-to-whole-song");
+  const pending = await call(receive(spoken,{kind:"voice",source:"local-whisper",text:spoken}),
+    {mode:"ordinary",song:rangeTrack.title,start:15,seconds:50},{plugin:ordinary});
+  assert.equal(pending.details.state,"needs_range");
+
+  const order = await call(receive(corrected),{full:true},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.deepEqual(pendingRangeFields(requests.at(-1)),["full"]);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit","status"]);
+  const {argv} = commands[1].payload;
+  assert.ok(argv.includes("--song="+rangeTrack.id));
+  assert.ok(argv.includes("--full"));
+  assert.equal(argv.some(flag => flag.startsWith("--start=") || flag.startsWith("--seconds=")),false);
+});
+
+test("identical ASR and alternate text do not count as independent range confirmation", async t => {
+  const spoken = "请用普通版翻唱《雨爱》，试听五十秒。";
+  const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+    if (operation === "lookup-song") return {matches:[rangeTrack]};
+  });
+  const {call,receive} = connect("ordinary-identical-asr-texts");
+  const result = await call(receive(spoken,{kind:"voice",source:"asr",text:spoken,alternateText:spoken}),
+    {mode:"ordinary",song:rangeTrack.title,seconds:50},{plugin:ordinary});
+  assert.equal(result.details.state,"needs_range");
+  assert.match(result.content[0].text,/50\s*秒/u);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+});
+
+test("one more single transcript cannot clear the pending range even if its reviewer supplies evidence metadata", async t => {
+  const spoken = "请用普通版翻唱《雨爱》，试听五十秒。";
+  const correction = "四十五秒。";
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal} = JSON.parse(request.messages[0].content);
+    if (utterance.text === correction && proposal.seconds === 45) {
+      return {text:'{"decision":"accept","confirmedRangeFields":["seconds"]}'};
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => {
+    if (operation === "lookup-song") return {matches:[rangeTrack]};
+  });
+  const {call,receive} = connect("ordinary-range-review-only-typed");
+  const first = await call(receive(spoken,{kind:"voice",source:"local-whisper",text:spoken}),
+    {mode:"ordinary",song:rangeTrack.title,seconds:50},{plugin:ordinary});
+  assert.equal(first.details.state,"needs_range");
+  const rejected = await call(receive(correction,{kind:"voice",source:"local-whisper",text:correction}),
+    {seconds:45},{plugin:ordinary});
+  assert.equal(rejected.details.state,"unverified_intent");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+  assert.equal(JSON.parse(requests.at(-1).messages[0].content).utterance.kind,"voice");
+
+  const order = await call(receive(correction),{seconds:45},{plugin:ordinary});
+  assert.equal(order.details.state,"queued");
+  assert.ok(commands[1].payload.argv.includes("--seconds=45"));
+});
+
 test("speech approved only for discovery never submits even when NetEase finds one exact title", async t => {
   const {commands,connect,requests} = setup(t, request => {
     const {utterance,proposal} = JSON.parse(request.messages[0].content);
@@ -977,6 +1157,7 @@ test("speech approved only for discovery never submits even when NetEase finds o
     const approved = await call(receive(spoken,{kind:"voice",text:spoken}),args,{plugin});
     assert.equal(approved.details.state,"needs_song");
     assert.match(approved.content[0].text,/1\. 《與愛》/u);
+    if (mode === "ordinary") assert.match(approved.content[0].text,/45\s*秒/u);
 
     const withdrawal = "不要翻唱《與愛》。";
     const rejected = await call(receive(withdrawal,{kind:"voice",text:withdrawal}),
@@ -1139,7 +1320,12 @@ test("two model approvals cannot submit a corrected title absent from both trans
 });
 
 test("a single spoken draft leaves a corrected title unset when the sender later supplies the mode", async t => {
-  const {commands,connect}=setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+  const clarified = "歌名是《流光纸船》，从第10秒开始试听30秒。";
+  const {commands,connect}=setup(t, request => {
+    const {utterance} = JSON.parse(request.messages[0].content);
+    return {text:utterance.text === clarified ? '{"decision":"accept","confirmedRangeFields":["start","seconds"]}' :
+      '{"decision":"accept"}'};
+  }, operation => {
     if (operation === "lookup-song") return {matches:[{id:"73001",title:"流光纸船"}]};
   });
   const direct=connect("voice-single-title-unproven-direct");
@@ -1160,7 +1346,7 @@ test("a single spoken draft leaves a corrected title unset when the sender later
   assert.equal((await call(selected,{mode:"ordinary"},{plugin:ordinary})).details.state,"missing");
   assert.deepEqual(commands,[]);
 
-  const order=await call(receive("歌名是《流光纸船》。"),{song:"流光纸船"},{plugin:ordinary});
+  const order=await call(receive(clarified),{song:"流光纸船",start:10,seconds:30},{plugin:ordinary});
   assert.equal(order.details.state,"queued");
   assert.deepEqual(commands.map(({operation}) => operation),["lookup-song","submit","status"]);
   assert.deepEqual(commands[0].payload,{title:"流光纸船",artist:"北岛节拍"});
