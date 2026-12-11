@@ -146,6 +146,21 @@ function setup(t, complete, handleCommand) {
   return {commands, connect, requests};
 }
 
+test("invalid preview coordinates cannot mutate either QQ draft", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  for (const [plugin, mode] of [[ordinary, "ordinary"], [paid, "paid"]]) {
+    const {call, receive} = connect(`invalid-preview-${mode}`);
+    const id = receive("Test preview");
+    await assert.rejects(call(id, {mode,song:title,start:-8}, {plugin}), /试听起点/u);
+    await assert.rejects(call(id, {mode,song:title,seconds:0}, {plugin}), /试听时长/u);
+    const next = receive("Use that version, please.");
+    assert.equal((await call(next, {mode}, {plugin})).details.state, "missing");
+    assert.equal(JSON.parse(requests.at(-1).messages[0].content).draft, undefined);
+  }
+  assert.equal(requests.length, 2);
+  assert.deepEqual(commands, []);
+});
+
 test("the paid tool reviews the verified current utterance before creating a job", async t => {
   const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}));
   const {call, intentModel, receive} = connect("paid-intent-confirmed");
@@ -353,6 +368,7 @@ test("a mode follow-up only recovers a skipped title or exact NetEase reference 
       accept = true;
     } else if (proposal.action === "recover_mode") {
       assert.deepEqual(proposal, {action:"recover_mode"});
+      if (utterance.text === selection) return {text:'{"decision":"accept","modeEvidence":"ordinary"}'};
       accept = false;
     } else if (utterance.text === selection) {
       accept = draft.song === proposal.song && referenceProven;
@@ -1159,7 +1175,7 @@ for (const [mode, plugin, collection, inquiry] of [
     assert.equal(requests.length, 6);
   });
 
-  test(`${mode} rechecks newer same-sender instructions before changing manual delivery`, async t => {
+  test(`${mode} rechecks newer same-sender instructions before changing manual delivery`, {timeout:5000}, async t => {
     const jobId = "ef0123456789abef01234567";
     const requestText = `${collection} ${jobId}`;
     const statusText = `${inquiry} ${jobId}`;
@@ -1177,6 +1193,9 @@ for (const [mode, plugin, collection, inquiry] of [
     const status = Promise.withResolvers();
     const firstReleased = Promise.withResolvers();
     const statusReviewed = Promise.withResolvers();
+    const heldContext = Promise.withResolvers();
+    const releaseContext = Promise.withResolvers();
+    let holdStatus = false;
     const seen = [];
     const {connect,commands} = setup(t, request => {
       const {utterance, proposal, pendingCollection} = JSON.parse(request.messages[0].content);
@@ -1191,9 +1210,16 @@ for (const [mode, plugin, collection, inquiry] of [
         assert.deepEqual(proposal,{action:"check_pending_collection"});
         assert.deepEqual(pendingCollection,{jobId,mode});
         assert.match(request.systemPrompt,/resend has not been submitted/u);
+        if (utterance.text === statusText) {
+          assert.deepEqual(JSON.parse(request.messages[0].content).groupReplyContext,[withdrawal]);
+        }
         if (utterance.text === statusText && seen.length === 2) {
           status.resolve();
           return statusReviewed.promise;
+        }
+        if (utterance.text === statusText && holdStatus) {
+          heldContext.resolve();
+          return releaseContext.promise;
         }
         if (utterance.text === withdrawal) return {text:'{"decision":"reject"}'};
         if (utterance.text === outage) throw new Error("fixture unavailable");
@@ -1208,8 +1234,8 @@ for (const [mode, plugin, collection, inquiry] of [
     const original = receive(requestText);
     const pending = call(original,args,{plugin});
     await first.promise;
-    receive(statusText);
     otherMember.receive(withdrawal);
+    receive(statusText);
     firstReleased.resolve({text:'{"decision":"accept"}'});
     await status.promise;
     receive(withdrawal);
@@ -1236,9 +1262,31 @@ for (const [mode, plugin, collection, inquiry] of [
     assert.match(unreadable.content[0].text,/语音没听清/u);
     assert.deepEqual(commands,[]);
 
-    const approvedId = receive(requestText);
+    const oversizedId = receive(requestText);
+    const tooLong = withdrawal + "停".repeat(2050);
+    receive(tooLong, null);
+    const oversized = await call(oversizedId,args,{plugin});
+    assert.equal(oversized.details.state,"unverified_intent");
+    assert.deepEqual(commands,[]);
+    assert.ok(!seen.includes(tooLong));
+
+    holdStatus = true;
+    const contextRequest = receive(requestText);
+    const peerId = otherMember.receive(withdrawal);
     receive(statusText);
+    const changedContext = call(contextRequest,args,{plugin});
+    await heldContext.promise;
+    otherMember.receive("That is unrelated.", undefined, peerId);
+    releaseContext.resolve({text:'{"decision":"accept"}'});
+    assert.equal((await changedContext).details.state,"unverified_intent");
+    assert.deepEqual(commands,[]);
+    holdStatus = false;
+
+    const approvedId = receive(requestText);
     otherMember.receive(withdrawal);
+    const unrelatedMediaId = `collection-${mode}-media-only`;
+    receive("[图片]",null,unrelatedMediaId,[{messageId:unrelatedMediaId,contentType:"image/png"}]);
+    receive(statusText);
     await call(approvedId,args,{plugin});
     assert.equal(commands.length,1);
     assert.equal(commands[0].payload.collect,true);
@@ -2610,6 +2658,28 @@ for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
     assert.equal((await call(originalId,args,{plugin})).details.state,"duplicate");
     assert.equal(requests.length,4);
     assert.deepEqual(commands.map(row=>row.operation),["lookup-song"]);
+  });
+
+  test(`${mode} holds a submission when newer same-sender text cannot be verified`, {timeout:5000}, async t => {
+    const lookup = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const {connect,commands,requests} = setup(t,()=>({text:'{"decision":"accept"}'}), operation => {
+      if (operation === "lookup-song") {
+        lookup.resolve();
+        return reply.promise;
+      }
+    });
+    const {call,receive} = connect(`oversized-withdrawal-${mode}`);
+    const id = receive(`Please make a ${mode} cover of ${title} for 45 seconds.`);
+    const run = call(id,{mode,song:title,seconds:45},{plugin});
+    await lookup.promise;
+    receive("先别做，不要扣费。" + "停".repeat(2050));
+    reply.resolve({matches:[{id:"11001",title}]});
+    const result = await run;
+    assert.equal(result.details.state,"unverified_intent");
+    assert.match(result.content[0].text,/无法核验后续消息/u);
+    assert.deepEqual(commands.map(({operation})=>operation),["lookup-song"]);
+    assert.equal(requests.length,1);
   });
 
   test(`${mode} keeps an authorized order after unrelated text during lookup`, {timeout:5000}, async t => {

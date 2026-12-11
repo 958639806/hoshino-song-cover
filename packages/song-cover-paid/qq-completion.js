@@ -185,7 +185,7 @@ export function readQqCoverUtterance(snapshot) {
   if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
 }
 
-function qqTextOriginsBetween(earlier, before, includeSender) {
+function qqTextOriginsBetween(earlier, before, includeOrigin) {
   const inputs = [];
   if (!earlier || before === earlier) return inputs;
   let pastEarlier = false;
@@ -195,9 +195,9 @@ function qqTextOriginsBetween(earlier, before, includeSender) {
       pastEarlier = true;
     } else if (origin === before) {
       pastBefore = true;
-    } else if (origin.utterance?.kind === "text" && !origin.conflict &&
+    } else if (includeOrigin(origin) &&
         origin.accountId === earlier.accountId && origin.to === earlier.to &&
-        includeSender(origin.senderId) && sameSession(earlier.sessionKey, origin) &&
+        sameSession(earlier.sessionKey, origin) &&
         recentReceipt(origin.receivedAt) && (origin.receivedAt > earlier.receivedAt ||
           (pastEarlier && origin.receivedAt === earlier.receivedAt)) &&
         (!before || origin.receivedAt < before.receivedAt ||
@@ -212,7 +212,8 @@ export function newerQqCoverTextInputs(snapshot, beforeSourceId) {
   const earlier = coverOrigin(snapshot);
   const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId});
   if (!earlier || (beforeSourceId && !before)) return [];
-  return qqTextOriginsBetween(earlier, before, sender => sameId(sender, earlier.senderId))
+  return qqTextOriginsBetween(earlier, before, origin => sameId(origin.senderId, earlier.senderId) &&
+    (origin.utterance?.kind === "text" || origin.textUnavailable))
     .map(origin => ({...snapshot, rawSourceId:origin.replyToId, receivedAt:origin.receivedAt}));
 }
 
@@ -221,7 +222,8 @@ export function readQqCoverGroupContext(snapshot, earlierId) {
   if (!current?.to.startsWith("qqbot:group:")) return {};
   const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
   if (!earlier || earlier.receivedAt > current.receivedAt) return {};
-  const groupReplyContext = qqTextOriginsBetween(earlier, current, sender => !sameId(sender, current.senderId))
+  const groupReplyContext = qqTextOriginsBetween(earlier, current, origin => !origin.conflict &&
+    origin.utterance?.kind === "text" && !sameId(origin.senderId, current.senderId))
     .slice(-4).map(origin => origin.utterance.text.slice(0, 512));
   const quoted = current.quotedSourceId && verifiedOrigin(keyFor(current.accountId, current.quotedSourceId));
   const peerReply = quoted && quoted.to === current.to && quoted.sessionKey === current.sessionKey &&
@@ -289,6 +291,16 @@ function unavailableVoiceTranscript(event, sourceId, accepted, utterance) {
   return Boolean(envelope && /^\[Voice message(?: \((?:\d+s|\d+:\d{2})\))?\] \[Voice message - transcription (?:unavailable|failed)\]$/u.test(envelope[1]));
 }
 
+function unavailableText(event, sourceId, accepted) {
+  if (accepted?.kind === "text") return true;
+  if (accepted || typeof event.content !== "string" || !event.content.trim()) return false;
+  const facts = event.media ?? event.originalMedia;
+  const hasCurrentMedia = Array.isArray(facts) && facts.some(item => item?.messageId === sourceId);
+  // Rendered content cannot authorize any action. A nonempty non-media input
+  // still tells us that the verified sender may have withdrawn pending work.
+  return !hasCurrentMedia || event.content.length > 2048;
+}
+
 function indexAdmission(record,key,event) {
   const digest=createHash("sha256").update(JSON.stringify(["qqbot",record.accountId.toLowerCase(),record.to,record.replyToId])).digest("hex");
   remember(bridge.admissions,"channel-user:v1:"+digest,key);
@@ -315,6 +327,8 @@ export function registerQqCoverOrigins(api) {
     const accepted = process[utteranceReader]?.(e, ctx);
     record.utterance = coverUtterance(accepted);
     record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted, record.utterance);
+    record.textUnavailable = !record.utterance && !record.voiceTranscriptUnavailable &&
+      unavailableText(e, e.messageId, accepted);
     const key = keyFor(record.accountId, record.replyToId);
     const prior = origins.get(key);
     if (prior) {
@@ -330,6 +344,7 @@ export function registerQqCoverOrigins(api) {
       prior.utterance ??= record.utterance;
       prior.quotedSourceId ??= record.quotedSourceId;
       prior.voiceTranscriptUnavailable ||= record.voiceTranscriptUnavailable;
+      prior.textUnavailable = !prior.utterance && (prior.textUnavailable || record.textUnavailable);
       if (!prior.conflict) indexAdmission(prior,key,e);
       return;
     }

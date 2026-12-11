@@ -298,7 +298,8 @@ test("a short group reply cannot fill a cover draft when it answers a member's o
   fixture.api.runtime.llm.complete=async request=>{
     const input=JSON.parse(request.messages[0].content);
     reviews.push(input);
-    const reject=input.utterance.text===shortReply && input.groupReplyTarget===question;
+    const reject=input.proposal.action!=="check_pending_submission" &&
+      input.utterance.text===shortReply && input.groupReplyTarget===question;
     return {text:JSON.stringify({decision:reject ? "reject":"accept"})};
   };
   let sequence=0;
@@ -346,6 +347,78 @@ test("a short group reply cannot fill a cover draft when it answers a member's o
   assert.deepEqual(ops.map(({op})=>op),["submit"]);
   assert.deepEqual(ops[0].payload.argv,["--song=11001","--full"]);
   assert.equal(ops[0].payload.route.replyToId,explicit.messageId);
+});
+
+test("group recovery cannot attach an answer to someone else's question as a cover setting", async t => {
+  const accountId="group-recovery-replies", group="recovery-group", to="qqbot:group:"+group;
+  const sessionKey=`agent:main:qqbot:${accountId}:group:${group}`, sessionId="group-recovery-generation";
+  const peer="f".repeat(32), ordinaryAnswer="通常版でお願いします。", songAnswer="《样例曲》";
+  const modeQuestion="パソコンの再セットアップは通常版と有料版のどちらを希望しますか？";
+  const songQuestion="给电脑里的测试文件取什么名字？只回复文件名。";
+  const {ops}=mockWorker(t);
+  const guard=Symbol.for("openclaw.qqGroupOwnerGuard"), original=process[guard];
+  process[guard]={active:true,registerReadContext(){},registerGeneratedAsset(){}};
+  t.after(()=>{if(original) process[guard]=original;else delete process[guard]});
+  const fixture=host(ordinary), recoveryReviews=[];
+  fixture.api.runtime.llm.complete=async request=>{
+    const input=JSON.parse(request.messages[0].content), {utterance,proposal,draft}=input;
+    let verdict={decision:"accept"};
+    if (proposal.action==="recover_mode") {
+      recoveryReviews.push(input);
+      verdict=utterance.text===ordinaryAnswer && input.groupReplyTarget!==modeQuestion ?
+        {decision:"accept",modeEvidence:"ordinary"} : {decision:"reject"};
+    } else if (proposal.action==="check_pending_submission") {
+      verdict={decision:"accept"};
+    } else if (utterance.text===ordinaryAnswer) {
+      verdict={decision:"reject"};
+    } else if (utterance.text===songAnswer && draft?.mode==="ordinary" && !input.interveningMessages?.length) {
+      recoveryReviews.push(input);
+      verdict={decision:input.groupReplyTarget===songQuestion ? "reject" : "accept"};
+    } else if (utterance.text===songAnswer || utterance.text==="普通版翻唱，整首。") {
+      verdict={decision:utterance.text===songAnswer ? (draft?.mode ? "accept" : "reject") :
+        (draft?.song ? "accept" : "reject")};
+    }
+    return {text:JSON.stringify(verdict)};
+  };
+  let sequence=0;
+  function ingress(senderId,text,replyToIdFull) {
+    const messageId=`recover-group-message-${++sequence}`, runId=`recover-group-run-${sequence}`;
+    const event={senderId,messageId,content:text,timestamp:Date.now(),replyToIdFull,metadata:{originatingTo:to,replyToIdFull}};
+    const canonicalId="channel-user:v1:"+createHash("sha256")
+      .update(JSON.stringify(["qqbot",accountId,to,messageId])).digest("hex");
+    const ctx={sessionKey,sessionId,runId,senderId,accountId,channel:"qqbot",trigger:"user"};
+    receive(fixture,event,{channelId:"qqbot",accountId,conversationId:to,sessionKey});
+    fixture.hooks.before_prompt_build({currentUserMessageId:canonicalId},{...ctx,
+      siteObserveQQCoverCommit:callback=>callback(canonicalId,messageId,()=>true),
+    });
+    return {ctx,messageId};
+  }
+  async function call({ctx},params) {
+    const {api,hooks}=fixture, {senderId,runId}=ctx, toolCallId=runId;
+    const requester={channel:"qqbot",accountId,senderId,senderIsOwner:true};
+    const pre=hooks.before_tool_call({toolName:"hoshino_song_cover",toolCallId,params},{...ctx,requester});
+    assert.equal(pre?.block,undefined,pre?.blockReason);
+    return api.createTool({agentId:"main",sessionKey,sessionId,runId,requesterSenderId:senderId,
+      agentAccountId:accountId,deliveryContext:{channel:"qqbot",accountId,to}}).execute(toolCallId,params);
+  }
+
+  const first="a".repeat(32);
+  assert.equal((await call(ingress(first,"/翻唱"),{})).details.state,"missing");
+  const questionAboutMode=ingress(peer,modeQuestion);
+  ingress(first,ordinaryAnswer,questionAboutMode.messageId);
+  assert.equal((await call(ingress(first,songAnswer),{mode:"ordinary",song:"样例曲"})).details.state,"unconfirmed_intent");
+  assert.equal(recoveryReviews[0].groupReplyTarget,modeQuestion);
+  assert.equal(recoveryReviews[1].utterance.text,songAnswer);
+  assert.equal(recoveryReviews[1].proposal.action,"recover_mode");
+
+  const second="b".repeat(32);
+  assert.equal((await call(ingress(second,"我想用普通版翻唱一首歌。"),{mode:"ordinary"})).details.state,"missing");
+  const questionAboutFileName=ingress(peer,songQuestion);
+  ingress(second,songAnswer,questionAboutFileName.messageId);
+  const later=ingress(second,"普通版翻唱，整首。");
+  assert.equal((await call(later,{mode:"ordinary",song:"样例曲",full:true})).details.state,"unconfirmed_intent");
+  assert.equal(recoveryReviews.at(-1).groupReplyTarget,songQuestion);
+  assert.deepEqual(ops,[]);
 });
 
 test("a native QQ voice with unavailable transcription cannot advance an order", async t => {

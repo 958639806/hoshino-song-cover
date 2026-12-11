@@ -189,6 +189,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   const reviewDraft = proposedAction === "new" ? undefined : verifiedPrior;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
+  const unconfirmedIntent = {kind:"unconfirmed_intent", text:"这次工具调用和本轮发言核验未通过。按这条消息的实际意思回复。确实在点歌时，只询问有疑问的选项。"};
   const confirmationOrigin = {...snapshot,rawSourceId:sourceId};
   const continuesDraft = verifiedPrior && !["new","cancel"].includes(proposedAction);
   const needsExplicitContinuation = Boolean(continuesDraft && hasUnreadableVoiceAfter({
@@ -210,18 +211,22 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const pendingSubmission = {mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
       ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices} : {})};
     for (const input of interveningText()) {
-      const previous = checkedIntervening.get(input.rawSourceId)?.[1];
-      if (previous && readQqCoverUtterance(input) === previous) continue;
+      const context = readQqCoverGroupContext(input, verifiedPrior.sourceId);
+      const previous = checkedIntervening.get(input.rawSourceId);
+      if (previous && readQqCoverUtterance(input) === previous[1] &&
+          isDeepStrictEqual(context, previous[2])) continue;
       const timeout = historySignal ??= AbortSignal.timeout(20_000);
       const outcome = await reviewCoverIntent(api, input, {
+        ...context,
         pendingSubmission, proposal:{action:"check_pending_submission"},
       }, signal ? AbortSignal.any([signal, timeout]) : timeout);
       signal?.throwIfAborted();
       assertCurrent?.();
       if (read(state.drafts, actor) !== latest) return conflict;
       if (!currentDraftSources(verifiedPrior)) return changedSource;
+      if (!isDeepStrictEqual(context, readQqCoverGroupContext(input, verifiedPrior.sourceId))) return conflict;
       if (outcome?.utterance) {
-        checkedIntervening.set(input.rawSourceId,[input,outcome.utterance]);
+        checkedIntervening.set(input.rawSourceId,[input,outcome.utterance,context]);
         continue;
       }
       const submission = priorSubmission();
@@ -255,19 +260,21 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const earlierApprovals = [...(reviewDraft?.approvedSources?.values() ?? [])].map(([, evidence]) => evidence);
     const preceding = [...checkedIntervening.values()].at(-1);
     let recoveredSong = false;
+    let recoveredContext;
     if (proposedAction === "order" && reviewDraft && !reviewDraft.args.song &&
         !needsExplicitContinuation && currentUtterance?.kind === "text" && proposal.song && proposal.mode && preceding) {
       const [input, original] = preceding;
+      recoveredContext = readQqCoverGroupContext(input, reviewDraft.sourceId);
       // A prior planner can answer without saving the choice. Reuse it only
       // when the original sender's immediately preceding input proves it.
       const earlier = reviewDraft.mode ? undefined : await reviewCoverIntent(api, input,
-        {proposal:{action:"recover_mode"}}, signal);
+        {...recoveredContext, proposal:{action:"recover_mode"}}, signal);
       if (earlier?.utterance === original && earlier.modeEvidence === proposal.mode) {
         reviewedOptions.mode = proposal.mode;
       } else {
         const song = {song:proposal.song, songSource:proposal.songSource, artist:proposal.artist};
         const earlierSong = await reviewCoverIntent(api, input, {draft:reviewedOptions,
-          proposal:{action:"order", ...reviewedOptions, ...song}}, signal, earlierApprovals);
+          ...recoveredContext, proposal:{action:"order", ...reviewedOptions, ...song}}, signal, earlierApprovals);
         if (earlierSong?.utterance === original && !earlierSong.songConflict && !earlierSong.lookupOnly &&
             !earlierSong.replacementSong && (!earlierSong.artist || earlierSong.artist === song.artist)) {
           Object.assign(reviewedOptions, song);
@@ -278,6 +285,18 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       signal?.throwIfAborted();
       assertCurrent?.();
       if (read(state.drafts, actor) !== latest) return conflict;
+      if (!reviewedOptions.mode) {
+        // Conversation can disambiguate a reply but cannot supply a mode that
+        // neither the verified draft nor the current sender chose.
+        const modeChoice = await reviewCoverIntent(api, confirmationOrigin,
+          {...groupReplyContext, proposal:{action:"recover_mode"}}, signal);
+        signal?.throwIfAborted();
+        assertCurrent?.();
+        if (read(state.drafts, actor) !== latest) return conflict;
+        if (modeChoice === "unavailable") return {kind:"unverified_intent", text:"暂时无法核验本轮选择的翻唱模式，本次没有入队。"};
+        if (!modeChoice?.utterance || modeChoice.utterance !== currentUtterance ||
+            modeChoice.modeEvidence !== proposal.mode) return unconfirmedIntent;
+      }
     }
     const outcome = await reviewCoverIntent(api, snapshot, {
       ...(reviewDraft ? {draft:{...reviewedOptions,
@@ -309,19 +328,23 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
     if (currentUtterance?.kind === "text" && reviewDraft &&
         !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId), groupReplyContext)) return conflict;
+    if (recoveredContext &&
+        !isDeepStrictEqual(readQqCoverGroupContext(preceding[0], reviewDraft.sourceId), recoveredContext)) return conflict;
     if (continuesDraft && interveningText().some(input =>
       checkedIntervening.get(input.rawSourceId)?.[1] !== readQqCoverUtterance(input))) {
       return conflict;
     }
     if (readQqCoverUtterance(confirmationOrigin) !== currentUtterance ||
-        [...checkedIntervening.values()].some(([input, utterance]) => readQqCoverUtterance(input) !== utterance)) return changedSource;
+        [...checkedIntervening.values()].some(([input, utterance, context]) =>
+          readQqCoverUtterance(input) !== utterance ||
+          !isDeepStrictEqual(context, readQqCoverGroupContext(input, verifiedPrior.sourceId)))) return changedSource;
     if (outcome === "transcript_disagreement") return {kind:"transcript_disagreement", text:"这条语音有两份转写，对这次点歌的理解有出入。根据当前会话，只核对可能听错的选项。这次还未提交。"};
     if (outcome === "needs_continuation") return interruptedCover;
     if (outcome === "paid_confirmation_song_needed") return {kind:"awaiting_confirmation",
       text:`确认付费翻唱时，请在文字里带上《${confirmation.title}》或对应网易云链接。选段和音色已经保留。`};
     if (outcome === "unsupported_song_link") return {kind:outcome, text:songSourceHelp};
     if (outcome === "unproven_song_id") return {kind:"unproven_song_id", text:"当前点歌消息没有核验到这个歌曲 ID 或链接。歌名清楚时请用原歌名重新调用，其他选项照旧。歌名也不清楚时，只核对歌曲。"};
-    if (outcome === "reject") return {kind:"unconfirmed_intent", text:"这次工具调用和本轮发言核验未通过。按这条消息的实际意思回复。确实在点歌时，只询问有疑问的选项。"};
+    if (outcome === "reject") return unconfirmedIntent;
     if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的歌曲，本次未提交。"};
     if (outcome === "voice_review_required") return {kind:"unverified_intent",
       text:"语音点歌还未配置意图核验。可以发网易云歌曲链接，或用文字告诉我歌名和翻唱要求。本次没有入队。"};
@@ -618,7 +641,7 @@ export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurr
     if (planned?.reply) return planned.reply;
     if (planned) entry.payload = planned.payload;
     assertPreparedCoverCurrent(snapshot, prepared);
-    const checked = new Set();
+    const checked = new Map();
     const nextInput = () => newerQqCoverTextInputs(snapshot).find(input => !checked.has(input.rawSourceId));
     let input = nextInput();
     if (input) {
@@ -628,14 +651,17 @@ export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurr
       // Ingress can receive a withdrawal before that newer turn calls its tool.
       // Recheck after each awaited review, then start the worker synchronously.
       do {
+        const context = readQqCoverGroupContext(input, prepared.sourceId);
         const outcome = await reviewCoverIntent(api, input, {
+          ...context,
           pendingSubmission, proposal:{action:"check_pending_submission"},
         }, reviewSignal);
         assertCurrent();
         assertPreparedCoverCurrent(snapshot, prepared);
-        if (!outcome?.utterance) {
+        const contextChanged = !isDeepStrictEqual(context, readQqCoverGroupContext(input, prepared.sourceId));
+        if (!outcome?.utterance || contextChanged) {
           if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
-          const result = outcome === "reject" ? {
+          const result = outcome === "reject" && !contextChanged ? {
             state:"needs_continuation",
             text:"已收到后续要求，上一条翻唱尚未提交。",
           } : {
@@ -646,12 +672,18 @@ export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurr
           entry.text = result.text;
           return result;
         }
-        checked.add(input.rawSourceId);
+        checked.set(input.rawSourceId, [input,outcome.utterance,context]);
         input = nextInput();
       } while (input);
       if (hasUnreadableVoiceAfter(snapshot)) {
         if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
         return {state:interruptedCover.kind, text:interruptedCover.text};
+      }
+      if ([...checked.values()].some(([input, utterance, context]) =>
+        readQqCoverUtterance(input) !== utterance ||
+        !isDeepStrictEqual(context, readQqCoverGroupContext(input, prepared.sourceId)))) {
+        if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
+        return {state:"unverified_intent", text:"后续消息的来源或引用发生变化，上一条翻唱尚未提交。"};
       }
     }
     entry.submitting = true;

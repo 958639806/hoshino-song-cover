@@ -2,7 +2,7 @@
   "id": "hoshino-paid-song-cover",
   "name": "付费翻唱",
   "description": "根据当前 QQ 对话创建、查询和领取付费翻唱，后台回传语音、具名 MP3 和 Fish 积分结算。",
-  "version": "1.1.20",
+  "version": "1.1.21",
   "skills": ["."],
   "activation": {
     "onStartup": true

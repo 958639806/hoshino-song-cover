@@ -64,6 +64,8 @@ function validateOrderFields(args) {
     if (typeof value !== "number") return false;
     return !Number.isFinite(value) || value < rule.minimum || value > rule.maximum || value <= rule.exclusiveMinimum;
   });
+  if (invalid?.[0] === "start") throw new Error("试听起点须为 0 秒或更晚。请只询问合适的起点。");
+  if (invalid?.[0] === "seconds") throw new Error("试听时长须大于 0 秒。请只询问合适的时长。");
   if (invalid) throw new Error("翻唱参数无效。请查阅 hoshino_song_cover 的参数说明。普通模式用 ordinary，歌名或歌曲 ID 用 song，试听秒数用数值 seconds。");
 }
 

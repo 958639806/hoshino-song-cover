@@ -352,6 +352,12 @@ function createPaidCoverTool(api, toolContext) {
     }
     if (!["order","new","replace","confirm","cancel"].includes(action) || args.jobId!==undefined ||
         Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))) throw new Error("付费翻唱参数无效。");
+    if (Object.hasOwn(args,"start") && (!Number.isFinite(args.start) || args.start < 0)) {
+      throw new Error("试听起点须为 0 秒或更晚。请只询问合适的起点。");
+    }
+    if (Object.hasOwn(args,"seconds") && (!Number.isFinite(args.seconds) || args.seconds <= 0)) {
+      throw new Error("试听时长须大于 0 秒。请只询问合适的时长。");
+    }
     const prepared=await prepareCover(api,snapshot,args,"paid",{signal,assertCurrent:checkCurrent,allowPaid:()=>payer(api,r)});
     if (prepared.kind!=="order") {
       rememberQqCoverReceipt(route,prepared);
