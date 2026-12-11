@@ -1366,3 +1366,57 @@ test("an explicit NetEase share link still identifies the song without a search 
   assert.deepEqual(commands.map(item => item.operation), ["submit"]);
   assert.equal(commands[0].payload.song, link);
 });
+
+test("a fixed NetEase link retries a fallback approval that adds an artist", async t => {
+  const link = "https://163cn.tv/example";
+  const fallback = "review-provider/backup";
+  let backupCalls = 0;
+  const {commands, connect} = setup(t, request => {
+    if (request.model !== fallback) return {text:"",stopReason:"error"};
+    backupCalls++;
+    if (backupCalls === 1) return {text:'{"decision":"accept","artist":"DJ冷冰冰"}'};
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-link-artist-retry", {intentFallbackModel:fallback});
+  const result = await call(receive(`请用付费版翻唱这首网易云歌曲，试听45秒，从开头开始 ${link}`),
+    {mode:"paid",song:link,start:0,seconds:45});
+  assert.equal(result.details.state,"accepted");
+  assert.equal(backupCalls,2);
+  assert.deepEqual(commands.map(item => item.operation),["submit"]);
+  assert.equal(commands[0].payload.song,link);
+});
+
+test("a fixed NetEase link cannot turn a fallback rejection with an extra artist into an order", async t => {
+  const link = "https://163cn.tv/example";
+  const fallback = "review-provider/backup";
+  let backupCalls = 0;
+  const {commands, connect} = setup(t, request => {
+    if (request.model !== fallback) return {text:"",stopReason:"error"};
+    backupCalls++;
+    return {text:backupCalls === 1 ? '{"decision":"reject","artist":"DJ冷冰冰"}' : '{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-link-artist-reject", {intentFallbackModel:fallback});
+  const result = await call(receive(`有料カバーは作らないでください。 ${link}`),
+    {mode:"paid",song:link,start:0,seconds:45});
+  assert.equal(result.details.state,"unconfirmed_intent");
+  assert.equal(backupCalls,1);
+  assert.equal(commands.length,0);
+});
+
+test("a malformed negative or contradictory verdict cannot be overridden by a fallback", async t => {
+  const fallback = "review-provider/backup";
+  const malformed = [
+    '{"decision":"reject","artist":null}',
+    '{"decision":"reject","decision":"accept"}',
+    '{"decision":"accept"}\n{"decision":"song_conflict"}',
+  ];
+  const {commands, connect, requests} = setup(t, request =>
+    ({text: request.model === fallback ? '{"decision":"accept"}' : malformed.shift()}));
+  const {call, receive} = connect("intent-invalid-negative-no-retry", {intentFallbackModel:fallback});
+  for (let index = 0; index < 3; index++) {
+    const result = await call(receive(`作らないでください。有料カバーは不要です。${index}`), paidPreview);
+    assert.equal(result.details.state,"unverified_intent");
+  }
+  assert.equal(requests.length,3);
+  assert.equal(commands.length,0);
+});

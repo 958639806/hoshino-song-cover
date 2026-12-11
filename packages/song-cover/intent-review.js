@@ -307,7 +307,11 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
     if (content.length > 12_288 || attemptSignal.aborted) return "unavailable";
     const role = currentModel === fallback && currentModel !== model ? "fallback" : "primary";
     const isolated = role === "fallback" && /^(?:anthropic|openai)\//u.test(currentModel);
-    const prompt = proposal.unresolvedTitle ? coverTitleLookupPrompt : coverIntentPrompt;
+    const canAddArtist = !data.proposal.artist && !reference && data.proposal.action !== "cancel" &&
+      typeof data.proposal.song === "string";
+    const basePrompt = proposal.unresolvedTitle ? coverTitleLookupPrompt : coverIntentPrompt;
+    const prompt = canAddArtist ? basePrompt : basePrompt +
+      "\nFor this proposal, return only the decision field. Do not add an artist from the recording or draft.";
     try {
       const result = await api.runtime.llm.complete({
         model: currentModel,
@@ -330,13 +334,21 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
           Object.keys(parsed).some(key => key !== "decision" && key !== "artist") ||
           (parsed.decision === "song_conflict" && !recording)) {
         api.logger?.warn?.(`QQ cover intent review returned an invalid decision (${role}, ${raw.length}).`);
+        // A malformed verdict containing a negative decision is not a provider outage.
+        // Never ask another model to turn it into an approval.
+        const verdicts = [...raw.matchAll(/(?:^|[,{])\s*"decision"\s*:\s*"(accept|reject|song_conflict)"/gu)];
+        if (verdicts.length > 1 || verdicts.some(match => match[1] !== "accept")) return "invalid_verdict";
         return parsed ? "unavailable" : "invalid_format";
       }
-      if (!Object.hasOwn(parsed, "artist")) return parsed.decision;
+      if (!Object.hasOwn(parsed, "artist") || parsed.decision !== "accept") return parsed.decision;
+      if (!canAddArtist) {
+        api.logger?.warn?.(`QQ cover intent review included an unexpected artist field (${role}).`);
+        return "invalid_format";
+      }
       const artist = typeof parsed.artist === "string" ? parsed.artist.trim() : "";
-      if (parsed.decision !== "accept" || data.proposal.artist || reference || data.proposal.action === "cancel" ||
-          typeof data.proposal.song !== "string" || !artist || artist.length > 160 ||
+      if (!artist || artist.length > 160 ||
           /\p{C}/u.test(artist) || !foldedLabel(artist) || !foldedLabel(transcript).includes(foldedLabel(artist))) {
+        api.logger?.warn?.(`QQ cover intent review included an unverified artist (${role}).`);
         return "unavailable";
       }
       return {artist};
@@ -352,8 +364,9 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   let decisions = await Promise.all(transcripts.map((text, index) =>
     reviewTranscript(text, reviewerByTranscript[index], firstSignal, proposals[index])));
   const reviewUnavailable = decision => decision === "unavailable" || decision === "invalid_format";
+  const terminalReview = decision => ["reject", "song_conflict", "invalid_verdict"].includes(decision);
   if (models.length > 1 && !reviewSignal.aborted && decisions.some(reviewUnavailable) &&
-      !decisions.some(decision => ["reject", "song_conflict"].includes(decision))) {
+      !decisions.some(terminalReview)) {
     api.logger?.warn?.("QQ cover intent review primary was unavailable; trying the configured fallback.");
     decisions = await Promise.all(decisions.map((decision, index) => {
       if (!reviewUnavailable(decision)) return decision;
@@ -361,7 +374,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       return reviewTranscript(transcripts[index], reviewerByTranscript[index], reviewSignal, proposals[index]);
     }));
     if (!reviewSignal.aborted && decisions.includes("invalid_format") &&
-        !decisions.some(decision => ["reject", "song_conflict"].includes(decision))) {
+        !decisions.some(terminalReview)) {
       decisions = await Promise.all(decisions.map((decision, index) => decision === "invalid_format" ?
         reviewTranscript(transcripts[index], reviewerByTranscript[index], reviewSignal, proposals[index], true) : decision));
     }
@@ -404,5 +417,6 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       decisions.some(decision => ["reject", "song_conflict"].includes(decision))) {
     return "transcript_disagreement";
   }
-  return decisions.some(reviewUnavailable) ? "unavailable" : "reject";
+  return decisions.some(decision => reviewUnavailable(decision) || decision === "invalid_verdict") ?
+    "unavailable" : "reject";
 }
