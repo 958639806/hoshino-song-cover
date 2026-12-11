@@ -1,6 +1,7 @@
 """Align Mandarin sung and spoken lyrics by shared CTC syllable evidence on CPU."""
 import itertools
 import json
+import math
 import re
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -265,7 +266,7 @@ def partial_syllable_landmarks(phones, original, views, duration, ctc_peaks):
               if len(heard) == len(times) == count and np.isfinite(times).all()
               and 0 < times[0] < times[-1] < duration and np.all(np.diff(times) > .04)
               and sum(x == y for x, y in zip(phones, heard)) >= count * .45]
-    if len(usable) < 4:
+    if len(usable) < 3:
         return None
     heard, times = zip(*usable)
     times = np.stack(times)
@@ -274,14 +275,18 @@ def partial_syllable_landmarks(phones, original, views, duration, ctc_peaks):
     if stable.sum() < .80 * count:
         return None
     votes = (np.asarray(heard) == np.asarray(phones)).sum(axis=0)
-    confirmed = stable & (votes >= max(3, len(usable) * .60))
+    confirmed = stable & (votes >= max(3, math.ceil(len(usable) * .60)))
     positions = np.flatnonzero(confirmed)
     if (len(positions) < .50 * count or positions[0] > 1 or positions[-1] < count - 2
             or np.max(np.diff(positions)) > 4):
         return None
     # The first model must independently locate some of those exact syllables.
     common = (original[:, 1] > .12) & confirmed
-    if common.sum() < 2 or np.max(abs(original[common, 0] - median[common])) > .16:
+    blind_only = (len(usable) >= 3 and confirmed.sum() >= .60*count and
+        all(sum(x == y for x, y in zip(phones, heard[i])) >= .60*count
+            for i in range(len(usable))))
+    if ((common.sum() < 2 or np.max(abs(original[common, 0] - median[common])) > .16)
+            and not blind_only):
         return None
     marks = original.copy()
     add = confirmed & (original[:, 1] <= .12)
@@ -296,8 +301,10 @@ def partial_syllable_landmarks(phones, original, views, duration, ctc_peaks):
     # independently corroborates the blind token time within the matched words.
     timed = np.zeros(count, dtype=bool)
     for i in range(positions[0]+1, positions[-1]):
+        independent_token = stable[i] and len({heard[j][i] for j in range(len(usable))}) == 1
         if (not confirmed[i] and original[i, 1] <= .12 and stable[i]
-                and len(ctc_peaks) and np.min(abs(ctc_peaks - median[i])) <= .13):
+                and ((len(ctc_peaks) and np.min(abs(ctc_peaks - median[i])) <= .13)
+                     or independent_token)):
             marks[i, 0] = median[i]
             timed[i] = True
     if np.any(np.diff(marks[:, 0]) <= .015):
@@ -333,7 +340,31 @@ class MandarinAligner(PhoneAligner):
                                           providers=["CPUExecutionProvider"])
         self.verify_folder = folder.parent / "zh-whisper-base"
 
-    def blind_landmarks(self, wave, rate, phones, original):
+    @staticmethod
+    def project_target(phones, heard, times, expected_start=None):
+        """Select the target lyric from a wider recognition context."""
+        count = len(phones)
+        if len(times) != len(heard):
+            return None
+        if len(heard) == count:
+            return (heard, times) if sum(a == b for a, b in zip(phones, heard)) >= .45*count else None
+        if len(heard) < count:
+            return None
+        minimum = max(3, math.ceil(.60*count))
+        candidates = []
+        for start in range(len(heard)-count+1):
+            part = heard[start:start+count]
+            exact = sum(a == b for a, b in zip(phones, part))
+            if exact < minimum:
+                continue
+            distance = abs(float(times[start])-expected_start) if expected_start is not None else 0.
+            candidates.append((exact, -distance, start, part, times[start:start+count]))
+        if not candidates:
+            return None
+        _, _, start, part, selected = max(candidates, key=lambda item: (item[0], item[1]))
+        return part, selected
+
+    def blind_landmarks(self, wave, rate, phones, original, expected_start=None):
         duration = len(wave)/rate
         if not 4 <= len(phones) <= 30 or not .8 <= duration <= 15:
             return None
@@ -342,7 +373,8 @@ class MandarinAligner(PhoneAligner):
             return None
         views = []
         rates = [(1., 0.), (.94, 0.), (1., .24), (1.06, .12)]
-        if 8 <= len(phones) <= 24 and duration / len(phones) <= .55 and (original[:, 1] > .12).sum() >= 2:
+        if len(phones) >= 4 and duration <= 15:
+            # Short context recoveries also need a third independent decoding.
             rates.extend(((1.14, .06), (.96, .06), (1.10, .12)))
         for scale, pad in rates:
             signal = pm.Sound(wave, round(rate*scale)).resample(16000).values[0].astype(np.float32)
@@ -351,12 +383,13 @@ class MandarinAligner(PhoneAligner):
             recognizer.decode_stream(stream)
             tokens = list(stream.result.tokens)
             if not tokens or not all(HAN.fullmatch(t) for t in tokens):
-                if len(views) >= 5:
-                    break
-                return None
+                continue
             heard = heard_syllables("".join(tokens))
             times = (np.array(stream.result.timestamps)-pad)*scale
-            views.append((heard, times))
+            projected = self.project_target(phones, heard, times, expected_start)
+            if projected is None:
+                continue
+            views.append(projected)
             if 3 <= len(views) <= 4:
                 # Prefer the unchanged and slower versions. A faster distinct
                 # view can replace the slower one when the latter loses words.
@@ -364,7 +397,7 @@ class MandarinAligner(PhoneAligner):
                 combined = consensus_landmarks(phones, original, selected, duration)
                 if combined is not None:
                     return combined
-        if len(views) < 5:
+        if len(views) < 3:
             return None
         # Blind CTC emits one peak for each nonblank run, irrespective of
         # which word the lyric expects. Only those onsets can confirm a beat.
@@ -377,12 +410,8 @@ class MandarinAligner(PhoneAligner):
                 frame = run[np.argmax(post[run, token])]
                 peaks.append(-.2 + .0125 + .02*frame)
         peaks = np.asarray(peaks)
-        initial = partial_syllable_landmarks(phones, original, views[:5], duration, peaks)
-        if initial is not None or len(views) < 7:
-            return initial
-        # A marginal consonant can change between CPU kernels. Use every valid
-        # view from the wider fixed rate set with the same identity and timing rules.
-        return partial_syllable_landmarks(phones, original, views, duration, peaks)
+        initial = partial_syllable_landmarks(phones, original, views, duration, peaks)
+        return initial
 
     def corroborate_timing(self, wave, rate, phones, post, original):
         """Recover weak sung-syllable landmarks from two independent rate views."""

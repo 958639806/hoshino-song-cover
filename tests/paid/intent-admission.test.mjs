@@ -615,7 +615,9 @@ test("one speech transcript waits for typed paid approval and confirms exactly o
     const data = JSON.parse(request.messages[0].content);
     if (data.proposal.action === "confirm") {
       assert.match(data.draft.awaitingPaidVoiceConfirmation, /试听 45 秒/u);
-      return {text:JSON.stringify({decision:data.utterance.text === approved ? "accept" : "reject"})};
+      const clear = [approved, "Go ahead with the paid cover.", `Go ahead with the paid cover of ${title}.`]
+        .includes(data.utterance.text);
+      return {text:JSON.stringify({decision:clear ? "accept" : "reject"})};
     }
     return {text:'{"decision":"accept"}'};
   });
@@ -630,7 +632,7 @@ test("one speech transcript waits for typed paid approval and confirms exactly o
   assert.equal((await call(first,{action:"confirm"})).details.state,"awaiting_confirmation");
   assert.equal((await call(receive(spoken,speech),{action:"confirm"})).details.state,"awaiting_confirmation");
   assert.equal((await call(receive("Yes"),{action:"confirm"})).details.state,"unconfirmed_intent");
-  assert.equal((await call(receive("Go ahead with the paid cover."),{action:"confirm"},{owner:false})).details.state,"denied");
+  assert.equal((await call(receive(`Go ahead with the paid cover of ${title}.`),{action:"confirm"},{owner:false})).details.state,"denied");
   const confirmation = receive(approved);
   assert.equal((await call(confirmation,{action:"confirm"})).details.state,"accepted");
   assert.equal((await call(confirmation,{action:"confirm"})).details.state,"duplicate");
@@ -641,7 +643,7 @@ test("one speech transcript waits for typed paid approval and confirms exactly o
   assert.equal(order.start,15);
   assert.equal(order.seconds,45);
   assert.equal(order.route.replyToId,confirmation);
-  assert.equal(requests.filter(request => JSON.parse(request.messages[0].content).proposal.action !== "check_pending_submission").length,3);
+  assert.equal(requests.filter(request => JSON.parse(request.messages[0].content).proposal.action !== "check_pending_submission").length,4);
 });
 
 test("multilingual paid approval can refer to the immediately pending NetEase song", async t => {

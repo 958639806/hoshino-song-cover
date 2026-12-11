@@ -509,6 +509,24 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                          and marks[-1, 0]-marks[-2, 0] > 2.)
             if language == "zh" and (weak_tail or supported < max(1, .45*len(phones))):
                 refined = rec.blind_landmarks(signal, rate, phones, marks)
+                if refined is None:
+                    # A short Mandarin line can begin just before the joint phrase
+                    # boundary. SenseVoice needs surrounding words to remain stable;
+                    # recover from a wider context while projecting only this line.
+                    context_left = max(origin, begin-2.2)
+                    context_right = min(origin+len(src)/rate,
+                        max(end+1.2, begin+2.6))
+                    if context_right-context_left < 4.:
+                        context_left = max(origin, min(context_left, context_right-4.))
+                    if context_right-context_left >= 2.:
+                        src.seek(round((context_left-origin)*rate))
+                        context_signal = src.read(round((context_right-context_left)*rate),
+                                                  always_2d=True).mean(axis=1)
+                        refined = rec.blind_landmarks(context_signal, rate, phones, marks,
+                            expected_start=max(0., begin-context_left))
+                        if refined is not None:
+                            signal, post = context_signal, rec.posterior(context_signal, rate)
+                            t0, t1 = context_left, context_right
                 if refined is not None:
                     if weak_tail and marks[-1, 0]-refined[-1, 0] > 2.:
                         # Include the last sung release and a little real backing

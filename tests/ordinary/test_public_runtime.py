@@ -29,6 +29,31 @@ import worker
 
 
 class PublicWorker(unittest.TestCase):
+    def test_wider_mandarin_context_recovers_a_boundary_clipped_line(self):
+        with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
+                SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):
+            from mandarin import MandarinAligner, partial_syllable_landmarks
+        phones = ["wei", "shen", "me", "ni", "hui", "luo", "lei"]
+        heard = ["wo", "zhen", "de", "te", "bie", "ai", "ni",
+                 "wei", "shen", "me", "ni", "hui", "liu", "lei"]
+        times = np.array([4.88,5.06,5.30,5.66,5.78,6.08,6.26,
+                          6.86,7.16,7.34,7.58,7.88,8.18,8.36])
+        part, selected = MandarinAligner.project_target(phones, heard, times, expected_start=6.9)
+        self.assertEqual(part, phones[:5]+["liu","lei"])
+        self.assertAlmostEqual(selected[0], 6.86, places=3)
+
+        views = [
+            (part, np.array([6.86,7.16,7.34,7.58,7.88,8.18,8.36])),
+            (part, np.array([6.86,7.16,7.34,7.58,7.88,8.18,8.36])),
+            (part, np.array([6.89,7.12,7.41,7.58,7.87,8.21,8.39])),
+        ]
+        original = np.column_stack((np.zeros(len(phones)), np.zeros(len(phones))))
+        marks = partial_syllable_landmarks(phones, original, views, duration=9.5,
+                                           ctc_peaks=np.array([]))
+        self.assertIsNotNone(marks)
+        self.assertEqual(int((marks[:,1] > .12).sum()), 6)
+        self.assertTrue(np.all(np.diff(marks[:,0]) > 0))
+
     def set_legacy_source(self, base, requested, *, embedded_id=None):
         folder = base / "downloads" / requested
         folder.mkdir(parents=True)

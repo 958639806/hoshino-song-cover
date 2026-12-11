@@ -196,6 +196,7 @@ test("only a bound model invocation submits, then reports every paid output and 
   assert.equal(ops.length,0);
   const voices=await invoke({action:"voices"},c);
   assert.match(voices.content[0].text,/参考声（默认）/u);
+  utterances.set("no-credit",{kind:"text",text:"请整曲翻唱网易云歌曲 12345。"});
   assert.equal((await invoke({mode:"paid",song:"12345"},ctx("no-credit","stranger"))).details.state,"denied");
   assert.equal(ops.filter(v=>v.op==="submit").length,0);
   utterances.set("draft-start",{kind:"text",text:"请整曲翻唱网易云歌曲 12345。"});

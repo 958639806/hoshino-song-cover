@@ -295,10 +295,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
     return "unsupported_song_link";
   }
   const utterance = readQqCoverUtterance(snapshot);
-  if (!utterance) return "source_unavailable";
-  const {kind} = utterance;
-  const transcripts = transcriptsOf(utterance);
-  const canLookUpSpokenTitle = kind === "voice" && !reference &&
+  const transcripts = utterance ? transcriptsOf(utterance) : [];
+  const canLookUpSpokenTitle = utterance?.kind === "voice" && !reference &&
     (!data.draft?.songIds?.length || data.proposal.action !== "order") &&
     ["order", "new", "replace"].includes(data.proposal.action) && typeof song === "string";
   const hasTitle = canLookUpSpokenTitle ? transcripts.map(text => hasSpokenTitle(text, song)) : [];
@@ -309,9 +307,11 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   const model = modelFor(api, "intentModel");
   const fallback = modelFor(api, "intentFallbackModel");
   if (model === undefined && fallback === undefined) {
-    return kind === "voice" ? "voice_review_required" : "text_review_required";
+    return utterance?.kind === "voice" ? "voice_review_required" : "text_review_required";
   }
+  if (!utterance) return "source_unavailable";
   if (model === null || fallback === null || typeof api.runtime?.llm?.complete !== "function") return "unavailable";
+  const {kind} = utterance;
   const timeout = AbortSignal.timeout(20_000);
   const reviewSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let dropVoice = false;
