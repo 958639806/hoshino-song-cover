@@ -140,8 +140,6 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
     q = np.sqrt(spoken[:, 1] * guide[:, 1])
     keep = ((q > .14) & (spoken[:, 0] > a+.006) & (spoken[:, 0] < b-.006)
             & (guide[:, 0] > left+.006) & (guide[:, 0] < right-.006))
-    if keep.sum() < max(1, .42*len(phones)):
-        raise ValueError("念词与原唱的可靠音素锚点不足。")
     # Mandarin may also have a beat with independent recognition timing but
     # uncertain words. It can guide the warp; it never counts as a matched word.
     timing = keep.copy()
@@ -152,6 +150,8 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
                 & (guide[:, 0] > left+.006) & (guide[:, 0] < right-.006))
         timing |= beat
         timing_q[beat] = np.sqrt(spoken[beat, 1])
+    if timing.sum() < max(1, .42*len(phones)):
+        raise ValueError("念词与原唱的可靠音素锚点不足。")
     x = np.r_[a, spoken[timing, 0], b]
     weights = np.r_[1., timing_q[timing], 1.]
     y = fit(x, np.r_[left, guide[timing, 0], right], weights)
@@ -279,9 +279,17 @@ def phrase_boundaries(src, origin, lines, rec, sequences):
             marks = rec.align(rec.posterior(pair,rate), sequences[i]+sequences[i+1], before)
             last, first = marks[len(sequences[i])-1:len(sequences[i])+1]
             if last[1] > .12 and first[1] > .12 and last[0] < first[0]:
-                lo = max(before, last[0] + min(.055, (first[0]-last[0])*.30))
-                hi = min(after, first[0] - min(.035, (first[0]-last[0])*.22))
+                anchor_lo = max(before, last[0] + min(.055, (first[0]-last[0])*.30))
+                anchor_hi = min(after, first[0] - min(.035, (first[0]-last[0])*.22))
+                # The pairwise CTC path can place both adjacent lines late when
+                # a backing tail looks like part of the vocal. Trust it only
+                # while its cut remains near the LRC onset. Otherwise keep the
+                # narrow onset window and let the local energy search decide.
+                if (anchor_hi-anchor_lo >= .04
+                        and onset-span-.02 <= (anchor_lo+anchor_hi)/2 <= onset+span+.02):
+                    lo, hi = anchor_lo, anchor_hi
         center = min(max(onset, lo), hi)
+        center = min(max(center, onset-span), onset+span)
         hop = max(1, round(.010*rate))
         if hi-lo < .04:
             cuts.append(center)
@@ -535,11 +543,18 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                         src.seek(round((context_left-origin)*rate))
                         context_signal = src.read(round((context_right-context_left)*rate),
                                                   always_2d=True).mean(axis=1)
+                        expected_start = max(0., begin-context_left)
                         refined = rec.blind_landmarks(context_signal, rate, phones, marks,
-                            expected_start=max(0., begin-context_left))
-                        if refined is not None:
+                            expected_start=expected_start)
+                        # A wider read can project the requested line onto the
+                        # next similar lyric. Keep it only when the first
+                        # recovered syllable remains near the LRC onset.
+                        if (refined is not None
+                                and abs(float(refined[0, 0])-expected_start) <= .85):
                             signal, post = context_signal, rec.posterior(context_signal, rate)
                             t0, t1 = context_left, context_right
+                        else:
+                            refined = None
                 if refined is not None:
                     if weak_tail and marks[-1, 0]-refined[-1, 0] > 2.:
                         # Include the last sung release and a little real backing

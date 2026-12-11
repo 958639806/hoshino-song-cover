@@ -528,7 +528,7 @@ class MandarinAligner(PhoneAligner):
         if lexical and lexical != lexical_identity(heard):
             raise ValueError("重合成人声的外语词未通过独立听辨。")
         count = len(expected)
-        if count >= 5 and primary["exact"] >= .4*count and primary["edits"] > .25*count:
+        if count >= 5 and primary["edits"] > .25*count:
             recognizer = second_verifier(self.verify_folder.parent / "zh-sensevoice")
             if recognizer is not None:
                 stream = recognizer.create_stream()
@@ -536,8 +536,6 @@ class MandarinAligner(PhoneAligner):
                 recognizer.decode_stream(stream)
                 heard = [acoustic_identity(unit) for unit in heard_syllables(stream.result.text)]
                 other = phone_errors(target, heard)
-                if other["edits"] == 0 and primary["exact"] >= .5*count:
-                    return dict(other, verifier="sensevoice", whisper_edits=primary["edits"])
                 if other["edits"] <= .25*count:
                     # Require the same token positions to survive three blind decodes.
                     common = set(matched_positions(target, heard))

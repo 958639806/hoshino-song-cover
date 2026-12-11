@@ -230,7 +230,7 @@ def make_cover(args):
         origin = max(0., min(start, selected[0][0]-.40))
         stop = min(total, max(stop, min(selected[-1][1]+.24,selected[-1][0]+60.)))
         selected, readings = prepare_lines(source_key, selected, not args.lyrics)
-        engine = "fish-zh-syllable-ctc-v1" if language == "zh" else "fish-jp-ctc-v3"
+        engine = "fish-zh-syllable-ctc-v2" if language == "zh" else "fish-jp-ctc-v3"
         if any(separate_phrase(a,b) for a,b in zip(selected, selected[1:])):
             engine += "-marked-breaks-v1"
         voice_key = digest(engine, selected, readings)

@@ -25,10 +25,79 @@ import song_source
 import song_catalog
 import score_guide
 import separation
+import sung_japanese
 import worker
 
 
 class PublicWorker(unittest.TestCase):
+    def test_phrase_boundary_rejects_a_late_pair_alignment(self):
+        class Source:
+            samplerate = 1000
+
+            def __len__(self):
+                return 20_000
+
+            def seek(self, offset):
+                self.offset = offset
+
+            def read(self, frames, always_2d=True):
+                return np.zeros((frames, 1), dtype=np.float32)
+
+        class Recognizer:
+            def posterior(self, wave, rate):
+                return np.zeros((1, 1), dtype=np.float32)
+
+            def align(self, post, phones, origin=0.):
+                # A backing tail can pull both adjacent lines about one second
+                # past their LRC onset. This alignment must not move the cut.
+                return np.array([[14.58, .90], [14.63, .90]])
+
+        lines = [
+            (11.90, 13.60, "我真的特别爱你"),
+            (13.60, 15.30, "答应我不再流泪"),
+        ]
+        cuts = sung_japanese.phrase_boundaries(
+            Source(),
+            0.,
+            lines,
+            Recognizer(),
+            [["wo"], ["da"]],
+        )
+        self.assertEqual(len(cuts), 1)
+        self.assertLessEqual(abs(cuts[0] - 13.60), .23)
+
+    def test_mandarin_sensevoice_consensus_recovers_a_low_whisper_result(self):
+        with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
+                SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):
+            import mandarin
+        phones = ["da", "ying", "wo", "bu", "zai", "liu", "lei"]
+
+        class Whisper:
+            def transcribe(self, *args, **kwargs):
+                return [SimpleNamespace(text="哪人要住了")], None
+
+        class SenseVoice:
+            def __init__(self):
+                self.stream = SimpleNamespace(
+                    result=SimpleNamespace(text="答应我不再流泪"),
+                    accept_waveform=lambda rate, wave: None,
+                )
+
+            def create_stream(self):
+                return self.stream
+
+            def decode_stream(self, stream):
+                pass
+
+        aligner = mandarin.MandarinAligner.__new__(mandarin.MandarinAligner)
+        aligner.verify_folder = Path("models/zh-syllables")
+        with patch.object(mandarin, "verifier", return_value=Whisper()), \
+                patch.object(mandarin, "second_verifier", return_value=SenseVoice()):
+            heard = aligner.verify_singing(np.zeros(16000, dtype=np.float32), 16000, phones)
+        self.assertEqual(heard["edits"], 0)
+        self.assertEqual(heard["verifier"], "sensevoice_consensus")
+        self.assertGreater(heard["whisper_edits"], .25 * len(phones))
+
     def test_wider_mandarin_context_recovers_a_boundary_clipped_line(self):
         with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
                 SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):
