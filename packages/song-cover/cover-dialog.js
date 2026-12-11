@@ -264,6 +264,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       text:"语音点歌还未配置意图核验。可以发网易云歌曲链接，或用文字告诉我歌名和翻唱要求。本次没有入队。"};
     if (outcome === "text_review_required") return {kind:"unverified_intent",
       text:"这台机器人尚未配置翻唱意图核验。本次没有入队。"};
+    if (outcome === "source_unavailable") return {kind:"unverified_intent",
+      text:"暂时无法核对这条 QQ 原消息，本次没有入队。可以重新发一下点歌请求。"};
     if (outcome === "unavailable") return {kind:"unverified_intent", text:"翻唱工具已收到这次请求，但意图核验服务暂时不可用。这次没有入队，请稍后再试。"};
     if (!["new","cancel"].includes(proposedAction) && priorSubmission()) {
       return {kind:"submission_pending", text:"上一条点歌已开始提交，暂时无法确认是否受理。这次未重复提交，请查询翻唱进度。"};
@@ -298,10 +300,10 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (verifiedPrior.sourceId === sourceId || readQqCoverUtterance(snapshot)?.kind !== "text") {
       return {kind:"awaiting_confirmation", text:confirmation.text};
     }
-    if (allowPaid && !allowPaid()) return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
     const rejected = await authorize({mode:"paid"});
     if (rejected) return rejected;
     if (utterance?.kind !== "text") return {kind:"unverified_intent", text:"无法核验这条文字确认，本次未提交。"};
+    if (allowPaid && !allowPaid()) return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
     const draft = {actor, source, sourceId, mode:"paid", args:confirmation.args,
       receivedAt, approvedSources, contextSources, confirmedPaidVoice:true};
     save(state.drafts, actor, draft);
@@ -358,9 +360,6 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     args.song = choices[fields.choice - 1];
     delete args.artist;
   }
-  if (mode === "paid" && engine === "paid" && args.song && allowPaid && !allowPaid()) {
-    return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
-  }
   const priorRange = mode !== "paid" ? pendingRange(base) : {};
   const rangeToReview = {};
   for (const [key, value] of Object.entries(priorRange)) {
@@ -372,6 +371,9 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     (fields.song == null || fields.song === base?.resolvedRecording?.id) ? base?.resolvedRecording : undefined;
   const rejected = await authorize({mode, ...reviewableCoverOptions(args)}, rangeToReview, resolvedRecording);
   if (rejected && !rejected.songConflict) return rejected;
+  if (mode === "paid" && engine === "paid" && args.song && allowPaid && !allowPaid()) {
+    return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
+  }
   const singleVoiceOptions = new Set(base?.singleVoiceOptions);
   const speech = utterance ?? readQqCoverUtterance(snapshot);
   const singleVoice = speech?.kind === "voice" &&

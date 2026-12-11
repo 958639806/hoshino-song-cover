@@ -321,7 +321,7 @@ test("a typed range change keeps displayed candidates and uses the corrected sta
     submissions[0].payload.argv.includes(argument)));
 });
 
-test("a rejection leaves the existing draft available, and the paid tool checks payer authority first", async t => {
+test("a verified paid request checks payer authority without changing the existing draft", async t => {
   let decision = "accept";
   const {commands, connect, requests} = setup(t, request => {
     const {proposal} = JSON.parse(request.messages[0].content);
@@ -334,7 +334,7 @@ test("a rejection leaves the existing draft available, and the paid tool checks 
   const requestCount = requests.length;
   const ownerOnly = receive("付费翻唱《" + title + "》45 秒。");
   assert.equal((await call(ownerOnly, paidPreview, {owner:false})).details.state, "denied");
-  assert.equal(requests.length, requestCount);
+  assert.equal(requests.length, requestCount + 1);
   decision = "reject";
   const rejection = receive("《午夜钢琴》是哪位歌手的歌？");
   const rejected = await call(rejection, {action:"replace", song:"午夜钢琴", mode:"paid", full:true});
@@ -349,6 +349,42 @@ test("a rejection leaves the existing draft available, and the paid tool checks 
   assert.equal(review.draft.song,title);
   assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song", "submit"]);
   assert.equal(commands[1].payload.seconds, 45);
+});
+
+test("QQ replies distinguish paid permission, source and reviewer failures", async t => {
+  const inquiry = "How much would a paid cover cost?";
+  const outage = "Make a paid cover of the same song once the reviewer is ready.";
+  const {commands, connect, requests} = setup(t, request => {
+    const {utterance} = JSON.parse(request.messages[0].content);
+    if (utterance.text === outage) throw Object.assign(new Error("test provider outage"), {code:"LLM_UNAVAILABLE"});
+    return {text:JSON.stringify({decision:utterance.text === inquiry ? "reject" : "accept"})};
+  });
+  const {call, receive, payloadReply} = connect("paid-denial-distinct-replies");
+  const falseReply = {text:"你没有权限调用翻唱工具。"};
+
+  const question = receive(inquiry);
+  assert.equal((await call(question, paidPreview, {owner:false})).details.state, "unconfirmed_intent");
+  assert.equal(payloadReply(paid, question, falseReply), undefined);
+
+  const absent = receive("普通版翻唱", null);
+  const sourceFailure = await call(absent, {mode:"ordinary", song:title}, {plugin:ordinary});
+  assert.equal(sourceFailure.details.state, "unverified_intent");
+  assert.match(sourceFailure.content[0].text, /无法核对这条 QQ 原消息/u);
+  assert.equal(payloadReply(ordinary, absent, falseReply).payload.text, sourceFailure.content[0].text);
+  assert.equal(requests.length, 1);
+
+  const unavailable = receive(outage);
+  const reviewFailure = await call(unavailable, paidPreview, {owner:false});
+  assert.equal(reviewFailure.details.state, "unverified_intent");
+  assert.match(reviewFailure.content[0].text, /意图核验服务暂时不可用/u);
+  assert.equal(payloadReply(paid, unavailable, falseReply).payload.text, reviewFailure.content[0].text);
+
+  const allowedIntent = receive(`有料で「${title}」を45秒カバーしてください。`);
+  const denied = await call(allowedIntent, paidPreview, {owner:false});
+  assert.equal(denied.details.state, "denied");
+  assert.match(denied.content[0].text, /使用付费翻唱额度的授权/u);
+  assert.equal(payloadReply(paid, allowedIntent, {text:"目前核验服务不可用。"}).payload.text, denied.content[0].text);
+  assert.deepEqual(commands, []);
 });
 
 test("configuring the ordinary plugin protects access through the paid tool as well", async t => {
