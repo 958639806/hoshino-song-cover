@@ -39,3 +39,4 @@ sh scripts/song-cover --song '歌名' --full
 ```
 
 首次生产完整演唱需完成以上依赖和声音配置。渲染工作数据和成品缓存保存在 `~/.local/share/hoshino-cover/`。通过 QQ 使用时，用户可发网易云链接或用文字、语音说出歌名。宿主需提供可信消息绑定、语音转写和成品投递适配器，详见仓库安装说明。
+管理员可按原曲文件的 SHA-256，在 `~/.local/share/hoshino-cover/recipes/<SHA-256>/corrected.lrc` 保存已对照录音校正的 UTF-8 歌词。普通版会自动用它处理这版录音的试听和整曲。点歌人随本次请求提供 LRC 时，优先用该附件。

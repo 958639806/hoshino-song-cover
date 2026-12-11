@@ -30,6 +30,28 @@ import worker
 
 
 class PublicWorker(unittest.TestCase):
+    def test_recording_specific_lyrics_preserve_other_versions_and_request_attachments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            media = base / "media"
+            source = "1"*64
+            recipe = base / "recipes" / source
+            recipe.mkdir(parents=True)
+            (recipe / "corrected.lrc").write_text("[00:01.00]校正版", encoding="utf-8")
+            cached = base / "downloads" / "12"
+            cached.mkdir(parents=True)
+            (cached / "original.lrc").write_text("[00:02.00]原版", encoding="utf-8")
+            inbound = media / "inbound"
+            inbound.mkdir(parents=True)
+            attachment = inbound / "request.lrc"
+            attachment.write_text("[00:03.00]随单版", encoding="utf-8")
+            self.assertEqual(worker.cover_lyrics(base, media, "12", None, 10., source),
+                             [(1., 10., "校正版")])
+            self.assertEqual(worker.cover_lyrics(base, media, "12", None, 10., "2"*64),
+                             [(2., 10., "原版")])
+            self.assertEqual(worker.cover_lyrics(base, media, "12", attachment, 10., source),
+                             [(3., 10., "随单版")])
+
     def test_full_lyric_timing_rejects_displaced_lines_before_synthesis(self):
         rate = 1000
         vocal = np.zeros(40*rate)

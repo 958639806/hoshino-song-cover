@@ -512,7 +512,9 @@ export default definePluginEntry({
                 watchers.get(hashParts(scope, job.jobId))?.stop();
                 await jobCommand(api, "claim-failure", { scope, jobId: job.jobId });
               }
-              return { content: [{ type: "text", text: "任务 " + job.jobId + " 翻唱失败：" + message }],
+              const text = "任务 " + job.jobId + " 翻唱失败：" + message;
+              if (!args.jobId) rememberQqCoverReceipt(route, {kind:"failed", text});
+              return { content: [{ type: "text", text }],
                 details: { jobId: job.jobId, state: "failed", error: message } };
             }
             if (job.state === "queued" || job.state === "running") {
@@ -520,8 +522,9 @@ export default definePluginEntry({
               if (!route) api.logger?.warn?.("[song-cover] No verified QQ delivery route for " + job.jobId);
               const cue = route ? "完成后会把语音和 MP3 文件发到这里。" : "本次未取得 QQ 自动回传地址，请凭任务号领取。";
               const text = timeLabel(Date.now()) + " 的翻唱进度：" + progressText(job) +
-                "。任务号 " + job.jobId + "。" + cue + "可在原会话说“翻唱进度 " + job.jobId + "”查询。请回复本次进度和任务号并结束本轮。";
-              return { content: [{ type: "text", text }], details: { async: true, status: "started", jobId: job.jobId,
+                "。任务号 " + job.jobId + "。" + cue + "可在原会话说“翻唱进度 " + job.jobId + "”查询。";
+              if (!args.jobId) rememberQqCoverReceipt(route, {kind:"started", text});
+              return { content: [{ type: "text", text: text + "请回复本次进度和任务号并结束本轮。" }], details: { async: true, status: "started", jobId: job.jobId,
                 state: job.state, progress: job.progress } };
             }
             if (job.state !== "succeeded" || !/^[a-f0-9]{64}$/.test(job.sha256)) throw new Error("翻唱任务尚无可核对的成品。");

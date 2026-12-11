@@ -390,7 +390,7 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
 export function rememberQqCoverReceipt(route, result) {
   const candidateList = result.kind === "needs_song" && result.songIds?.length > 0;
   if ((candidateList ||
-       ["cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft"].includes(result.kind)) && validRoute(route) &&
+       ["cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft","started","failed"].includes(result.kind)) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});

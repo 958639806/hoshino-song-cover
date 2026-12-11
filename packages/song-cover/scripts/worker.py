@@ -15,7 +15,7 @@ import imageio_ffmpeg
 
 from cover import check_length, duration, ffmpeg, file_key, lock_directory, mix, validate_output
 from song_source import get_input_recording
-from fish_lines import lyric_language, lyrics_for, separate_phrase
+from fish_lines import lyric_language, lyrics_for, separate_phrase, timed_lines
 from cover_voices import resolve_voice, voice_catalog
 from cover_progress import JOB_ENV, report as report_progress
 from cover_title import recording_title, remember_title
@@ -78,6 +78,13 @@ def prepare_lines(source_key, rows, use_known_cues):
             sections.append((a, b, text))
     known = json.loads((scripts / "readings.json").read_text(encoding="utf-8")).get(source_key, {})
     return sections, {words: known[words] for _, _, words in sections if words in known}
+
+
+def cover_lyrics(base, media, song, attachment, total, source_key):
+    corrected = base / "recipes" / source_key / "corrected.lrc"
+    if not attachment and corrected.is_file():
+        return timed_lines(corrected.read_text(encoding="utf-8-sig"), total)
+    return lyrics_for(base, song, attachment, media / "inbound", total, recording_hash=source_key)
 
 
 def trim_input(path, start):
@@ -185,8 +192,7 @@ def make_cover(args):
     preset = json.loads(score.read_text()) if score and score.is_file() and not args.lyrics else None
     rows = []
     def get_lines():
-        return lyrics_for(BASE, song, args.lyrics, MEDIA / "inbound", total,
-                          recording_hash=source_key)
+        return cover_lyrics(BASE, MEDIA, song, args.lyrics, total, source_key)
     start = args.start if args.start is not None else 0.
     if args.start is None and not args.full and args.method == "fish":
         if preset:
