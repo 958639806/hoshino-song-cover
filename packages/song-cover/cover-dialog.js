@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
   newerQqCoverInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
-import { isDecimalSong, numericSongId, reviewCoverIntent, reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
+import { isDecimalSong, normalizeNeteaseSongReference, numericSongId, reviewCoverIntent,
+  reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
 // loads the two packages in separate module registries.
@@ -11,6 +12,7 @@ const state = process[Symbol.for("openclaw.hoshino.cover-dialog.v3")] ??= {
 const lifetime = 30 * 60_000;
 const optionNames = ["song", "songSource", "artist", "lyrics", "voice", "method", "start", "seconds", "full", "backingDb", "backingTrimDb", "louder"];
 const rangeNames = ["start", "seconds", "full"];
+const mediaCorrectionFields = [...rangeNames, "voice", "method", "backingDb", "backingTrimDb", "louder"];
 export const songSourceHelp = "请发网易云歌曲链接，或告诉我歌名。知道歌手的话也可以一起说。";
 const interruptedCover = {
   kind:"needs_continuation",
@@ -34,6 +36,7 @@ const guidance = [
   "收到 submission_pending 时，按回执说明这单已经开始提交，受理结果暂未确认。收到点歌人明确提出的进度查询后再查询，不重复提交。",
   "收到 needs_range 时，只核对回执列出的选段设置。歌名、版本和模式已保留。用户用文字复述或改正选段时，传对应参数继续，不要重搜或再问歌名。",
   "收到 handoff 时，只在本轮用相同参数调用回执指定的工具。歌名、模式和候选选择已经核验，无需询问点歌人。",
+  "每条 QQ 点歌消息只处理一首。如果明确同时要求两首都做，请说明需要每首各发一条，本轮先不提交其中一首。若用户当场撤回前一首并明确只做另一首，只传最后留下的歌和它自己的设置。若一首是无条件主选，另一首只在找不到主选时才考虑，按主选提交；主选不可用时说明原因，等对方确认备用曲目及模式。",
   "收到 superseded_draft 时，此前的待定请求已被取消或改掉。本轮文字本身明确开了新单时，可按这条文字实际给出的选项用 action=new，旧歌和旧设置不带入。单独说模式、时长或序号时，按回执说明并等新的点歌请求。",
   "只用本轮翻唱工具回执报告任务号、曲目、队列状态和 Fish 消耗。取消待定点歌的回执只说明本轮草稿的结果。说明本次取消、核验失败或未入队时，不引用历史任务或猜测其状态和扣费。只有点歌人明确要查询时才调用任务或队列查询。回执没有曲目或实扣数时不猜测。",
 ].join("\n");
@@ -207,26 +210,45 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const interveningInputs = () => continuesDraft ? newerQqCoverInputs({
     ...confirmationOrigin, rawSourceId:verifiedPrior.sourceId,
   }, sourceId) : [];
-  async function verifyInterveningInputs() {
+  async function verifyInterveningInputs(proposal, currentUtterance) {
     const pendingSubmission = {mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
       ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices} : {})};
+    const sameSong = pendingSubmission.song && (proposal.song === pendingSubmission.song ||
+      (fields.choice !== undefined && pendingSubmission.songIds?.[fields.choice - 1] === proposal.song));
+    const repeatedOptions = proposedAction === "order" && currentUtterance?.kind === "text" &&
+      proposal.mode === pendingSubmission.mode && sameSong ?
+      Object.fromEntries(mediaCorrectionFields.filter(key => fields[key] !== undefined &&
+        proposal[key] === fields[key] && proposal[key] !== pendingSubmission[key]).map(key => [key, proposal[key]])) : {};
     for (const input of interveningInputs()) {
       const context = readQqCoverGroupContext(input, verifiedPrior.sourceId);
       const previous = checkedIntervening.get(input.rawSourceId);
-      if (previous && readQqCoverUtterance(input) === previous[1] &&
+      const earlierUtterance = readQqCoverUtterance(input);
+      if (previous && earlierUtterance === previous[1] &&
           isDeepStrictEqual(context, previous[2])) continue;
       const timeout = historySignal ??= AbortSignal.timeout(20_000);
-      const outcome = await reviewCoverIntent(api, input, {
+      const reviewSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      let outcome = await reviewCoverIntent(api, input, {
         ...context,
         pendingSubmission, proposal:{action:"check_pending_submission"},
-      }, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      }, reviewSignal);
+      let repeatsCorrection = false;
+      if (outcome === "reject" && !priorSubmission() && earlierUtterance?.kind === "text" &&
+          Object.keys(repeatedOptions).length) {
+        outcome = await reviewCoverIntent(api, input, {...context, pendingSubmission,
+          repeatedCorrection:{currentText:currentUtterance.text, options:repeatedOptions},
+          proposal:{action:"check_repeated_correction"},
+        }, reviewSignal);
+        repeatsCorrection = Boolean(outcome?.utterance);
+      }
       signal?.throwIfAborted();
       assertCurrent?.();
       if (read(state.drafts, actor) !== latest) return conflict;
       if (!currentDraftSources(verifiedPrior)) return changedSource;
+      if (readQqCoverUtterance(input) !== earlierUtterance ||
+          readQqCoverUtterance(confirmationOrigin) !== currentUtterance) return changedSource;
       if (!isDeepStrictEqual(context, readQqCoverGroupContext(input, verifiedPrior.sourceId))) return conflict;
       if (outcome?.utterance) {
-        checkedIntervening.set(input.rawSourceId,[input,outcome.utterance,context]);
+        checkedIntervening.set(input.rawSourceId,[input,outcome.utterance,context,repeatsCorrection]);
         continue;
       }
       const submission = priorSubmission();
@@ -245,13 +267,14 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     signal?.throwIfAborted();
     assertCurrent?.();
     if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
+    const currentUtterance = readQqCoverUtterance(confirmationOrigin);
     if (continuesDraft) {
-      const context = await verifyInterveningInputs();
+      const context = await verifyInterveningInputs(proposal, currentUtterance);
       if (context) return context;
     }
     const interveningMessages = [...checkedIntervening.values()]
-      .filter(([, utterance]) => utterance.kind === "text").slice(-4).map(([, utterance]) => utterance.text);
-    const currentUtterance = readQqCoverUtterance(confirmationOrigin);
+      .filter(([, utterance, , repeatsCorrection]) => utterance.kind === "text" && !repeatsCorrection)
+      .slice(-4).map(([, utterance]) => utterance.text);
     const groupReplyContext = currentUtterance?.kind === "text" && reviewDraft ?
       readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId) : {};
     const confirmation = reviewDraft?.paidVoiceConfirmation;
@@ -347,6 +370,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (outcome === "paid_confirmation_song_needed") return {kind:"awaiting_confirmation",
       text:`确认付费翻唱时，请在文字里带上《${confirmation.title}》或对应网易云链接。选段和音色已经保留。`};
     if (outcome === "unsupported_song_link") return {kind:outcome, text:songSourceHelp};
+    if (outcome === "multiple_songs") return {kind:outcome,
+      text:"一条点歌消息可以翻唱一首。请把要翻唱的歌分开发，每条写一首和对应的普通或付费模式。这次还没有提交。"};
     if (outcome === "unproven_song_id") return {kind:"unproven_song_id", text:"当前点歌消息没有核验到这个歌曲 ID 或链接。歌名清楚时请用原歌名重新调用，其他选项照旧。歌名也不清楚时，只核对歌曲。"};
     if (outcome === "reject") return unconfirmedIntent;
     if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的歌曲，本次未提交。"};
@@ -438,7 +463,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   if (fields.full === true && fields.seconds != null) throw new Error("请选择整曲或试听时长。");
   if (fields.backingDb != null && fields.backingTrimDb != null) throw new Error("请选择固定伴奏增益或自动微调。");
-  const changedSong = fields.song && args.song && (fields.song !== args.song ||
+  const song = normalizeNeteaseSongReference(fields.song);
+  const changedSong = song && args.song && (song !== args.song ||
     (fields.songSource !== undefined && (fields.songSource === "title") !== (args.songSource === "title")));
   if (changedSong) {
     delete args.artist;
@@ -452,12 +478,13 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (fields.backingDb != null) delete args.backingTrimDb;
   if (fields.backingTrimDb != null) delete args.backingDb;
   for (const key of optionNames) if (fields[key] != null) args[key] = fields[key];
+  if (song != null) args.song = song;
   const unsupported = mode === "paid" ? ["lyrics", "method", "backingDb", "backingTrimDb"] :
     mode === "ordinary" ? ["louder"] : [];
   for (const key of unsupported) delete args[key];
   const choices = !replacing && base?.choices;
   const replacesSearch = changedSong && args.songSource !== "title" &&
-    (/^https?:\/\//iu.test(fields.song) || numericSongId(fields.song));
+    (/^https?:\/\//iu.test(song) || numericSongId(song));
   if (fields.choice !== undefined) {
     if (fields.song || fields.artist || !Number.isSafeInteger(fields.choice) || !choices?.[fields.choice - 1]) {
       return {kind:"needs_song", text:"请用刚列出的网易云搜索结果的序号选歌，或发对应的歌曲链接。"};
@@ -475,7 +502,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   const resolvedRecording = proposedAction === "order" && args.songSource !== "title" &&
     fields.artist == null && fields.choice == null &&
-    (fields.song == null || fields.song === base?.resolvedRecording?.id) ? base?.resolvedRecording : undefined;
+    (song == null || song === base?.resolvedRecording?.id) ? base?.resolvedRecording : undefined;
   const rejected = await authorize({mode, ...reviewableCoverOptions(args)}, rangeToReview, resolvedRecording);
   if (rejected && !rejected.songConflict) return rejected;
   if (mode === "paid" && engine === "paid" && args.song && allowPaid && !allowPaid()) {

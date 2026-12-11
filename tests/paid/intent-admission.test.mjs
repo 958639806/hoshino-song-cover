@@ -146,6 +146,21 @@ function setup(t, complete, handleCommand) {
   return {commands, connect, requests};
 }
 
+test("multiple active cover requests emit one per-message clarification without submitting a partial order", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"multiple_songs"}'}));
+  for (const [plugin, mode] of [[ordinary,"ordinary"], [paid,"paid"]]) {
+    const {call, receive, payloadReply} = connect("multiple-requests-" + mode);
+    const id = receive("Haz las dos canciones, «Paper Moon» y «雨爱», por separado.");
+    const result = await call(id,{mode,song:"Paper Moon",full:true},{plugin});
+    assert.match(requests.at(-1).systemPrompt,/multiple_songs/u);
+    assert.equal(result.details.state,"multiple_songs");
+    const prompt = result.content[0].text;
+    assert.match(prompt,/每条写一首/u);
+    assert.equal(payloadReply(plugin,id,{text:"已经给你做了第一首。"}).payload.text,prompt);
+  }
+  assert.deepEqual(commands,[]);
+});
+
 test("invalid preview coordinates cannot mutate either QQ draft", async t => {
   const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
   for (const [plugin, mode] of [[ordinary, "ordinary"], [paid, "paid"]]) {
@@ -469,6 +484,65 @@ test("a typed range change keeps displayed candidates and uses the corrected sta
   assert.ok([`--song=${second.id}`, "--start=0", "--seconds=45"].every(argument =>
     submissions[0].payload.argv.includes(argument)));
 });
+
+for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+  test(`${mode} preserves catalog choices only when a pending media correction is explicitly repeated`, async t => {
+    const initial = `Please make a ${mode} cover of 《雨爱》 for 45 seconds.`;
+    const change = "La même reprise, mais fais un aperçu de 72 secondes.";
+    const pause = change + " Mais attends, ne la lance pas.";
+    const conditional = change + " Seulement si ça coûte moins de deux crédits.";
+    const latest = "同一首翻唱，选第一个版本，改成试听 72 秒。";
+    const incomplete = "同一首翻唱，选第一个版本。";
+    const {connect,commands,requests} = setup(t, request => {
+      const {utterance, draft, pendingSubmission, proposal, repeatedCorrection, interveningMessages} =
+        JSON.parse(request.messages[0].content);
+      if (proposal.action === "check_pending_submission") {
+        assert.equal(pendingSubmission.seconds,45);
+        return {text:'{"decision":"reject"}'};
+      }
+      if (proposal.action === "check_repeated_correction") {
+        assert.match(request.systemPrompt,/Never use this check .*authorize a charge/u);
+        assert.deepEqual(repeatedCorrection.options,{seconds:72});
+        assert.deepEqual(pendingSubmission,{mode,song:"雨爱",seconds:45,songIds:["3442281398","3442281400"]});
+        return {text:JSON.stringify({decision:utterance.text === change && repeatedCorrection.currentText === latest ?
+          "accept" : "reject"})};
+      }
+      if (utterance.text !== initial) {
+        assert.equal(utterance.text,latest);
+        assert.equal(interveningMessages,undefined);
+        assert.equal(draft.seconds,45);
+        assert.equal(proposal.seconds,72);
+      }
+      return {text:'{"decision":"accept"}'};
+    }, operation => operation === "lookup-song" ? {matches:[{id:"3442281398",title:"雨爱"},
+      {id:"3442281400",title:"雨爱"}]} : undefined);
+    for (const [historical,current,options,expected] of [
+      [change,latest,{choice:1,seconds:72},mode === "paid" ? "accepted" : "queued"],
+      [pause,latest,{choice:1,seconds:72},"superseded_draft"],
+      [conditional,latest,{choice:1,seconds:72},"superseded_draft"],
+      [change,incomplete,{choice:1,seconds:72},"superseded_draft"],
+      [change,latest,{choice:1,seconds:72,mode:mode === "paid" ? "ordinary" : "paid"},"superseded_draft"],
+    ]) {
+      const {call,receive} = connect(`stacked-media-correction-${mode}-${requests.length}`);
+      assert.equal((await call(receive(initial),{mode,song:"雨爱",seconds:45},{plugin})).details.state,"needs_song");
+      receive(historical);
+      const currentId = receive(current);
+      assert.equal((await call(currentId,options,{plugin})).details.state,expected);
+      if (["queued","accepted"].includes(expected)) {
+        assert.equal((await call(currentId,options,{plugin})).details.state,"duplicate");
+      }
+    }
+    const [submit, ...otherSubmissions] = commands.filter(({operation})=>operation === "submit");
+    assert.equal(otherSubmissions.length,0);
+    if (mode === "paid") {
+      assert.equal(submit.payload.song,"3442281398");
+      assert.equal(submit.payload.seconds,72);
+    } else {
+      assert.ok(submit.payload.argv.includes("--song=3442281398"));
+      assert.ok(submit.payload.argv.includes("--seconds=72"));
+    }
+  });
+}
 
 test("a same-message engine handoff keeps the authorized catalog ordinal", async t => {
   const first = {id:"3442281398", title:"雨爱", label:"《雨爱》"};
@@ -1144,6 +1218,44 @@ test("both engines submit the recording already verified from a NetEase short li
   assert.ok(submissions[0].payload.argv.includes(`--song=${songId}`));
   assert.ok(submissions[0].payload.argv.every(argument => !argument.includes(link)));
   assert.equal(submissions[1].payload.song, songId);
+});
+
+test("both engines verify halfwidth and fullwidth NetEase links without accepting a foreign host", async t => {
+  const songId = "3442281398";
+  const short = "https://163cn.tv/test%2Dsong";
+  const fullwidthShort = "ｈｔｔｐｓ：／／１６３ｃｎ．ｔｖ／ｔｅｓｔ％２Ｄｓｏｎｇ";
+  const direct = `https://music.163.com/song?id=${songId}`;
+  const fullwidthDirect = "ｈｔｔｐｓ：／／ｍｕｓｉｃ．１６３．ｃｏｍ／ｓｏｎｇ？ｉｄ＝３４４２２８１３９８";
+  const foreign = "ｈｔｔｐｓ：／／ｅｘａｍｐｌｅ．ｉｎｖａｌｉｄ／ｓｏｎｇ？ｉｄ＝３４４２２８１３９８";
+  const compatibilityHost = "https://ⓜusic.163.com/song?id=3442281398";
+  const {commands, connect, requests} = setup(t, request => {
+    const {proposal, recording, referenceProven} = JSON.parse(request.messages[0].content);
+    assert.ok([short, direct].includes(proposal.song));
+    assert.equal(recording.id, songId);
+    assert.equal(referenceProven, true);
+    return {text:'{"decision":"accept"}'};
+  });
+  for (const [mode, plugin] of [["ordinary",ordinary], ["paid",paid]]) {
+    const {call, receive} = connect(`intent-width-link-${mode}`);
+    for (const [original, proposed] of [[fullwidthShort,short], [fullwidthDirect,fullwidthDirect]]) {
+      const id = receive(`请做${mode === "ordinary" ? "普通" : "付费"}版，试听45秒：${original}，谢谢。`);
+      const result = await call(id, {mode, song:proposed, seconds:45}, {plugin});
+      assert.equal(result.details.state, mode === "ordinary" ? "queued" : "accepted");
+    }
+    const id = receive(`请翻唱这个链接，试听45秒：${foreign}`);
+    assert.equal((await call(id,{mode, song:foreign, seconds:45},{plugin})).details.state,"unsupported_song_link");
+    assert.equal((await call(id,{mode, song:songId, songSource:"id", seconds:45},{plugin})).details.state,"unproven_song_id");
+    const lookalike = receive(`请翻唱这个链接：${compatibilityHost}`);
+    assert.equal((await call(lookalike,{mode,song:compatibilityHost},{plugin})).details.state,"unsupported_song_link");
+  }
+  const draft = connect("intent-width-link-draft");
+  assert.equal((await draft.call(draft.receive(`Cover ${fullwidthShort}？Gracias.`),
+    {song:fullwidthShort},{plugin:ordinary})).details.state,"missing");
+  assert.equal((await draft.call(draft.receive("通常版でお願いします。"),{mode:"ordinary"},{plugin:ordinary})).details.state,
+    "queued");
+  assert.equal(requests.length, 6);
+  assert.equal(commands.filter(({operation})=>operation === "lookup-song").length, 0);
+  assert.equal(commands.filter(({operation})=>operation === "submit").length, 5);
 });
 
 for (const [mode, plugin, collection, inquiry] of [
