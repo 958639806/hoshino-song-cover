@@ -204,6 +204,19 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
         y = fit(x, y + np.r_[0., shift[timing], 0.], weights)
     if best is None:
         raise ValueError("重合成人声与原唱没有可靠的共同音素。")
+    score, wave, metrics = best
+    high_verifier = getattr(rec, "verify_high_register", None)
+    # A short Mandarin line can lose one syllable in ASR at the guide's register.
+    # The two additional blind recognizers must agree on every syllable.
+    if (high_verifier and not acceptable(metrics, guide_per) and 2 <= len(phones) <= 4
+            and metrics.get("blind_edits") == 1 and metrics["blind_exact"] == len(phones)-1
+            and metrics["speech_per"] <= .55 and metrics["mean_error_ms"] <= 100):
+        high_pitch = pitch[1][(pitch[0] >= left) & (pitch[0] <= right)]
+        if len(high_pitch) >= 20 and np.median(high_pitch) >= 330 and high_verifier(wave, rate, phones):
+            score -= 1/len(phones)
+            metrics.update(blind_edits=0, blind_exact=len(phones), blind_verifier="pitch_normalized_consensus",
+                           native_blind_edits=1, score=round(score, 5))
+            return score, wave, metrics
     if not hasattr(rec, "verify_singing") and not acceptable(best[2], guide_per):
         from high_sung import verify_high_sung
         _, wave, metrics = best

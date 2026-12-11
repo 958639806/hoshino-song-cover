@@ -142,6 +142,36 @@ class PublicWorker(unittest.TestCase):
         self.assertFalse(sung_japanese.acceptable({**metrics, "blind_exact": 3}, 1.))
         self.assertFalse(sung_japanese.acceptable({**metrics, "matched": 0}, 1.))
 
+    def test_high_register_check_requires_both_recognizers(self):
+        from mandarin import MandarinAligner
+        import mandarin
+
+        phones = ["zai", "zhe", "shi", "jie"]
+        wave = .1 * np.sin(2*np.pi*440*np.arange(16000)/16000)
+        untouched = wave.copy()
+        aligner = MandarinAligner.__new__(MandarinAligner)
+        aligner.verify_folder = Path("models/zh-whisper-base")
+        sense = MagicMock()
+        whisper = MagicMock()
+        whisper.transcribe.return_value = ([SimpleNamespace(text="在这世界")], None)
+
+        def answers(*texts):
+            return [SimpleNamespace(result=SimpleNamespace(text=text),
+                                    accept_waveform=MagicMock()) for text in texts]
+
+        with patch.object(mandarin, "second_verifier", return_value=sense), \
+                patch.object(mandarin, "verifier", return_value=whisper):
+            sense.create_stream.side_effect = answers("在这世界", "在这世界", "在这世界")
+            self.assertTrue(aligner.verify_high_register(wave, 16000, phones))
+            self.assertEqual(sense.decode_stream.call_count, 3)
+            np.testing.assert_array_equal(wave, untouched)
+            sense.create_stream.side_effect = answers("在这世界", "在这世界", "在这时间")
+            self.assertFalse(aligner.verify_high_register(wave, 16000, phones))
+            whisper.transcribe.assert_called_once()
+            sense.create_stream.side_effect = answers("在这世界", "在这世界", "在这世界")
+            whisper.transcribe.return_value = ([SimpleNamespace(text="在这时间")], None)
+            self.assertFalse(aligner.verify_high_register(wave, 16000, phones))
+
     def test_wider_mandarin_context_recovers_a_boundary_clipped_line(self):
         with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
                 SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):

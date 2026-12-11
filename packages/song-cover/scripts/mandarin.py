@@ -555,6 +555,52 @@ class MandarinAligner(PhoneAligner):
                                     rate_edits=[trial["edits"] for trial in trials])
         return primary
 
+    def verify_high_register(self, wave, rate, expected):
+        """Recheck a sung short line in a lower register without changing the render."""
+        from parselmouth.praat import call, run
+
+        if lexical_identity(expected):
+            return False
+        sense = second_verifier(self.verify_folder.parent / "zh-sensevoice")
+        if sense is None:
+            return False
+        target = [acoustic_identity(unit) for unit in expected]
+        sound = pm.Sound(np.asarray(wave, dtype=np.float32), rate)
+
+        def lower_pitch(ratio):
+            manipulation = call(sound, "To Manipulation", .005, 100, 850)
+            tier = call(manipulation, "Extract pitch tier")
+            call(tier, "Multiply frequencies", 0, sound.duration, ratio)
+            call([tier, manipulation], "Replace pitch tier")
+            run("random_initializeWithSeedUnsafelyButPredictably (1)")
+            return call(manipulation, "Get resynthesis (overlap-add)").values[0]
+
+        def exact(text):
+            return [acoustic_identity(unit) for unit in heard_syllables(text)] == target
+
+        try:
+            normalized = lower_pitch(.5)
+            for speed in (1., .94, 1.06):
+                audio = pm.Sound(normalized, round(rate*speed)).resample(16000).values[0]
+                stream = sense.create_stream()
+                stream.accept_waveform(16000, audio.astype(np.float32))
+                sense.decode_stream(stream)
+                if not exact(stream.result.text):
+                    return False
+            whisper = verifier(self.verify_folder)
+            # The verification copy never enters the mix. A nearby ratio
+            # limits sensitivity to a pitch period landing on an ASR frame edge.
+            for ratio in (.5, .49):
+                candidate = normalized if ratio == .5 else lower_pitch(ratio)
+                audio = pm.Sound(candidate, rate).resample(16000).values[0].astype(np.float32)
+                segments, _ = whisper.transcribe(
+                    audio, language="zh", beam_size=2, temperature=0, condition_on_previous_text=False)
+                if exact("".join(segment.text for segment in segments)):
+                    return True
+            return False
+        except pm.PraatError:
+            return False
+
     def sequence(self, words):
         words = normalized_words(words)
         seq = heard_syllables(words) if FOREIGN.search(words) else lazy_pinyin("".join(HAN.findall(words)))
