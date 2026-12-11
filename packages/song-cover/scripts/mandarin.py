@@ -528,7 +528,8 @@ class MandarinAligner(PhoneAligner):
         if lexical and lexical != lexical_identity(heard):
             raise ValueError("重合成人声的外语词未通过独立听辨。")
         count = len(expected)
-        if count >= 5 and primary["edits"] > .25*count:
+        if (count >= 5 and primary["edits"] > .25*count
+                or count == 4 and primary["edits"] > 0):
             recognizer = second_verifier(self.verify_folder.parent / "zh-sensevoice")
             if recognizer is not None:
                 stream = recognizer.create_stream()

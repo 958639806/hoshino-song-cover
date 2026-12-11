@@ -98,6 +98,37 @@ class PublicWorker(unittest.TestCase):
         self.assertEqual(heard["verifier"], "sensevoice_consensus")
         self.assertGreater(heard["whisper_edits"], .25 * len(phones))
 
+    def test_short_line_uses_sensevoice_after_one_whisper_error(self):
+        with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
+                SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):
+            import mandarin
+        phones = ["zai", "zhe", "shi", "jie"]
+
+        class Whisper:
+            def transcribe(self, *args, **kwargs):
+                return [SimpleNamespace(text="在这世界界")], None
+
+        class SenseVoice:
+            def __init__(self):
+                self.stream = SimpleNamespace(
+                    result=SimpleNamespace(text="在这世界"),
+                    accept_waveform=lambda rate, wave: None,
+                )
+
+            def create_stream(self):
+                return self.stream
+
+            def decode_stream(self, stream):
+                pass
+
+        aligner = mandarin.MandarinAligner.__new__(mandarin.MandarinAligner)
+        aligner.verify_folder = Path("models/zh-syllables")
+        with patch.object(mandarin, "verifier", return_value=Whisper()), \
+                patch.object(mandarin, "second_verifier", return_value=SenseVoice()):
+            heard = aligner.verify_singing(np.zeros(16000, dtype=np.float32), 16000, phones)
+        self.assertEqual(heard["edits"], 0)
+        self.assertEqual(heard["verifier"], "sensevoice_consensus")
+
     def test_short_mandarin_line_can_use_a_perfect_blind_result(self):
         metrics = {
             "phones": 4,
