@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
-import { coverPrompt, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
+import { coverPrompt, coverReplyRules, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
   markPaidVoiceConfirmation, songSourceHelp } from "./cover-dialog.js";
 import { intentModelSchema, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
@@ -92,7 +92,7 @@ function hooks(api) {
     const requester=bindQqCoverPrompt(event,ctx);
     if (api.config?.plugins?.entries?.["hoshino-song-cover"]?.enabled === true) return;
     if ([ctx.requester?.channel,ctx.channel,ctx.messageProvider,ctx.channelId].includes("qqbot")) {
-      return {appendContext:coverPrompt(requester ? {...ctx,requester} : ctx)};
+      return {prependSystemContext:coverReplyRules, appendContext:coverPrompt(requester ? {...ctx,requester} : ctx)};
     }
   });
   api.on("before_tool_call",(event,ctx)=>{

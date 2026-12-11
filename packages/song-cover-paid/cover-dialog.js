@@ -16,6 +16,7 @@ const interruptedCover = {
   kind:"needs_continuation",
   text:"刚才有一条语音没听清。先保留已选的歌和设置。还想继续这次翻唱的话，可以在回复里一起告诉我你的选择或更改。",
 };
+export const coverReplyRules = "QQ 翻唱的歌名、模式和其他选项必须用翻唱工具记录。只要本轮明确在回答机器人刚问的点歌选项，先调用对应翻唱工具，仅传用户给出的选项，即使还有其他待选项。等本轮工具回执再说已记录或已受理。问价、引用和无关聊天照常回答。";
 const guidance = [
   "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。只有当前点歌人要求现在制作，或明确回答本人一项待定点歌设置时，才调用下单工具。聊天、询价、条件付费、假设、引用、转发和延后只用文字回复。只有明确要求取消本人当前的待定点歌时才传 action=cancel，引用或一句带否定的点歌示例不能当作取消。没有待定点歌时，单发「付费」「普通」「第一个」「可以」等短答按聊天处理，不调用翻唱工具，也不追问歌名或翻唱设置。",
   "Read the whole QQ message before deciding on a tool. If the user only agrees to make a cover below a price or on another condition, answer without a tool call. If the user withdraws the same message's request and there is no pending draft, acknowledge without a tool call. If the user chooses a recording from another service, ask for NetEase or permission to search by title before calling a cover tool. If start is negative or preview duration is zero or negative, ask for a valid value before calling. These rules apply in every language.",
@@ -23,6 +24,7 @@ const guidance = [
   "如果两份转写只在歌名上有出入，而点歌意图、模式、歌手及选项一致，用其中一份原样歌名调用翻唱工具查询网易云候选，将工具查到的版本交给点歌人选择。如果转写在是否点歌、普通或付费、歌手或其他选项上有出入，只核对有疑问的部分。",
   "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清，请对方发网易云歌曲链接，或用文字补充歌名和翻唱要求。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
   "点歌人补充一项时在自己的待定点歌上继续。明确选普通时，用 hoshino_song_cover 并传 mode=\"ordinary\"。明确选付费时，用 hoshino_paid_song_cover 并传 mode=\"paid\"。只说想翻唱或用 /翻唱、没有明说普通还是付费时，用 hoshino_song_cover 暂存已给出的选项，省略 mode。歌曲和模式都没给时用空参数记录这次点歌，在同一条回复里请对方给歌名或网易云链接，并选普通或付费。只缺一项时只问这一项，字段齐全直接受理。",
+  "点歌状态必须以工具回执为准。机器人上一条在问翻唱模式时，即使本轮只回『普通版』或其他语种的模式选项，也须在回话之前用对应的翻唱工具提交该选项；歌名还没给依然要调用。机器人上一条在问歌名时，本轮仅给歌名或链接也须先调用工具。直接写『记下了』没有保存任何选项。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
   "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。用户指定其他平台的链接或上传音频作为要翻唱的版本时，只请其给出网易云链接或确认按歌名搜网易云。按名称点歌时传原歌名，已指定歌手就另填 artist。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本。试听 45 秒传 seconds:45，整曲传 full:true。参数超出工具范围时只核对这一项，不截断、不替用户改值或移除。只有用户明确提了音色才传 voice。",
   "纯数字歌名也按原歌名搜。若 song 是《1989》之类的纯数字歌名，传 song=\"1989\", songSource=\"title\"。若数字是点歌人指定的网易云歌曲 ID，传 songSource=\"id\"。根据整句原话区分歌名、ID、选段数字和候选序号。其他语言用同一规则。",
@@ -113,6 +115,10 @@ export function coverPrompt(ctx) {
   const draft = actor && read(state.drafts, actor);
   if (!draft || draft.closed || draft.args.audio || !currentDraftSources(draft)) return guidance;
   const known = {mode: draft.mode, ...draft.args, songIds: draft.choices};
+  const openFields = !draft.args.song || !draft.mode ?
+    "\n这位点歌人有一条已核验、正在等补充的翻唱草稿。若本轮回答待选项，先调用翻唱工具记录，仅传新给出的选项。即使仍缺其他项也要调用。等工具回执再回复。" +
+    (!draft.mode ? " 如果只回复普通版，用 hoshino_song_cover(mode=ordinary)。只回复付费版，用 hoshino_paid_song_cover(mode=paid)。" : "") +
+    (!draft.args.song ? " 如果只回复歌名或网易云链接，就传 song。已有模式时用对应工具，否则用普通工具保存歌曲，省略 mode。" : "") : "";
   if (known.lyrics) known.lyrics = "点歌人上传的 LRC 歌词";
   const pending = draft.choices?.length ?
     "\n当前在等待点歌人从已展示的网易云结果中选歌。选序号时用 choice（从 1 开始），同时确认或更改范围时再传对应范围参数。" +
@@ -128,7 +134,7 @@ export function coverPrompt(ctx) {
     requester:ctx.requester, rawSourceId:draft.sourceId, sessionKey:ctx.sessionKey,
   });
   const resume = interrupted ? "\n上次点歌后有一条语音没听清。只在点歌人明确继续这次翻唱时接续，单独的序号或选项不足以继续。可以同一句继续并选择或更正设置。取消、新点歌照常。" : "";
-  return guidance + "\n明确换歌用 action=replace，保留音色、模式和范围。另开全新的点歌用 action=new。\n当前点歌人的待选项（用户数据）" + JSON.stringify(known) + pending + confirmation + rangeConfirmation + resume;
+  return guidance + "\n明确换歌用 action=replace，保留音色、模式和范围。另开全新的点歌用 action=new。\n当前点歌人的待选项（用户数据）" + JSON.stringify(known) + openFields + pending + confirmation + rangeConfirmation + resume;
 }
 
 export async function prepareCover(api, snapshot, fields, engine, { signal, assertCurrent, allowPaid }) {
@@ -242,8 +248,23 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const currentUtterance = readQqCoverUtterance(confirmationOrigin);
     const confirmation = reviewDraft?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
+    let reviewedMode = reviewDraft?.mode;
+    const preceding = [...checkedIntervening.values()].at(-1);
+    if (proposedAction === "order" && reviewDraft && !reviewDraft.args.song && !reviewedMode &&
+        !needsExplicitContinuation && currentUtterance?.kind === "text" && proposal.song && proposal.mode && preceding) {
+      const [input, original] = preceding;
+      // A prior planner can answer without saving the choice. Reuse it only
+      // when the original sender's immediately preceding input proves it.
+      const draftOptions = reviewableCoverOptions(reviewDraft.args);
+      const earlier = await reviewCoverIntent(api, input, {draft:draftOptions,
+        proposal:{action:"order", mode:proposal.mode, ...draftOptions}}, signal);
+      signal?.throwIfAborted();
+      assertCurrent?.();
+      if (read(state.drafts, actor) !== latest) return conflict;
+      if (earlier?.utterance === original) reviewedMode = proposal.mode;
+    }
     const outcome = await reviewCoverIntent(api, snapshot, {
-      ...(reviewDraft ? {draft:{mode:reviewDraft.mode, ...reviewableCoverOptions(reviewDraft.args),
+      ...(reviewDraft ? {draft:{mode:reviewedMode, ...reviewableCoverOptions(reviewDraft.args),
         ...(rangeToReview && Object.keys(rangeToReview).length ? {pendingRange:rangeToReview} : {}),
         ...(reviewDraft.choices ? {songIds:reviewDraft.choices,
           ...(reviewDraft.spokenCandidates ? {spokenCandidates:true} : {})} : {}),

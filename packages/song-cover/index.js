@@ -10,7 +10,7 @@ import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, cap
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
   rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
+import { coverPrompt, coverReplyRules, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
   submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
 import { isDecimalSong, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
 
@@ -358,7 +358,7 @@ function registerGroupHooks(api) {
     if (ctx.requester?.channel === "qqbot" || ctx.channel === "qqbot" || ctx.messageProvider === "qqbot" ||
         ctx.channelId === "qqbot" || groupSession.test(ctx.sessionKey)) {
       const requester = bindQqCoverPrompt(event,ctx);
-      return {appendContext:coverPrompt(requester ? {...ctx, requester} : ctx)};
+      return {prependSystemContext:coverReplyRules, appendContext:coverPrompt(requester ? {...ctx, requester} : ctx)};
     }
   });
   api.on("before_tool_call",(event,ctx) => {

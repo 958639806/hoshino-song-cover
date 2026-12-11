@@ -311,6 +311,31 @@ test("the standalone QQ shortcut can only save an empty draft", async t => {
   assert.deepEqual(commands, []);
 });
 
+test("a song follow-up only recovers a skipped mode from the verified preceding message", async t => {
+  const modes = ["普通版。", "有人说『付费版』，我在引用。"];
+  const {commands, connect} = setup(t, request => {
+    const {utterance, proposal, draft} = JSON.parse(request.messages[0].content);
+    let accept;
+    if (proposal.action === "check_pending_submission") accept = true;
+    else if (proposal.song === undefined) {
+      assert.match(request.systemPrompt, /This sender already asked/u);
+      accept = utterance.text === modes[0] && proposal.mode === "ordinary";
+    } else {
+      assert.equal(utterance.text, title);
+      accept = draft.mode === proposal.mode;
+    }
+    return {text:JSON.stringify({decision:accept ? "accept" : "reject"})};
+  });
+  for (const [index, mode] of ["ordinary", "paid"].entries()) {
+    const {call, receive} = connect("recover-skipped-mode-"+mode);
+    assert.equal((await call(receive("/翻唱"), {}, {plugin:ordinary})).details.state, "missing");
+    receive(modes[index]);
+    const result = await call(receive(title), {song:title,mode}, {plugin:index ? paid : ordinary});
+    assert.equal(result.details.state, index ? "unconfirmed_intent" : "queued");
+  }
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+});
+
 for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
   test(`${mode} can correct an omitted explicit setting on the same QQ message`, async t => {
     const utterance = "Haz una versión " + (mode === "paid" ? "de pago" : "normal") +
