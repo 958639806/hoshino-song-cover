@@ -185,6 +185,25 @@ export function readQqCoverUtterance(snapshot) {
   if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
 }
 
+export function newerQqCoverTextInputs(snapshot) {
+  const earlier = coverOrigin(snapshot);
+  const inputs = [];
+  if (!earlier) return inputs;
+  let pastEarlier = false;
+  for (const origin of origins.values()) {
+    if (origin === earlier) {
+      pastEarlier = true;
+    } else if (origin.utterance?.kind === "text" && !origin.conflict &&
+        origin.accountId === earlier.accountId && origin.to === earlier.to &&
+        sameId(origin.senderId, earlier.senderId) && sameSession(earlier.sessionKey, origin) &&
+        recentReceipt(origin.receivedAt) && (origin.receivedAt > earlier.receivedAt ||
+          (pastEarlier && origin.receivedAt === earlier.receivedAt))) {
+      inputs.push({...snapshot, rawSourceId:origin.replyToId});
+    }
+  }
+  return inputs;
+}
+
 export function followsQqCoverInput(snapshot, earlierId) {
   const current = coverOrigin(snapshot);
   const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
@@ -363,7 +382,9 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
 }
 
 export function rememberQqCoverReceipt(route, result) {
-  if (["cancelled","submission_pending","unverified_intent","needs_range","needs_continuation"].includes(result.kind) && validRoute(route) &&
+  const candidateList = result.kind === "needs_song" && result.songIds?.length > 0;
+  if ((candidateList ||
+       ["cancelled","submission_pending","unverified_intent","needs_range","needs_continuation"].includes(result.kind)) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});

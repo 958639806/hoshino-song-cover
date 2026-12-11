@@ -450,6 +450,7 @@ export default definePluginEntry({
                 signal?.throwIfAborted();
                 toolContext.assertInvocationCurrent?.();
                 const {text,songIds} = offerSpokenChoices(snapshot,prepared,found.matches);
+                rememberQqCoverReceipt(route,{kind:"needs_song",text,songIds});
                 return {content:[{type:"text",text}],details:{state:"needs_song", ...(songIds ? {songIds} : {})}};
               }
               const requestKey = hashParts(scope, route.replyToId);
@@ -457,8 +458,9 @@ export default definePluginEntry({
                 signal?.throwIfAborted();
                 toolContext.assertInvocationCurrent?.();
               }
-              job = await submitCoverOnce(snapshot, prepared, {
+              job = await submitCoverOnce(api, snapshot, prepared, {
                 assertCurrent:checkCurrent,
+                signal,
                 submit:payload => jobCommand(api, "submit", payload),
                 async plan() {
                   let order = args;
@@ -479,9 +481,9 @@ export default definePluginEntry({
                   return {payload:{scope, requestKey, argv:workerArguments(order), route}};
                 },
               });
-              if (["needs_song","needs_range","needs_continuation","submission_pending"].includes(job.state)) {
+              if (["needs_song","needs_range","needs_continuation","submission_pending","unverified_intent"].includes(job.state)) {
                 const {text, songIds} = job;
-                rememberQqCoverReceipt(route,{kind:job.state,text});
+                rememberQqCoverReceipt(route,{kind:job.state,text,songIds});
                 return {content:[{type:"text",text}],details:{state:job.state, ...(songIds ? {songIds} : {})}};
               }
               routeBound = job.deliveryRouteBound === true;

@@ -30,9 +30,11 @@ function setup(t, complete, handleCommand) {
     assert.equal(url.pathname, "/api/song/detail/");
     const [id] = JSON.parse(url.searchParams.get("ids"));
     if (id === 99999) return new Response(null, {status:503});
-    const names = {73001:"流光纸船", 1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱"};
-    const artists = {73001:"北岛节拍", 3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
-    const albums = {3442281398:"雨爱", 3442281400:"深夜特别版"};
+    const names = {73001:"流光纸船", 1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱",
+      3442281401:"雨爱", 3442281402:"雨爱", 3442281403:"雨爱"};
+    const artists = {73001:"北岛节拍", 3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰",
+      3442281401:"DJ冷冰冰", 3442281402:"DJ冷冰冰", 3442281403:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
+    const albums = {3442281398:"雨爱", 3442281400:"深夜特别版", 3442281401:"愛", 3442281402:"愛", 3442281403:"𠮷"};
     return Response.json({songs:[{id, name:names[id] ?? title,
       alias:id === 1911300549 ? ["Hated by Life"] : [],
       ...(albums[id] ? {album:{name:albums[id]}} : {}),
@@ -887,6 +889,53 @@ test("mentioning a uniquely displayed album selects it and preserves the range",
   assert.equal(commands.at(-1).payload.song,"3442281400");
   assert.equal(commands.at(-1).payload.start,15);
   assert.equal(commands.at(-1).payload.seconds,45);
+});
+
+for (const [mode, plugin, album, songId, select, compound] of [
+  ["ordinary", ordinary, "愛", "3442281401", "アルバム『愛』の版でお願いします。", "アルバム『愛情』の版でお願いします。"],
+  ["paid", paid, "𠮷", "3442281403", "Choisis la version de l’album « 𠮷 ».", "Choisis la version de l’album « 新𠮷 »."],
+]) {
+  test(`${mode} matches a single-character album only as a distinct name from the displayed catalog`, async t => {
+    const inquiry = `アルバム『${album}』の版は何秒ですか？`;
+    const {commands,connect,requests} = setup(t, request => {
+      const {utterance,proposal,recording} = JSON.parse(request.messages[0].content);
+      if (utterance.text !== inquiry && utterance.text !== select) return {text:'{"decision":"accept"}'};
+      assert.equal(proposal.song, songId);
+      assert.equal(recording.album, album);
+      return {text:utterance.text === inquiry ? '{"decision":"reject"}' : '{"decision":"accept"}'};
+    }, operation => operation === "lookup-song" ? {matches:[
+      {title:"雨爱",id:"3442281398",label:"雨爱 · DJ冷冰冰 · 雨爱"},
+      {title:"雨爱",id:songId,label:`雨爱 · DJ冷冰冰 · ${album}`},
+    ]} : undefined);
+    const {call,receive} = connect("intent-single-character-album-"+mode);
+    const order = {mode,song:"雨爱",artist:"DJ冷冰冰",start:15,seconds:52};
+    const input = `DJ冷冰冰の『雨爱』を15秒から52秒間、${mode === "paid" ? "有料" : "通常"}版でカバーしてください。`;
+    assert.equal((await call(receive(input),order,{plugin})).details.state,"needs_song");
+    assert.equal((await call(receive(compound),{song:songId},{plugin})).details.state,"unproven_song_id");
+    assert.equal(requests.length,1);
+    assert.equal((await call(receive(inquiry),{song:songId},{plugin})).details.state,"unconfirmed_intent");
+    assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
+    assert.equal((await call(receive(select),{song:songId},{plugin})).details.state,mode === "paid" ? "accepted" : "queued");
+    const submitted = commands.find(({operation}) => operation === "submit").payload;
+    if (mode === "paid") {
+      assert.deepEqual([submitted.song,submitted.start,submitted.seconds],[songId,15,52]);
+    } else {
+      assert.deepEqual(submitted.argv,[`--song=${songId}`,"--start=15","--seconds=52"]);
+    }
+  });
+}
+
+test("a one-character album shared by displayed results cannot authorize either guessed ID", async t => {
+  const {commands,connect,requests} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
+    operation === "lookup-song" ? {matches:[
+      {title:"雨爱",id:"3442281401",label:"雨爱 · 愛 · 单曲"},
+      {title:"雨爱",id:"3442281402",label:"雨爱 · 愛 · 现场"},
+    ]} : undefined);
+  const {call,receive} = connect("intent-ambiguous-single-character-album");
+  assert.equal((await call(receive("有料版で『雨爱』をカバーしてください。"),{mode:"paid",song:"雨爱"})).details.state,"needs_song");
+  assert.equal((await call(receive("愛"),{song:"3442281401"})).details.state,"unproven_song_id");
+  assert.equal(requests.length,1);
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
 });
 
 test("one failed lookup cannot turn an artist into a unique displayed result", async t => {
@@ -1746,16 +1795,21 @@ test("multilingual punctuation ends a NetEase link without consuming its query o
   const regular = await call(receive(`Sí, cover normal ${direct}：お願いします。`),
     {mode:"ordinary",song:direct}, {plugin:ordinary});
   assert.equal(regular.details.state,"queued");
+  const quoted = await call(receive(`Сделай обычный кавер песни «${direct}» полностью.`),
+    {mode:"ordinary",song:direct,full:true}, {plugin:ordinary});
+  assert.equal(quoted.details.state,"queued");
   const premium = await call(receive(`أريد نسخة مدفوعة من ${short}،من فضلك.`), {mode:"paid",song:short});
   assert.equal(premium.details.state,"accepted");
   const marked = await call(receive(`أريد نسخة مدفوعة من \u2066${short}\u2069🙏`), {mode:"paid",song:short});
   assert.equal(marked.details.state,"accepted");
   const submitted = commands.filter(({operation}) => operation === "submit");
-  assert.equal(submitted.length, 3);
+  assert.equal(submitted.length, 4);
   assert.ok(submitted[0].payload.argv.includes("--song=" + direct));
-  assert.equal(submitted[1].payload.song, short);
+  assert.ok(submitted[1].payload.argv.includes("--song=" + direct));
+  assert.ok(submitted[1].payload.argv.includes("--full"));
   assert.equal(submitted[2].payload.song, short);
-  assert.equal(requests.length, 3);
+  assert.equal(submitted[3].payload.song, short);
+  assert.equal(requests.length, 4);
 });
 
 test("a fixed NetEase link retries a fallback approval that adds an artist", async t => {
@@ -1878,6 +1932,39 @@ test("an unavailable intent reviewer replies with the current receipt instead of
   assert.deepEqual(commands,[]);
 });
 
+for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+  test(`${mode} sends the verified catalog list only when there are selectable results`, async t => {
+    const listed = [
+      {title:"雨爱",id:"3442281398",label:"雨爱 · DJ冷冰冰"},
+      {title:"雨爱",id:"3442281400",label:"雨爱 · 深夜特别版"},
+    ];
+    const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}), (operation,payload) => {
+      if (operation === "lookup-song") return {matches:payload.title === "雨爱" ? listed : []};
+    });
+    const account = "catalog-result-reply-" + mode;
+    const {call,receive,payloadReply,toolReply} = connect(account);
+    const inaccurate = "哼唱已开始，或者选第三首。";
+    const request = receive(`DJ冷冰冰の「雨爱」を${mode === "paid" ? "有料" : "通常"}版でカバーしてください。`);
+    const offered = await call(request,{mode,song:"雨爱",artist:"DJ冷冰冰"},{plugin});
+    assert.equal(offered.details.state,"needs_song");
+    const receipt = offered.content[0].text;
+    assert.match(receipt,/1\. 雨爱 · DJ冷冰冰\n2\. 雨爱 · 深夜特别版/u);
+    assert.deepEqual(payloadReply(plugin,request,{text:inaccurate,replyToId:request}),
+      {payload:{text:receipt,replyToId:request}});
+    const outgoing = {action:"send",final:true,message:inaccurate};
+    assert.deepEqual(toolReply(plugin,request,outgoing),{params:{...outgoing,message:receipt}});
+    assert.equal(payloadReply(plugin,request,{text:inaccurate},{accountId:"different"}),undefined);
+    assert.equal(toolReply(plugin,request,{...outgoing,target:"qqbot:c2c:"+"b".repeat(32)}),undefined);
+
+    const noMatch = receive("Haz una versión de «Canción Desconocida».");
+    const missing = await call(noMatch,{action:"new",mode,song:"Canción Desconocida"},{plugin});
+    assert.equal(missing.details.state,"needs_song");
+    assert.equal(payloadReply(plugin,noMatch,{text:"¿Puedes compartir el enlace de NetEase?"}),undefined);
+    assert.equal(toolReply(plugin,noMatch,outgoing),undefined);
+    assert.deepEqual(commands.map(({operation}) => operation),["lookup-song","lookup-song"]);
+  });
+}
+
 test("a malformed negative or contradictory verdict cannot be overridden by a fallback", async t => {
   const fallback = "review-provider/backup";
   const malformed = [
@@ -1952,6 +2039,76 @@ const track = {id:"11001", title:"Кукушка", label:"《Кукушка》"}
 // The plugin test harness uses in-process QQ ingress and worker doubles. The
 // held promises model cancellation before and after the DB commit is initiated.
 for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+  test(`${mode} checks a newer trusted withdrawal before its tool runs`, {timeout:5000}, async t => {
+    const lookupStarted = Promise.withResolvers();
+    const lookupReply = Promise.withResolvers();
+    const followupStarted = Promise.withResolvers();
+    const followupReply = Promise.withResolvers();
+    const chat = "Do you know who wrote this song?";
+    const withdrawal = "Actually cancel it. やっぱり作らないでください。";
+    const {commands,connect,requests} = setup(t, request => {
+      const {utterance, pendingSubmission, proposal} = JSON.parse(request.messages[0].content);
+      if (!pendingSubmission) return {text:'{"decision":"accept"}'};
+      assert.equal(proposal.action,"check_pending_submission");
+      assert.equal(pendingSubmission.mode,mode);
+      if (utterance.text === chat) {
+        followupStarted.resolve();
+        return followupReply.promise;
+      }
+      assert.equal(utterance.text,withdrawal);
+      return {text:'{"decision":"reject"}'};
+    }, operation => {
+      if (operation === "lookup-song") {
+        lookupStarted.resolve();
+        return lookupReply.promise;
+      }
+    });
+    const {call,receive,payloadReply} = connect("test-late-cancel-ingress-"+mode);
+    const args = {mode,song:track.title,seconds:52};
+    const originalId = receive(`Сделайте ${mode} кавер песни Кукушка на 52 секунды.`);
+    const original = call(originalId,args,{plugin});
+    await lookupStarted.promise;
+    receive(chat);
+    lookupReply.resolve({matches:[track]});
+    await followupStarted.promise;
+    const cancelId = receive(withdrawal);
+    followupReply.resolve({text:'{"decision":"accept"}'});
+    const held = await original;
+    assert.equal(held.details.state,"needs_continuation");
+    assert.equal(payloadReply(plugin,originalId,{text:"已开始翻唱。"}).payload.text,held.content[0].text);
+    assert.equal((await call(cancelId,{action:"cancel"},{plugin})).details.state,"cancelled");
+    assert.equal((await call(originalId,args,{plugin})).details.state,"duplicate");
+    assert.equal(requests.length,4);
+    assert.deepEqual(commands.map(row=>row.operation),["lookup-song"]);
+  });
+
+  test(`${mode} keeps an authorized order after unrelated text during lookup`, {timeout:5000}, async t => {
+    const lookupStarted = Promise.withResolvers();
+    const lookupReply = Promise.withResolvers();
+    const chat = "How would I cancel a cover?";
+    const {commands,connect,requests} = setup(t, request => {
+      const {utterance,pendingSubmission} = JSON.parse(request.messages[0].content);
+      if (pendingSubmission) assert.equal(utterance.text,chat);
+      return {text:'{"decision":"accept"}'};
+    }, operation => {
+      if (operation === "lookup-song") {
+        lookupStarted.resolve();
+        return lookupReply.promise;
+      }
+    });
+    const {call,receive} = connect("test-unrelated-ingress-"+mode);
+    const other = connect("test-unrelated-ingress-"+mode,{senderId:"b".repeat(32)});
+    const original = call(receive(`Сделайте ${mode} кавер песни Кукушка на 52 секунды.`),
+      {mode,song:track.title,seconds:52},{plugin});
+    await lookupStarted.promise;
+    other.receive("Cancel it.");
+    receive(chat);
+    lookupReply.resolve({matches:[track]});
+    assert.ok(["queued","accepted"].includes((await original).details.state));
+    assert.equal(requests.length,2);
+    assert.equal(commands.filter(row=>row.operation==="submit").length,1);
+  });
+
   test(`${mode} cancellation during lookup prevents a later DB submit`, {timeout:5000}, async t => {
     const workerReached = Promise.withResolvers();
     const lookupReply = Promise.withResolvers();

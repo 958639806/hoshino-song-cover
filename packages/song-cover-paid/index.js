@@ -351,11 +351,13 @@ function createPaidCoverTool(api, toolContext) {
       const {song:title,artist}=prepared.args;
       const found=await command(api,"lookup-song",{title,artist,spokenCandidates:true});
       checkCurrent();
-      const {text}=offerSpokenChoices(snapshot,prepared,found.matches);
+      const {text,songIds}=offerSpokenChoices(snapshot,prepared,found.matches);
+      rememberQqCoverReceipt(route,{kind:"needs_song",text,songIds});
       return textResult("needs_song",text);
     }
-    const job = await submitCoverOnce(snapshot, prepared, {
+    const job = await submitCoverOnce(api, snapshot, prepared, {
       assertCurrent:checkCurrent,
+      signal,
       submit:payload => command(api,"submit",payload),
       async plan() {
         const {song, artist, ...options} = prepared.args;
@@ -381,8 +383,8 @@ function createPaidCoverTool(api, toolContext) {
         return {payload:{...order,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route}};
       },
     });
-    if (["needs_song","awaiting_confirmation","needs_continuation","submission_pending"].includes(job.state)) {
-      rememberQqCoverReceipt(route,{kind:job.state,text:job.text});
+    if (["needs_song","awaiting_confirmation","needs_continuation","submission_pending","unverified_intent"].includes(job.state)) {
+      rememberQqCoverReceipt(route,{kind:job.state,text:job.text,songIds:job.songIds});
       return textResult(job.state,job.text);
     }
     if (job.state==="succeeded") void process[stateKey]?.({scope,jobId:job.jobId,route});

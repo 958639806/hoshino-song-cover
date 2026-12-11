@@ -1,5 +1,5 @@
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
-  qqCoverDraftIdentity, readQqCoverUtterance } from "./qq-completion.js";
+  newerQqCoverTextInputs, qqCoverDraftIdentity, readQqCoverUtterance } from "./qq-completion.js";
 import { reviewCoverIntent, reviewableCoverOptions } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -446,7 +446,7 @@ export function assertPreparedCoverCurrent(snapshot, prepared) {
   }
 }
 
-export async function submitCoverOnce(snapshot, prepared, {plan, assertCurrent, submit}) {
+export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurrent, submit, signal}) {
   const actor = identity(snapshot);
   if (!actor || prepared.actor !== actor || prepared.sourceId !== recentSource(snapshot)) {
     throw new Error("点歌与当前 QQ 请求不一致。");
@@ -463,13 +463,49 @@ export async function submitCoverOnce(snapshot, prepared, {plan, assertCurrent, 
       planned = await plan();
     }
     assertCurrent();
-    if (hasUnreadableVoiceAfter({...snapshot, rawSourceId:prepared.sourceId})) {
+    if (hasUnreadableVoiceAfter(snapshot)) {
       if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
       return {state:interruptedCover.kind, text:interruptedCover.text};
     }
     if (planned?.reply) return planned.reply;
     if (planned) entry.payload = planned.payload;
     assertPreparedCoverCurrent(snapshot, prepared);
+    const checked = new Set();
+    const nextInput = () => newerQqCoverTextInputs(snapshot).find(input => !checked.has(input.rawSourceId));
+    let input = nextInput();
+    if (input) {
+      const timeout = AbortSignal.timeout(20_000);
+      const reviewSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const pendingSubmission = {mode:prepared.mode, ...reviewableCoverOptions(prepared.args)};
+      // Ingress can receive a withdrawal before that newer turn calls its tool.
+      // Recheck after each awaited review, then start the worker synchronously.
+      do {
+        const outcome = await reviewCoverIntent(api, input, {
+          pendingSubmission, proposal:{action:"check_pending_submission"},
+        }, reviewSignal);
+        assertCurrent();
+        assertPreparedCoverCurrent(snapshot, prepared);
+        if (!outcome?.utterance) {
+          if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
+          const result = outcome === "reject" ? {
+            state:"needs_continuation",
+            text:"已收到后续要求，上一条翻唱尚未提交。",
+          } : {
+            state:"unverified_intent",
+            text:"暂时无法核验后续消息，上一条翻唱尚未提交。",
+          };
+          entry.result = result;
+          entry.text = result.text;
+          return result;
+        }
+        checked.add(input.rawSourceId);
+        input = nextInput();
+      } while (input);
+      if (hasUnreadableVoiceAfter(snapshot)) {
+        if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
+        return {state:interruptedCover.kind, text:interruptedCover.text};
+      }
+    }
     entry.submitting = true;
     return submit(entry.payload);
   });
@@ -480,7 +516,7 @@ export async function submitCoverOnce(snapshot, prepared, {plan, assertCurrent, 
       entry.jobId = response.jobId;
       entry.result = response;
       if (read(state.drafts, actor) === prepared.draft) closeDraft(prepared);
-    } else if (!entry.uncertain) {
+    } else if (!entry.uncertain && !entry.result) {
       state.receipts.delete(prepared.source);
     }
     return response;
