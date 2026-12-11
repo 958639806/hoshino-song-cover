@@ -248,23 +248,37 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const currentUtterance = readQqCoverUtterance(confirmationOrigin);
     const confirmation = reviewDraft?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
-    let reviewedMode = reviewDraft?.mode;
+    const draftOptions = reviewDraft && reviewableCoverOptions(reviewDraft.args);
+    const reviewedOptions = reviewDraft && {mode:reviewDraft.mode, ...draftOptions};
+    const earlierApprovals = [...(reviewDraft?.approvedSources?.values() ?? [])].map(([, evidence]) => evidence);
     const preceding = [...checkedIntervening.values()].at(-1);
-    if (proposedAction === "order" && reviewDraft && !reviewDraft.args.song && !reviewedMode &&
+    let recoveredSong = false;
+    if (proposedAction === "order" && reviewDraft && !reviewDraft.args.song &&
         !needsExplicitContinuation && currentUtterance?.kind === "text" && proposal.song && proposal.mode && preceding) {
       const [input, original] = preceding;
       // A prior planner can answer without saving the choice. Reuse it only
       // when the original sender's immediately preceding input proves it.
-      const draftOptions = reviewableCoverOptions(reviewDraft.args);
-      const earlier = await reviewCoverIntent(api, input, {draft:draftOptions,
-        proposal:{action:"order", mode:proposal.mode, ...draftOptions}}, signal);
+      const earlier = reviewDraft.mode ? undefined : await reviewCoverIntent(api, input,
+        {proposal:{action:"recover_mode"}}, signal);
+      if (earlier?.utterance === original && earlier.modeEvidence === proposal.mode) {
+        reviewedOptions.mode = proposal.mode;
+      } else {
+        const song = {song:proposal.song, songSource:proposal.songSource, artist:proposal.artist};
+        const earlierSong = await reviewCoverIntent(api, input, {draft:reviewedOptions,
+          proposal:{action:"order", ...reviewedOptions, ...song}}, signal, earlierApprovals);
+        if (earlierSong?.utterance === original && !earlierSong.songConflict && !earlierSong.lookupOnly &&
+            !earlierSong.replacementSong && (!earlierSong.artist || earlierSong.artist === song.artist)) {
+          Object.assign(reviewedOptions, song);
+          earlierApprovals.push(original);
+          recoveredSong = true;
+        }
+      }
       signal?.throwIfAborted();
       assertCurrent?.();
       if (read(state.drafts, actor) !== latest) return conflict;
-      if (earlier?.utterance === original) reviewedMode = proposal.mode;
     }
     const outcome = await reviewCoverIntent(api, snapshot, {
-      ...(reviewDraft ? {draft:{mode:reviewedMode, ...reviewableCoverOptions(reviewDraft.args),
+      ...(reviewDraft ? {draft:{...reviewedOptions,
         ...(rangeToReview && Object.keys(rangeToReview).length ? {pendingRange:rangeToReview} : {}),
         ...(reviewDraft.choices ? {songIds:reviewDraft.choices,
           ...(reviewDraft.spokenCandidates ? {spokenCandidates:true} : {})} : {}),
@@ -276,10 +290,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
           confirmedReference:verifiedPrior.args.song,
         } : {})}} : {}),
       ...(resolvedRecording ? {resolvedRecording} : {}),
+      ...(recoveredSong ? {recoveredSong:true} : {}),
       ...(needsExplicitContinuation ? {needsExplicitContinuation:true} : {}),
       ...(interveningMessages.length ? {interveningMessages} : {}),
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
-    }, signal, [...(reviewDraft?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
+    }, signal, earlierApprovals);
     signal?.throwIfAborted();
     assertCurrent?.();
     const newerReceipt = read(state.receipts, source);

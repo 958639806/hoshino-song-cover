@@ -177,6 +177,81 @@ test("a 12.3 QQ group order stays with the admitted member and group",async t=>{
   assert.equal(ops[0].payload.route.to,to);
 });
 
+test("two QQ group members retain separate drafts and only their own choices can submit",async t=>{
+  const accountId="group-draft-isolation", group="same-group", to="qqbot:group:"+group;
+  const sessionKey=`agent:main:qqbot:${accountId}:group:${group}`, sessionId="group-draft-generation";
+  const owner="1".repeat(32), member="2".repeat(32), ownerSong="11001", memberSong="11002";
+  const quoted='Me dijeron «haz la versión normal»; solo lo estoy citando.';
+  const {ops}=mockWorker(t,(op,payload)=>op==="submit" ? {reply:{
+    state:"succeeded",jobId:payload.requestKey.slice(0,24),sha256:"a".repeat(64),
+    deliveryParts:{voice:"sent",file:"sent"},
+  }} : undefined);
+  const guard=Symbol.for("openclaw.qqGroupOwnerGuard"), original=process[guard];
+  process[guard]={active:true,registerReadContext(){},registerGeneratedAsset(){}};
+  t.after(()=>{if(original) process[guard]=original;else delete process[guard]});
+  const hosts=[host(ordinary),host(paid)];
+  const reviews=[];
+  for (const {api} of hosts) api.runtime.llm.complete=async request=>{
+    const input=JSON.parse(request.messages[0].content);
+    reviews.push(input);
+    const reject=input.utterance.text===quoted && input.proposal.action!=="check_pending_submission";
+    return {text:JSON.stringify({decision:reject ? "reject":"accept"})};
+  };
+  let sequence=0;
+  function ingress(senderId,text) {
+    const messageId=`group-draft-message-${++sequence}`, runId=`group-draft-run-${sequence}`;
+    const event={senderId,messageId,content:text,timestamp:Date.now(),metadata:{originatingTo:to}};
+    const canonicalId="channel-user:v1:"+createHash("sha256")
+      .update(JSON.stringify(["qqbot",accountId,to,messageId])).digest("hex");
+    const ctx={sessionKey,sessionId,runId,senderId,accountId,channel:"qqbot",trigger:"user"};
+    const prompts=hosts.map(plugin=>{
+      receive(plugin,event,{channelId:"qqbot",accountId,conversationId:to,sessionKey});
+      return plugin.hooks.before_prompt_build({currentUserMessageId:canonicalId},{...ctx,
+        siteObserveQQCoverCommit:callback=>callback(canonicalId,messageId,()=>true),
+      });
+    });
+    return {ctx,messageId,prompts};
+  }
+  async function call({ctx},params,mode="ordinary") {
+    const {api,hooks}=hosts[mode==="paid" ? 1 : 0], {senderId,runId}=ctx;
+    const toolName=mode==="paid" ? "hoshino_paid_song_cover":"hoshino_song_cover";
+    const toolCallId=`${runId}-${toolName}`;
+    const requester={channel:"qqbot",accountId,senderId,senderIsOwner:senderId===owner};
+    const pre=hooks.before_tool_call({toolName,toolCallId,params},{...ctx,requester});
+    assert.equal(pre?.block,undefined,pre?.blockReason);
+    return api.createTool({agentId:"main",sessionKey,sessionId,runId,requesterSenderId:senderId,
+      agentAccountId:accountId,deliveryContext:{channel:"qqbot",accountId,to}}).execute(toolCallId,params);
+  }
+
+  const ownerDraft=ingress(owner,`帮我翻唱网易云歌曲 ${ownerSong} 的整首。`);
+  assert.equal((await call(ownerDraft,{song:ownerSong,full:true})).details.state,"missing");
+  const memberDraft=ingress(member,`Please cover NetEase song ${memberSong} for 45 seconds.`);
+  assert.ok(memberDraft.prompts.every(prompt=>!prompt.appendContext.includes(ownerSong)));
+  assert.equal((await call(memberDraft,{song:memberSong,seconds:45})).details.state,"missing");
+
+  const quote=ingress(member,quoted);
+  assert.match(quote.prompts[0].appendContext, /"song":"11002"/u);
+  assert.doesNotMatch(quote.prompts[0].appendContext, /11001/u);
+  assert.equal((await call(quote,{mode:"ordinary"})).details.state,"unconfirmed_intent");
+  assert.equal(reviews.at(-1).utterance.text,quoted);
+  assert.equal(reviews.at(-1).proposal.song,memberSong);
+  const paidChoice=ingress(member,"Prefiero la versión de pago.");
+  assert.equal((await call(paidChoice,{mode:"paid"},"paid")).details.state,"denied");
+  assert.deepEqual(ops,[]);
+
+  const ownerChoice=ingress(owner,"通常版でお願いします。");
+  assert.match(ownerChoice.prompts[0].appendContext,/"song":"11001"/u);
+  assert.doesNotMatch(ownerChoice.prompts[0].appendContext,/11002/u);
+  assert.equal((await call(ownerChoice,{mode:"ordinary"})).details.state,"succeeded");
+  const memberChoice=ingress(member,"Entonces, la versión normal.");
+  assert.equal((await call(memberChoice,{mode:"ordinary"})).details.state,"succeeded");
+  assert.deepEqual(ops.map(({op})=>op),["submit","submit"]);
+  assert.deepEqual(ops.map(({payload})=>payload.argv),[["--song=11001","--full"],["--song=11002","--seconds=45"]]);
+  assert.deepEqual(ops.map(({payload})=>[payload.route.to,payload.route.senderId,payload.route.replyToId]),
+    [[to,owner,ownerChoice.messageId],[to,member,memberChoice.messageId]]);
+  assert.notEqual(ops[0].payload.scope,ops[1].payload.scope);
+});
+
 test("a native QQ voice with unavailable transcription cannot advance an order", async t => {
   const {ops,jobId}=mockWorker(t,op=>op==="submit"?{reply:{state:"queued",jobId:"f".repeat(24)}}:undefined);
   const senderId="b".repeat(32), sessionKey="agent:main:main", to="qqbot:c2c:"+senderId;

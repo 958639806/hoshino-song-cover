@@ -391,7 +391,7 @@ export function rememberQqCoverReceipt(route, result) {
   const candidateList = result.kind === "needs_song" && result.songIds?.length > 0;
   const missingOptions = result.kind === "missing" && result.pendingFields === true;
   if ((candidateList || missingOptions ||
-       ["cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft","started","failed"].includes(result.kind)) && validRoute(route) &&
+       ["cancelled","collection_cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft","started","failed"].includes(result.kind)) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});

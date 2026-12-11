@@ -67,9 +67,10 @@ function setup(t, complete, handleCommand) {
 
   let sequence = 0;
   function connect(accountId, {senderId = "a".repeat(32), configured = [ordinary, paid], conflicting = false,
-    intentFallbackModel} = {}) {
+    intentFallbackModel, groupId} = {}) {
     const prompts = new Map();
-    const sessionKey = "agent:main:main", to = "qqbot:c2c:" + senderId;
+    const sessionKey = groupId ? "agent:main:qqbot:group:" + groupId : "agent:main:main";
+    const to = groupId ? "qqbot:group:" + groupId : "qqbot:c2c:" + senderId;
     const intentModel = "review-provider/intent-model";
     const entries = Object.fromEntries(configured.map(plugin => [plugin.id, {
       config:{intentModel:conflicting && plugin === paid ? "other-provider/other-model" : intentModel,
@@ -293,7 +294,7 @@ test("bare cover requests ask for song and mode together and retain the first an
   assert.match(reviews[0].systemPrompt, /draft for a QQ cover request with no song/u);
   assert.match(reviews[1].systemPrompt, /draft for a QQ cover request with no song/u);
   assert.deepEqual(reviews[1].draft, {});
-  assert.match(reviews[2].systemPrompt, /verify a proposed QQ cover action/u);
+  assert.match(reviews[2].systemPrompt, /Verify a typed answer/u);
   assert.equal(reviews[2].draft.mode, "ordinary");
 });
 
@@ -317,9 +318,14 @@ test("a song follow-up only recovers a skipped mode from the verified preceding 
     const {utterance, proposal, draft} = JSON.parse(request.messages[0].content);
     let accept;
     if (proposal.action === "check_pending_submission") accept = true;
+    else if (proposal.action === "recover_mode") {
+      assert.deepEqual(proposal, {action:"recover_mode"});
+      assert.match(request.systemPrompt, /Classify only their current reply/u);
+      return {text:JSON.stringify(utterance.text === modes[0] ?
+        {decision:"accept", modeEvidence:"ordinary"} : {decision:"reject"})};
+    }
     else if (proposal.song === undefined) {
-      assert.match(request.systemPrompt, /This sender already asked/u);
-      accept = utterance.text === modes[0] && proposal.mode === "ordinary";
+      accept = false;
     } else {
       assert.equal(utterance.text, title);
       accept = draft.mode === proposal.mode;
@@ -334,6 +340,38 @@ test("a song follow-up only recovers a skipped mode from the verified preceding 
     assert.equal(result.details.state, index ? "unconfirmed_intent" : "queued");
   }
   assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+});
+
+test("a mode follow-up only recovers a skipped title or exact NetEase reference from the preceding message", async t => {
+  const link = "https://music.163.com/song?id=1911300549";
+  const selection = "La versión normal, por favor.";
+  const {commands, connect} = setup(t, request => {
+    const {utterance, proposal, draft, referenceProven} = JSON.parse(request.messages[0].content);
+    let accept;
+    if (proposal.action === "check_pending_submission") {
+      assert.match(request.systemPrompt, /providing|supplying the missing title/u);
+      accept = true;
+    } else if (proposal.action === "recover_mode") {
+      assert.deepEqual(proposal, {action:"recover_mode"});
+      accept = false;
+    } else if (utterance.text === selection) {
+      accept = draft.song === proposal.song && referenceProven;
+    } else {
+      accept = !proposal.mode && proposal.song === utterance.text;
+      if (accept) assert.match(request.systemPrompt, /reply with only the requested title or NetEase link/u);
+    }
+    return {text:JSON.stringify({decision:accept ? "accept" : "reject"})};
+  });
+  for (const [sample, song, expected] of [[title, title, "queued"], [link, link, "queued"],
+      ["他说想翻唱《" + title + "》，我只是引用。", title, "unconfirmed_intent"]]) {
+    const {call, receive} = connect("recover-skipped-song-"+sample);
+    assert.equal((await call(receive("/翻唱"), {}, {plugin:ordinary})).details.state, "missing");
+    receive(sample);
+    assert.equal((await call(receive(selection), {song, mode:"ordinary"}, {plugin:ordinary})).details.state, expected);
+  }
+  const submissions = commands.filter(({operation}) => operation === "submit");
+  assert.equal(submissions.length, 2);
+  assert.ok(submissions[1].payload.argv.includes("--song=1911300549"));
 });
 
 for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
@@ -1119,6 +1157,93 @@ for (const [mode, plugin, collection, inquiry] of [
     assert.equal(commands[2].payload.route.replyToId, voiceSource);
     assert.equal(commands[2].payload.collect, true);
     assert.equal(requests.length, 6);
+  });
+
+  test(`${mode} rechecks newer same-sender instructions before changing manual delivery`, async t => {
+    const jobId = "ef0123456789abef01234567";
+    const requestText = `${collection} ${jobId}`;
+    const statusText = `${inquiry} ${jobId}`;
+    const withdrawal = "先别发了。やっぱり送らないでください。";
+    const outage = "Let's hold it a second.";
+    const groupId = "fixture-collection-group";
+    const guardKey = Symbol.for("openclaw.qqGroupOwnerGuard");
+    const formerGuard = globalThis[guardKey];
+    globalThis[guardKey] = {active:true, registerReadContext() {}, registerGeneratedAsset() {}};
+    t.after(() => {
+      if (formerGuard === undefined) delete globalThis[guardKey];
+      else globalThis[guardKey] = formerGuard;
+    });
+    const first = Promise.withResolvers();
+    const status = Promise.withResolvers();
+    const firstReleased = Promise.withResolvers();
+    const statusReviewed = Promise.withResolvers();
+    const seen = [];
+    const {connect,commands} = setup(t, request => {
+      const {utterance, proposal, pendingCollection} = JSON.parse(request.messages[0].content);
+      seen.push(utterance.text);
+      if (proposal.action === "collect") {
+        assert.equal(utterance.text, requestText);
+        if (seen.length === 1) {
+          first.resolve();
+          return firstReleased.promise;
+        }
+      } else {
+        assert.deepEqual(proposal,{action:"check_pending_collection"});
+        assert.deepEqual(pendingCollection,{jobId,mode});
+        assert.match(request.systemPrompt,/resend has not been submitted/u);
+        if (utterance.text === statusText && seen.length === 2) {
+          status.resolve();
+          return statusReviewed.promise;
+        }
+        if (utterance.text === withdrawal) return {text:'{"decision":"reject"}'};
+        if (utterance.text === outage) throw new Error("fixture unavailable");
+        assert.equal(utterance.text,statusText);
+      }
+      return {text:'{"decision":"accept"}'};
+    }, (_operation,payload) => ({state:"running",stage:"tuning",jobId:payload.jobId}));
+    const fixture = connect(`${mode}-pending-collection`,{groupId});
+    const otherMember = connect(`${mode}-pending-collection`,{groupId,senderId:"c".repeat(32)});
+    const {call,receive,payloadReply} = fixture;
+    const args = mode === "ordinary" ? {jobId,collect:true} : {action:"collect",jobId};
+    const original = receive(requestText);
+    const pending = call(original,args,{plugin});
+    await first.promise;
+    receive(statusText);
+    otherMember.receive(withdrawal);
+    firstReleased.resolve({text:'{"decision":"accept"}'});
+    await status.promise;
+    receive(withdrawal);
+    statusReviewed.resolve({text:'{"decision":"accept"}'});
+    const cancelled = await pending;
+    assert.equal(cancelled.details.state,"collection_cancelled");
+    assert.equal(payloadReply(plugin,original,{text:"已重发。"}).payload.text,cancelled.content[0].text);
+    assert.deepEqual(seen,[requestText,statusText,withdrawal]);
+    assert.deepEqual(commands,[]);
+
+    const secondRequest = receive(requestText);
+    receive(outage);
+    const unavailable = await call(secondRequest,args,{plugin});
+    assert.equal(unavailable.details.state,"unverified_intent");
+    assert.match(unavailable.content[0].text,/暂时无法核验/u);
+    assert.deepEqual(commands,[]);
+
+    const beforeUnreadable = receive(requestText);
+    const audioId = `${mode}-unreadable-after-collection`;
+    receive("native audio",{kind:"voice_unavailable"},audioId,
+      [{messageId:audioId,contentType:"audio/silk",nativeVoice:true}]);
+    const unreadable = await call(beforeUnreadable,args,{plugin});
+    assert.equal(unreadable.details.state,"unverified_intent");
+    assert.match(unreadable.content[0].text,/语音没听清/u);
+    assert.deepEqual(commands,[]);
+
+    const approvedId = receive(requestText);
+    receive(statusText);
+    otherMember.receive(withdrawal);
+    await call(approvedId,args,{plugin});
+    assert.equal(commands.length,1);
+    assert.equal(commands[0].payload.collect,true);
+    assert.equal(commands[0].payload.route.replyToId,approvedId);
+    assert.equal(commands[0].payload.route.to,"qqbot:group:"+groupId);
   });
 }
 
