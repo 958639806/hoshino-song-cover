@@ -15,6 +15,7 @@ registerHooks({resolve(s,c,next){
   if(s==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if(s==="./qq-completion.js")return shim(`export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;
     export const hasUnavailableQqVoiceTranscript=()=>false,readQqCoverUtterance=()=>undefined,followsQqCoverInput=()=>false;
+    export const rememberQqCoverReceipt=()=>{},qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
     export const registerQqCoverOrigins=(a,f)=>{a.received=f};
     export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}}
     export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value);

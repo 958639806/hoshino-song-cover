@@ -1,4 +1,5 @@
 """Find NetEase tracks for either cover worker and suggest close speech matches."""
+from difflib import SequenceMatcher
 import re
 import time
 import unicodedata
@@ -25,6 +26,36 @@ def mandarin_reading(text):
         from pypinyin import Style, lazy_pinyin
 
         return lazy_pinyin(text, style=Style.TONE3)
+
+
+def latin_words(text):
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    letters = "".join(char for char in decomposed if not unicodedata.combining(char))
+    if any(char.isalnum() and not (char.isascii() and char.isalpha()) for char in letters):
+        return []
+    return re.findall(r"[a-z]+", letters)
+
+
+def close_spoken_latin_title(words, label):
+    other = latin_words(label)
+    if min(len(words), len(other)) < 3 or words[0] != other[0] or words[-1] != other[-1]:
+        return False
+    if len(words) == len(other):
+        differences = [(a, b) for a, b in zip(words, other) if a != b]
+        if not differences:
+            return True
+        # Require a single short internal substitution and three stable words.
+        if len(words) < 4 or len(differences) != 1:
+            return False
+        left, right = differences[0]
+        return max(len(left), len(right)) <= 5 and sum(map(len, words)) - len(left) >= 8
+    # Speech recognition can merge two neighbors and change a consonant.
+    if abs(len(words) - len(other)) != 1:
+        return False
+    short, long = sorted(("".join(words), "".join(other)), key=len)
+    return (len(short) >= 10 and len(long) - len(short) <= 2
+            and short[:4] == long[:4] and short[-4:] == long[-4:]
+            and SequenceMatcher(None, short, long, autojunk=False).ratio() >= 0.85)
 
 
 def catalog_title(song):
@@ -104,6 +135,7 @@ def lookup_songs(_downloads, title, *, artist=None, spoken_candidates=False):
     suggestions = {}
     written = spoken_title_key(title) if spoken_candidates else ""
     reading = mandarin_reading(written)
+    latin = latin_words(title) if written else []
 
     # Stop once ambiguity is established. A partial search cannot establish uniqueness.
     deadline = time.monotonic() + 7
@@ -149,8 +181,13 @@ def lookup_songs(_downloads, title, *, artist=None, spoken_candidates=False):
                     matches[number] = match
                     continue
                 keys = [spoken_title_key(label) for label in labels]
-                rank = 0 if written in keys else 1
-                if rank == 1 and not (reading and any(mandarin_reading(key) == reading for key in keys)):
+                if written in keys:
+                    rank = 0
+                elif reading and any(mandarin_reading(key) == reading for key in keys):
+                    rank = 1
+                elif len(latin) >= 3 and any(close_spoken_latin_title(latin, label) for label in labels):
+                    rank = 2
+                else:
                     continue
                 if number not in suggestions or rank < suggestions[number][0]:
                     suggestions[number] = (rank, {**match, "spokenCandidate": True})

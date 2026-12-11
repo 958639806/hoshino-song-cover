@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
+  rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 import { coverPrompt, prepareCover, markCoverChoices, offerSpokenChoices, submitCoverOnce, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
 
@@ -354,7 +355,8 @@ function registerGroupHooks(api) {
     }
   });
   api.on("before_tool_call",(event,ctx) => {
-    if (!isCoverCall(event.toolName)) return;
+    const reply=qqCoverToolReply(event,ctx);
+    if (!isCoverCall(event.toolName)) return reply;
     const group = groupSession.test(ctx.sessionKey);
     if (!group && ctx.requester?.channel !== "qqbot" && ctx.channelId !== "qqbot") return;
     const id = event.toolCallId || ctx.toolCallId;
@@ -376,6 +378,7 @@ function registerGroupHooks(api) {
   api.on("after_tool_call",(event,ctx) => {
     if (isCoverCall(event.toolName)) groupState.calls.delete(event.toolCallId || ctx.toolCallId);
   });
+  api.on("reply_payload_sending",qqCoverPayloadReply);
 }
 
 export default definePluginEntry({
@@ -442,6 +445,7 @@ export default definePluginEntry({
               const prepared = await prepareCover(api,snapshot,args,"ordinary",
                 {signal,assertCurrent:()=>toolContext.assertInvocationCurrent?.()});
               if (prepared.kind !== "order") {
+                rememberQqCoverReceipt(route,prepared);
                 return {content:[{type:"text",text:prepared.text}],details:{state:prepared.kind}};
               }
               args = prepared.args;

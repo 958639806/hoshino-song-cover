@@ -120,8 +120,24 @@ function setup(t, complete, handleCommand) {
         agentAccountId:accountId, deliveryContext:{channel:"qqbot", accountId, to}}).execute(callId, args, signal);
     }
 
+    function replyContext(id) {
+      return {channelId:"qqbot",accountId,sessionKey,conversationId:to,runId:"intent-run-" + accountId + "-" + id,
+        requester:{channel:"qqbot",accountId,senderId,sourceMessageId:id,trigger:"user"}};
+    }
+
+    function payloadReply(plugin,id,payload,context={},event={}) {
+      const ctx=replyContext(id);
+      return hosts.get(plugin).hooks.reply_payload_sending(
+        {kind:"final",channel:"qqbot",sessionKey:ctx.sessionKey,runId:ctx.runId,payload,...event},{...ctx,...context});
+    }
+
+    function toolReply(plugin,id,params,context={}) {
+      return hosts.get(plugin).hooks.before_tool_call(
+        {toolName:"openclaw__message",toolCallId:"send-"+id,params},{...replyContext(id),...context});
+    }
+
     const schema = plugin => hosts.get(plugin).api.createTool({agentId:"main"}).parameters;
-    return {call, intentModel, receive, prompts, schema};
+    return {call, intentModel, receive, prompts, schema, payloadReply, toolReply};
   }
 
   return {commands, connect, requests};
@@ -1401,6 +1417,90 @@ test("a fixed NetEase link cannot turn a fallback rejection with an extra artist
   assert.equal(result.details.state,"unconfirmed_intent");
   assert.equal(backupCalls,1);
   assert.equal(commands.length,0);
+});
+
+test("a cancelled QQ draft replaces stale job claims only in its own plain reply", async t => {
+  const oldJobId="b".repeat(24);
+  const {commands,connect}=setup(t,()=>({text:'{"decision":"accept"}'}), operation=> {
+    if (operation==="status") return {state:"succeeded",jobId:oldJobId};
+  });
+  const draftText="帮我翻唱《流光纸船》，试听30秒。";
+  const cancellation="Please cancel the cover. やっぱり作らないでください。";
+  const incorrect=`《另一个歌名》的付费翻唱还在制作中，任务号 ${oldJobId}。`;
+  for (const plugin of [ordinary,paid]) {
+    const account=plugin.id+"-cancellation-reply";
+    const {call,receive,payloadReply,toolReply}=connect(account);
+    const previous=receive("查一下之前完成的付费翻唱。");
+    const oldJob=await call(previous,{action:"status",jobId:oldJobId});
+    assert.equal(oldJob.details.state,"succeeded");
+    assert.equal(oldJob.details.jobId,oldJobId);
+    const before=commands.length;
+    const draft=receive(draftText);
+    assert.equal((await call(draft,{song:"流光纸船",seconds:30},{plugin:ordinary})).details.state,"missing");
+    const input=receive(cancellation);
+    const result=await call(input,{action:"cancel"},{plugin});
+    assert.equal(result.details.state,"cancelled");
+    const receipt=result.content[0].text;
+    assert.equal(receipt,"这次待定点歌已取消。");
+    assert.equal(commands.length,before);
+    for (const kind of ["block","final"]) {
+      assert.deepEqual(payloadReply(plugin,input,{text:incorrect,replyToId:input},
+        {messageId:input,senderId:"a".repeat(32)},{kind}),
+        {payload:{text:receipt,replyToId:input}});
+    }
+    assert.equal(payloadReply(plugin,previous,{text:incorrect}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect},{accountId:"another"}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect},{conversationId:"qqbot:c2c:"+"b".repeat(32)}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect},{senderId:"b".repeat(32)}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect},{messageId:previous}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect,replyToId:previous}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect,isError:true}),undefined);
+    assert.equal(payloadReply(plugin,input,{text:incorrect,attachments:[{url:"old.mp3"}]}),undefined);
+
+    const params={action:"send",final:true,message:incorrect,replyTo:input};
+    assert.deepEqual(toolReply(plugin,input,params),{params:{...params,message:receipt}});
+    assert.equal(toolReply(plugin,input,{...params,target:"qqbot:c2c:"+"b".repeat(32)}),undefined);
+    assert.equal(toolReply(plugin,input,{...params,media:"old.mp3"}),undefined);
+    assert.equal(toolReply(plugin,input,{...params,replyTo:previous}),undefined);
+    assert.equal(toolReply(plugin,input,{...params,final:false}),undefined);
+    assert.equal(toolReply(plugin,input,params,{requester:{channel:"qqbot",accountId:account,
+      senderId:"a".repeat(32),sourceMessageId:previous}}),undefined);
+    assert.equal(commands.length,before);
+  }
+});
+
+test("a cancellation without a draft reports that fact and yields to a new status query", async t => {
+  const jobId="b".repeat(24);
+  const {commands,connect}=setup(t,()=>({text:'{"decision":"accept"}'}),operation=>
+    operation==="status"?{state:"succeeded",jobId}:undefined);
+  const {call,receive,payloadReply}=connect("intent-cancel-then-status");
+  const input=receive("取消待定点歌，并查询之前的任务。");
+  const cancelled=await call(input,{action:"cancel"},{plugin:ordinary});
+  assert.equal(cancelled.details.state,"cancelled");
+  assert.equal((await call(input,{action:"cancel"},{plugin:paid})).details.state,"duplicate");
+  assert.deepEqual(payloadReply(paid,input,{text:"旧任务正在排队。"}),
+    {payload:{text:"当前没有待定点歌。"}});
+  const status=await call(input,{action:"status",jobId});
+  assert.equal(status.details.state,"succeeded");
+  assert.equal(payloadReply(paid,input,{text:`任务 ${jobId} 已完成。`}),undefined);
+  assert.deepEqual(commands.map(({operation})=>operation),["status"]);
+});
+
+test("an unavailable intent reviewer replies with the current receipt instead of a stale job claim", async t => {
+  const {commands,connect}=setup(t,()=>{ throw new Error("reviewer unavailable"); });
+  const {call,receive,payloadReply,toolReply}=connect("intent-unavailable-reply");
+  for (const [plugin,mode,label] of [[ordinary,"ordinary","普通"],[paid,"paid","付费"]]) {
+    const input=receive(`用${label}版翻唱《${title}》，试听 45 秒。`);
+    const failure=await call(input,{mode,song:title,seconds:45},{plugin});
+    assert.equal(failure.details.state,"unverified_intent");
+    const receipt=failure.content[0].text;
+    assert.match(receipt,/暂时不可用.*没有入队/u);
+    const invented="旧任务正在制作，可能已经扣除 Fish 积分。";
+    assert.deepEqual(payloadReply(plugin,input,{text:invented}),{payload:{text:receipt}});
+    const params={action:"send",final:true,message:invented};
+    assert.deepEqual(toolReply(plugin,input,params),{params:{...params,message:receipt}});
+  }
+  assert.deepEqual(commands,[]);
 });
 
 test("a malformed negative or contradictory verdict cannot be overridden by a fallback", async t => {

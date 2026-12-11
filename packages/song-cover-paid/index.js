@@ -10,6 +10,7 @@ import { coverPrompt, prepareCover, submitCoverOnce, markCoverChoices, offerSpok
 import { intentModelSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
+  rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 
 const id = "hoshino-paid-song-cover";
@@ -116,6 +117,7 @@ function hooks(api) {
     }
   });
   api.on("before_tool_call",(event,ctx)=>{
+    const reply=qqCoverToolReply(event,ctx);
     const tool=event.toolName.replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__)/u, "");
     const run=ctx.runId || event.runId, call=event.toolCallId || ctx.toolCallId;
     const runKey=ctx.sessionKey && run && hash(ctx.sessionKey,run);
@@ -132,7 +134,7 @@ function hooks(api) {
         Date.now()-coverTurns.get(turn)<=120000) {
       store(finalReplies,runKey,{call,account:r.accountId,sender:r.senderId,source:r.sourceMessageId,sent:false,at:Date.now()});
     }
-    if (tool!==name && tool!=="hoshino_song_cover") return;
+    if (tool!==name && tool!=="hoshino_song_cover") return reply;
     if (turn) store(coverTurns,turn,Date.now());
     if (tool!==name) return;
     if (!fromUser || !call) return {block:true,blockReason:"此次付费翻唱工具调用缺少当前 QQ 用户消息的身份与来源。"};
@@ -177,7 +179,9 @@ function hooks(api) {
         payload.isError || (event.sessionKey && ctx.sessionKey && event.sessionKey!==ctx.sessionKey) ||
         (event.runId && ctx.runId && event.runId!==ctx.runId)) return;
     const sent=finalReplies.get(hash(session,run));
-    if (!sent?.sent || sent.account!==ctx.accountId || Date.now()-sent.at>120000) return;
+    if (!sent?.sent || sent.account!==ctx.accountId || Date.now()-sent.at>120000) {
+      return qqCoverPayloadReply(event,ctx);
+    }
     const plain=Object.entries(payload).every(([k,v])=>v==null || k==="text" ||
       (k==="replyToId" && v===sent.source) ||
       (["replyToCurrent","replyToTag"].includes(k) && typeof v==="boolean") ||
@@ -360,7 +364,10 @@ function createPaidCoverTool(api, toolContext) {
     if (!["order","new","replace","confirm","cancel"].includes(action) || args.jobId!==undefined ||
         Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k))) throw new Error("付费翻唱参数无效。");
     const prepared=await prepareCover(api,snapshot,args,"paid",{signal,assertCurrent:checkCurrent,allowPaid:()=>payer(api,r)});
-    if (prepared.kind!=="order") return textResult(prepared.kind,prepared.text);
+    if (prepared.kind!=="order") {
+      rememberQqCoverReceipt(route,prepared);
+      return textResult(prepared.kind,prepared.text);
+    }
     if (!payer(api,r)) return textResult("denied","此 QQ 账号没有使用付费翻唱额度的授权。");
     if (prepared.lookupOnly) {
       const {song:title,artist}=prepared.args;

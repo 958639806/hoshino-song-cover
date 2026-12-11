@@ -83,6 +83,7 @@ const bridge=process[Symbol.for("openclaw.hoshino-song-cover.qq-source-turns.v2"
   admissions:new Map(), runs:new Map(), assets:new Map(),
 };
 const directRuns=process[Symbol.for("openclaw.hoshino-song-cover.qq-direct-runs.v1")] ??= new Map();
+const coverReceipts=process[Symbol.for("openclaw.hoshino-song-cover.qq-reply-receipts.v1")] ??= new Map();
 const directRunKey=(account,sender,runId)=>JSON.stringify([account,sender.toLowerCase(),runId]);
 function remember(map,key,value) {
   map.delete(key);
@@ -330,6 +331,76 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
   const {accountId, sessionKey, to, replyToId, receivedAt} = origin;
   return Object.freeze({accountId, sessionKey, to, replyToId, receivedAt,
     senderId:r.senderId, runId:snapshot.runId, sourceMessageId:r.sourceMessageId});
+}
+
+export function rememberQqCoverReceipt(route, result) {
+  if (["cancelled","unverified_intent"].includes(result.kind) && validRoute(route) &&
+      isId(route.runId) && isId(route.sourceMessageId)) {
+    remember(coverReceipts,keyFor(route.accountId,route.runId),
+      {route,kind:result.kind,text:result.text,at:Date.now()});
+  }
+}
+
+function currentCoverReceipt(accountId, sessionKey, runId) {
+  if (!isId(accountId) || !isId(sessionKey) || !isId(runId)) return;
+  const key=keyFor(accountId,runId);
+  const reply=coverReceipts.get(key);
+  if (!reply) return;
+  if (Date.now()-reply.at>2*minute) {
+    coverReceipts.delete(key);
+    return;
+  }
+  const {route}=reply;
+  const origin=verifiedOrigin(keyFor(accountId,route.replyToId));
+  if (origin && sameSession(sessionKey,origin) && origin.to===route.to &&
+      sameId(origin.senderId,route.senderId)) return reply;
+}
+
+export function qqCoverToolReply(event,ctx) {
+  const tool=event.toolName.replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__)/u,"");
+  const coverTool=["hoshino_song_cover","hoshino_paid_song_cover"].includes(tool);
+  const args=event.params;
+  if (!coverTool && (tool!=="message" || args?.action!=="send" || args.final!==true)) return;
+  const runId=ctx.runId || event.runId;
+  const reply=currentCoverReceipt(ctx.requester?.accountId,ctx.sessionKey,runId);
+  if (!reply) return;
+  const r=resolveQqCoverRequester(ctx,runId), {route,text}=reply;
+  if (!r || !sameId(r.senderId,route.senderId) || r.sourceMessageId!==route.sourceMessageId) return;
+  if (coverTool) {
+    if (reply.kind!=="cancelled" || args?.action!=="cancel") coverReceipts.delete(keyFor(route.accountId,runId));
+    return;
+  }
+  // The message tool is a separate outbound lane. Only rewrite plain text
+  // explicitly intended as a final reply in this same QQ conversation.
+  if (typeof args.message!=="string" || !args.message.trim() || args.dryRun===true ||
+      (args.channel!=null && args.channel!=="qqbot") ||
+      (args.accountId!=null && args.accountId!==route.accountId) ||
+      [args.target,args.to].some(target=>target!=null && !sameTarget(target,route.to)) ||
+      (args.replyTo!=null && args.replyTo!==route.replyToId) ||
+      Object.keys(args).some(key=>!["action","channel","accountId","target","to","message","replyTo","final","dryRun","silent","bestEffort"].includes(key))) return;
+  return {params:{...args,message:text}};
+}
+
+export function qqCoverPayloadReply(event,ctx) {
+  const {kind,payload}=event;
+  if (!["block","final"].includes(kind) || (event.channel || ctx.channelId)!=="qqbot" ||
+      (ctx.channelId && ctx.channelId!=="qqbot") ||
+      (event.sessionKey && ctx.sessionKey && event.sessionKey!==ctx.sessionKey) ||
+      (event.runId && ctx.runId && event.runId!==ctx.runId) ||
+      typeof payload?.text!=="string" || !payload.text.trim()) return;
+  const reply=currentCoverReceipt(ctx.accountId,event.sessionKey || ctx.sessionKey,event.runId || ctx.runId);
+  if (!reply) return;
+  const {route}=reply;
+  if ((ctx.conversationId && !sameTarget(ctx.conversationId,route.to)) ||
+      (ctx.senderId && !sameId(ctx.senderId,route.senderId)) ||
+      (ctx.messageId && ctx.messageId!==route.replyToId && ctx.messageId!==route.sourceMessageId)) return;
+  const plain=Object.entries(payload).every(([key,value])=>value==null || key==="text" ||
+    (key==="replyToId" && value===route.replyToId) ||
+    (["replyToCurrent","replyToTag"].includes(key) && typeof value==="boolean") ||
+    (["isError","isReasoning","isCommentary","audioAsVoice","videoAsNote"].includes(key) && value===false) ||
+    (["mediaUrls","attachments"].includes(key) && Array.isArray(value) && !value.length) ||
+    (key==="channelData" && typeof value==="object" && !Object.keys(value).length));
+  if (plain) return {payload:{...payload,text:reply.text}};
 }
 
 async function checkArtifact(artifact) {

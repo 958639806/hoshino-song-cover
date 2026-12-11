@@ -154,6 +154,34 @@ class PublicWorker(unittest.TestCase):
         self.assertEqual([item["id"] for item in matches], ["11002"])
         self.assertNotIn("spokenCandidate", matches[0])
 
+    def test_netease_spoken_latin_title_can_suggest_a_track_without_selecting_it(self):
+        rows = [
+            {"id": 12001, "name": "La Vie en Rose", "artists": [{"name": "Lady Gaga"}]},
+            {"id": 12002, "name": "La Vie en Rose", "artists": [{"name": "Édith Piaf"}]},
+            {"id": 12003, "name": "La mort en rose", "artists": [{"name": "Lady Gaga"}]},
+            {"id": 12004, "name": "La vie dans Romance", "artists": [{"name": "Lady Gaga"}]},
+        ]
+        result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
+        reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+        for query in ("La Vident Rose", "La vie dans rose"):
+            with self.subTest(query=query), patch.object(song_catalog.requests, "get", return_value=reply) as get:
+                self.assertEqual(song_catalog.lookup_songs(Path("."), query, artist="Lady Gaga"), [])
+                with self.assertRaises(song_catalog.SongChoicesRequired) as exc:
+                    song_catalog.choose_song(Path("."), query, "Lady Gaga", spoken_candidates=True)
+                self.assertEqual(exc.exception.song_ids, ["12001"])
+                self.assertTrue(exc.exception.spoken_candidates)
+                self.assertEqual(get.call_count, 2)
+
+    def test_netease_spoken_latin_suggestions_skip_short_and_unrelated_titles(self):
+        for query, title in (("Dans un coin", "Dans un soin"), ("La Vident Rose", "La Vie en Roses"),
+                             ("Love me 2", "Love me too"), ("Yoru no kami hikouki", "夜の紙飛行機")):
+            with self.subTest(query=query, title=title):
+                rows = [{"id": 12001, "name": title}]
+                result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
+                reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+                with patch.object(song_catalog.requests, "get", return_value=reply):
+                    self.assertEqual(song_catalog.lookup_songs(Path("."), query, spoken_candidates=True), [])
+
     def test_netease_kana_variants_are_ranked_and_capped_for_spoken_titles(self):
         rows = [{"id": index, "name": "カゼ ノ ウタ"} for index in range(11001, 11007)]
         result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
