@@ -361,7 +361,8 @@ function createPaidCoverTool(api, toolContext) {
       submit:payload => command(api,"submit",payload),
       async plan() {
         const {song, artist, ...options} = prepared.args;
-        const order = {...options,song};
+        const recording = prepared.recording;
+        const order = {...options,song:recording?.id ?? song};
         let selected;
         if (!/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(song)) {
           const found = await command(api,"lookup-song",{title:song,...(artist ? {artist} : {}),
@@ -373,12 +374,10 @@ function createPaidCoverTool(api, toolContext) {
         }
         if (prepared.needsPaidVoiceConfirmation) {
           checkCurrent();
-          const recording = prepared.recording;
           const label = selected?.label || (recording ?
             [`《${recording.title}》`, recording.artists[0], recording.album].filter(Boolean).join(" · ") :
             song);
-          return {reply:markPaidVoiceConfirmation(snapshot,prepared,
-            recording ? {...order,song:recording.id} : order,label,selected?.title || recording?.title || song)};
+          return {reply:markPaidVoiceConfirmation(snapshot,prepared,order,label,selected?.title || recording?.title || song)};
         }
         return {payload:{...order,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route}};
       },

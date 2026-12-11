@@ -463,7 +463,7 @@ export default definePluginEntry({
                 signal,
                 submit:payload => jobCommand(api, "submit", payload),
                 async plan() {
-                  let order = args;
+                  let order = prepared.recording ? {...args, song:prepared.recording.id} : args;
                   let selected;
                   const song = args.song.trim();
                   if (!/^(?:[a-z][\w+.-]*:\/\/|[a-z]:[/\\]|[/\\]|\p{Nd}+$)/iu.test(song)) {

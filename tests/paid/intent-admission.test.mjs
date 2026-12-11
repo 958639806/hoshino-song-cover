@@ -269,6 +269,58 @@ test("a draft supplies the song and range across turns while the later QQ messag
   assert.equal(commands.at(-1).payload.seconds, 45);
 });
 
+for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
+  test(`${mode} can correct an omitted explicit setting on the same QQ message`, async t => {
+    const utterance = "Haz una versión " + (mode === "paid" ? "de pago" : "normal") +
+      " de «" + title + "» con la voz «Luna Suave».";
+    const {commands, connect} = setup(t, request => {
+      const input = JSON.parse(request.messages[0].content);
+      assert.equal(input.utterance.text, utterance);
+      assert.match(request.systemPrompt, /every explicit rendering requirement/u);
+      return {text:JSON.stringify({decision:input.proposal.voice === "Luna Suave" ? "accept" : "reject"})};
+    });
+    const {call, receive} = connect("required-option-correction-" + mode);
+    const id = receive(utterance);
+    const proposal = {mode, song:title};
+    assert.equal((await call(id, proposal, {plugin})).details.state, "unconfirmed_intent");
+    assert.deepEqual(commands, []);
+    const corrected = {...proposal, voice:"Luna Suave"};
+    assert.equal((await call(id, corrected, {plugin})).details.state, mode === "paid" ? "accepted" : "queued");
+    assert.equal((await call(id, corrected, {plugin})).details.state, "duplicate");
+    const [submission] = commands.filter(({operation}) => operation === "submit");
+    if (mode === "paid") assert.equal(submission.payload.voice, "Luna Suave");
+    else assert.ok(submission.payload.argv.includes("--voice=Luna Suave"));
+    assert.equal(commands.filter(({operation}) => operation === "submit").length, 1);
+  });
+}
+
+test("a typed range change keeps displayed candidates and uses the corrected start at submit", async t => {
+  const first = {id:"3442281398", title:"雨爱", label:"《雨爱》"};
+  const second = {id:"3442281400", title:"雨爱", label:"《雨爱》 · 深夜特别版"};
+  const change = "最初の45秒だけにしてください。";
+  const {commands, connect} = setup(t, request => {
+    const {utterance, proposal} = JSON.parse(request.messages[0].content);
+    if (utterance.text === change) {
+      assert.match(request.systemPrompt, /first N seconds requires proposal\.start=0/u);
+      assert.match(request.systemPrompt, /displayed NetEase candidates but the proposal chooses none/u);
+      return {text:JSON.stringify({decision:proposal.start === 0 && proposal.seconds === 45 ? "accept" : "reject"})};
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => operation === "lookup-song" ? {matches:[first, second]} : undefined);
+  const {call, receive} = connect("ordinary-typed-candidates-range-edit");
+  const request = receive("普通版翻唱《雨爱》，从十五秒开始试听四十五秒。");
+  assert.equal((await call(request,{mode:"ordinary",song:"雨爱",start:15,seconds:45},{plugin:ordinary})).details.state, "needs_song");
+  const update = receive(change);
+  assert.equal((await call(update,{start:0,seconds:45},{plugin:ordinary})).details.state, "needs_song");
+  const choice = receive("La segunda, por favor.");
+  assert.equal((await call(choice,{choice:2},{plugin:ordinary})).details.state, "queued");
+  assert.equal((await call(choice,{choice:2},{plugin:ordinary})).details.state, "duplicate");
+  const submissions = commands.filter(({operation}) => operation === "submit");
+  assert.equal(submissions.length, 1);
+  assert.ok([`--song=${second.id}`, "--start=0", "--seconds=45"].every(argument =>
+    submissions[0].payload.argv.includes(argument)));
+});
+
 test("a rejection leaves the existing draft available, and the paid tool checks payer authority first", async t => {
   let decision = "accept";
   const {commands, connect, requests} = setup(t, request => {
@@ -800,7 +852,31 @@ test("a QQ requester can give a song ID in Unicode digits or in an exact NetEase
     assert.equal((await call(receive(text), {...paidPreview, song:proposal})).details.state, "accepted");
   }
   assert.equal(requests.length, 4);
-  assert.deepEqual(commands.map(({payload}) => payload.song), [songId, songId, songId, link]);
+  assert.deepEqual(commands.map(({payload}) => payload.song), [songId, songId, songId, songId]);
+});
+
+test("both engines submit the recording already verified from a NetEase short link", async t => {
+  const link = "https://163cn.tv/test-song";
+  const songId = "3442281398";
+  const {commands, connect} = setup(t, request => {
+    const {proposal, recording} = JSON.parse(request.messages[0].content);
+    assert.equal(proposal.song, link);
+    assert.equal(recording.id, songId);
+    assert.equal(recording.title, "雨爱");
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-pinned-short-link");
+  const ordinaryResult = await call(receive(`普通版试听45秒，网易云歌曲 ${link}`),
+    {mode:"ordinary", song:link, seconds:45}, {plugin:ordinary});
+  assert.equal(ordinaryResult.details.state, "queued");
+  const paidResult = await call(receive(`付费版试听45秒，网易云歌曲 ${link}`),
+    {mode:"paid", song:link, seconds:45});
+  assert.equal(paidResult.details.state, "accepted");
+  const submissions = commands.filter(command => command.operation === "submit");
+  assert.equal(submissions.length, 2);
+  assert.ok(submissions[0].payload.argv.includes(`--song=${songId}`));
+  assert.ok(submissions[0].payload.argv.every(argument => !argument.includes(link)));
+  assert.equal(submissions[1].payload.song, songId);
 });
 
 test("a verified draft can carry a confirmed ID forward, while two voice transcripts must agree on new IDs", async t => {
@@ -1800,7 +1876,7 @@ test("an explicit NetEase share link still identifies the song without a search 
   const result = await call(receive(`用付费版翻唱 ${link}，试听四十五秒。`), {mode:"paid",song:link,seconds:45});
   assert.equal(result.details.state,"accepted");
   assert.deepEqual(commands.map(item => item.operation), ["submit"]);
-  assert.equal(commands[0].payload.song, link);
+  assert.equal(commands[0].payload.song, "3442281398");
 });
 
 test("multilingual punctuation ends a NetEase link without consuming its query or fragment", async t => {
@@ -1825,11 +1901,11 @@ test("multilingual punctuation ends a NetEase link without consuming its query o
   assert.equal(marked.details.state,"accepted");
   const submitted = commands.filter(({operation}) => operation === "submit");
   assert.equal(submitted.length, 4);
-  assert.ok(submitted[0].payload.argv.includes("--song=" + direct));
-  assert.ok(submitted[1].payload.argv.includes("--song=" + direct));
+  assert.ok(submitted[0].payload.argv.includes("--song=1911300549"));
+  assert.ok(submitted[1].payload.argv.includes("--song=1911300549"));
   assert.ok(submitted[1].payload.argv.includes("--full"));
-  assert.equal(submitted[2].payload.song, short);
-  assert.equal(submitted[3].payload.song, short);
+  assert.equal(submitted[2].payload.song, "3442281398");
+  assert.equal(submitted[3].payload.song, "3442281398");
   assert.equal(requests.length, 4);
 });
 
@@ -1849,7 +1925,7 @@ test("a fixed NetEase link retries a fallback approval that adds an artist", asy
   assert.equal(result.details.state,"accepted");
   assert.equal(backupCalls,2);
   assert.deepEqual(commands.map(item => item.operation),["submit"]);
-  assert.equal(commands[0].payload.song,link);
+  assert.equal(commands[0].payload.song,"3442281398");
 });
 
 test("a fixed NetEase link cannot turn a fallback rejection with an extra artist into an order", async t => {
