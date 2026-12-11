@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { readQqCoverUtterance } from "./qq-completion.js";
 
 const pluginIds = ["hoshino-song-cover", "hoshino-paid-song-cover"];
@@ -86,6 +87,26 @@ function parseReviewDecision(raw) {
   const members = [...body.matchAll(reviewMembers)].map(([member]) => member.split('"', 2)[1]);
   if (!members.includes("decision") || new Set(members).size !== members.length) return undefined;
   try { return JSON.parse(body); } catch { return undefined; }
+}
+
+function hasNegativeOrRepeatedDecision(raw) {
+  const verdicts = [...raw.matchAll(/(?:^|[,{])\s*"decision"\s*:\s*"(accept|reject|song_conflict)"/gu)];
+  return verdicts.length > 1 || verdicts.some(match => match[1] !== "accept");
+}
+
+async function completeReview(llm, request) {
+  const {signal} = request;
+  signal.throwIfAborted();
+  let listener;
+  const aborted = new Promise((_, reject) => {
+    listener = addAbortListener(signal, () => reject(signal.reason));
+  });
+  try {
+    // Forward the abort and stop waiting even if a provider ignores it.
+    return await Promise.race([llm.complete(request), aborted]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
 }
 
 function modelFor(api, key) {
@@ -360,7 +381,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       !canAddArtist && !rangeFields.length && "Return only the decision field.",
     ].filter(Boolean).join("\n");
     try {
-      const result = await api.runtime.llm.complete({
+      const result = await completeReview(api.runtime.llm, {
         model: currentModel,
         systemPrompt: retryFormat ? prompt +
           "\nReturn one plain JSON object with the final decision. Do not include explanations or formatting." : prompt,
@@ -374,15 +395,15 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       const raw = typeof result?.text === "string" ? result.text.trim() : "";
       if (attemptSignal.aborted || (result?.stopReason && result.stopReason !== "stop")) {
         api.logger?.warn?.(`QQ cover intent review was incomplete (${role}, ${result?.stopReason ?? "unknown"}, ${raw.length}).`);
-        return "unavailable";
+        // A truncated rejection still vetoes the order. A truncated approval cannot authorize one.
+        return hasNegativeOrRepeatedDecision(raw) ? "invalid_verdict" : "unavailable";
       }
       const parsed = parseReviewDecision(raw);
       if (!parsed || (parsed.decision === "song_conflict" && !recording)) {
         api.logger?.warn?.(`QQ cover intent review returned an invalid decision (${role}, ${raw.length}).`);
         // A malformed verdict containing a negative decision is not a provider outage.
         // Never ask another model to turn it into an approval.
-        const verdicts = [...raw.matchAll(/(?:^|[,{])\s*"decision"\s*:\s*"(accept|reject|song_conflict)"/gu)];
-        if (verdicts.length > 1 || verdicts.some(match => match[1] !== "accept")) return "invalid_verdict";
+        if (hasNegativeOrRepeatedDecision(raw)) return "invalid_verdict";
         return parsed ? "unavailable" : "invalid_format";
       }
       if (parsed.decision !== "accept") return parsed.decision;

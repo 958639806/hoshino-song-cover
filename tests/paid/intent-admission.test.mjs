@@ -344,8 +344,8 @@ test("an older or cancelled review cannot submit after the model responds", {tim
   const rejected = assert.rejects(cancelled, {name:"AbortError"});
   await cancelledStarted.promise;
   abort.abort();
-  cancelledFinish.resolve(accept);
   await rejected;
+  cancelledFinish.resolve(accept);
 
   const submissions = commands.filter(({operation}) => operation === "submit");
   assert.equal(submissions.length, 1);
@@ -1719,6 +1719,57 @@ test("a malformed negative or contradictory verdict cannot be overridden by a fa
   }
   assert.equal(requests.length,3);
   assert.equal(commands.length,0);
+});
+
+test("an interrupted negative verdict cannot authorize an order through the fallback", async t => {
+  const fallback = "review-provider/backup";
+  const refusal = "有料カバーは作らないでください。";
+  const spoken = `Haz un cover normal de «${title}».`;
+  const alternate = `Haz un cover normal de «${title}». Espera, no lo hagas.`;
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance} = JSON.parse(request.messages[0].content);
+    if (request.model === fallback) return {text:'{"decision":"accept"}'};
+    if (utterance.text === refusal) return {text:'{"decision":"reject"}',stopReason:"length"};
+    if (utterance.text === alternate) return {text:'{"decision":"reject","extra":',stopReason:"length"};
+    return {text:'{"decision":"accept"}',stopReason:"stop"};
+  });
+  const {call,intentModel,receive} = connect("intent-interrupted-negative",{intentFallbackModel:fallback});
+  const paidResult = await call(receive(refusal),paidPreview);
+  const ordinaryResult = await call(receive(spoken,{kind:"voice",text:spoken,source:"asr",alternateText:alternate}),
+    {mode:"ordinary",song:title,seconds:45},{plugin:ordinary});
+  assert.equal(paidResult.details.state,"unverified_intent");
+  assert.equal(ordinaryResult.details.state,"unverified_intent");
+  assert.deepEqual(requests.map(({model}) => model),[intentModel,intentModel,intentModel]);
+  assert.deepEqual(commands,[]);
+});
+
+test("an interrupted positive verdict needs a complete decision from the fallback", async t => {
+  const fallback = "review-provider/backup";
+  const {commands,connect,requests} = setup(t, request => ({
+    text:'{"decision":"accept"}',stopReason:request.model === fallback ? "stop" : "length",
+  }));
+  const {call,intentModel,receive} = connect("intent-interrupted-positive",{intentFallbackModel:fallback});
+  const result = await call(receive(`有料で「${title}」を45秒カバーしてください。`),paidPreview);
+  assert.equal(result.details.state,"accepted");
+  assert.deepEqual(requests.map(({model}) => model),[intentModel,fallback]);
+  assert.equal(commands.filter(({operation}) => operation === "submit").length,1);
+});
+
+test("a stalled primary releases the deadline to the fallback and ignores its late result", {timeout:12_000}, async t => {
+  const primary = Promise.withResolvers();
+  const fallback = "review-provider/backup";
+  const {commands,connect,requests} = setup(t, request =>
+    request.model === fallback ? {text:'{"decision":"accept"}',stopReason:"stop"} : primary.promise);
+  const {call,intentModel,receive} = connect("intent-stalled-primary",{intentFallbackModel:fallback});
+  const keepAlive = setTimeout(() => {}, 12_000);
+  t.after(() => clearTimeout(keepAlive));
+  const result = await call(receive(`有料で「${title}」を45秒カバーしてください。`),paidPreview);
+  assert.equal(result.details.state,"accepted");
+  assert.deepEqual(requests.map(({model}) => model),[intentModel,fallback]);
+  assert.equal(requests[0].signal.aborted,true);
+  primary.resolve({text:'{"decision":"reject"}',stopReason:"stop"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.filter(({operation}) => operation === "submit").length,1);
 });
 
 const track = {id:"11001", title:"Кукушка", label:"《Кукушка》"};
