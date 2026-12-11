@@ -1,6 +1,6 @@
 {
   "name": "openclaw-plugin-hoshino-song-cover",
-  "version": "1.1.25",
+  "version": "1.1.26",
   "description": "Render Hoshino song covers with original-vocal dynamics and automatic accompaniment balance.",
   "private": true,
   "type": "module",

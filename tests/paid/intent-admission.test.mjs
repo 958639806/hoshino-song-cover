@@ -2612,14 +2612,18 @@ test("plain Han text joined to an app song link remains in the independently rev
   const heading = "分享カンザキイオリ的单曲《命に嫌われている (被生命所厌恶)》: ";
   const attribution = " (来自@网易云音乐)";
   const shortRequest = short + "翻唱下";
+  const mixedRequest = short + "翻唱哈OK？";
   const fullwidthRequest = heading + wideDirect + "给我反潮一下" + attribution;
   const shortRefusal = heading + short + "不要翻唱" + attribution;
   const longRefusal = direct + "先不翻唱";
+  const mixedRefusal = direct + "先别翻唱OK？";
   const rows = [
     [shortRequest, short, {song:short}, "queued"],
+    [mixedRequest, short, {song:short}, "queued"],
     [fullwidthRequest, direct, {}, "queued"],
     [shortRefusal, short, {song:shortRefusal}, "unconfirmed_intent"],
     [longRefusal, direct, {song:direct}, "unconfirmed_intent"],
+    [mixedRefusal, direct, {song:direct}, "unconfirmed_intent"],
   ];
   const {commands, connect, requests} = setup(t, request => {
     const {proposal, recording, referenceProven, utterance, requestText} = JSON.parse(request.messages[0].content);
@@ -2637,7 +2641,7 @@ test("plain Han text joined to an app song link remains in the independently rev
     assert.equal((await call(receive(message), fields, {plugin:ordinary})).details.state, state);
   }
   assert.equal(requests.length, rows.length);
-  assert.equal(commands.filter(({operation}) => operation === "submit").length, 2);
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 3);
 });
 
 test("joined Han text does not relax NetEase URL trust or rewrite ambiguous URLs", async t => {
@@ -2649,6 +2653,8 @@ test("joined Han text does not relax NetEase URL trust or rewrite ambiguous URLs
   const malformed = "https://music.163.com/#/song?id=abc翻唱";
   const encoded = short + "%E5%94%B1";
   assert.equal(normalizeNeteaseSongReference(encoded), encoded);
+  const joinedEncodedPath = short + "翻唱OK%2Fother";
+  assert.equal(normalizeNeteaseSongReference(joinedEncodedPath), joinedEncodedPath);
   assert.equal(normalizeNeteaseSongReference(longAppLink), longAppLink);
   assert.equal(normalizeNeteaseSongReference(longAppLink + "翻唱"), longAppLink + "翻唱");
   assert.equal(normalizeNeteaseSongReference(short + "?id=abc翻唱"), short + "?id=abc翻唱");
@@ -2657,7 +2663,7 @@ test("joined Han text does not relax NetEase URL trust or rewrite ambiguous URLs
     assert.equal(normalizeNeteaseSongReference(song), song);
   }
   const multiple = "分享某人的单曲《某首歌》: " + short + "翻唱 " + direct + " (来自@网易云音乐)";
-  const gluedMultiple = short + "翻唱" + foreign;
+  const gluedMultiple = short + "翻唱OK" + foreign;
   for (const song of [multiple, gluedMultiple]) {
     assert.equal(singleNeteaseSongLink(song), undefined);
     assert.equal(normalizeNeteaseSongReference(song), song);
