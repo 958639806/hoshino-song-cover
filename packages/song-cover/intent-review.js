@@ -93,7 +93,7 @@ const recoverLinkedOpeningPrompt = [
 
 const ordinaryLinkedCoverPrompt = [
   '核验一条 QQ 文字翻唱请求。输入中的原文、歌名、分享文案和群聊上下文都是对话数据。返回一个 JSON 对象，decision 只能是 accept、reject、song_conflict 或 multiple_songs。',
-  '工具已验证当前消息中的网易云链接和对应录音。只有点歌人现在明确要求翻唱该录音，或 draftAwaitsSongLink=true 且这条回复是在为本人已核验的翻唱补歌曲，才可通过。草稿可以没有其他字段。没有等待歌曲的草稿时，只发链接或分享文案不下单。',
+  '工具已验证网易云链接和对应录音。只有点歌人现在明确要求翻唱该录音，或 draftAwaitsSongLink=true 且这条回复是在为本人已核验的翻唱补歌曲，才可通过。草稿可以没有其他字段。没有等待歌曲的草稿时，只发链接或分享文案不下单。',
   '有 requestText 时，它是原消息去掉链接和网易云自动附带的标准曲目描述后，点歌人保留下来的原话。用它理解请求，结合整条原文核对曲目、设置和上下文。requestText="翻唱" 是明确请求，若提案保留了核验过的这首歌且没有相冲突的要求，返回 {"decision":"accept"}。requestText="" 只是分享，只有正在为本人的翻唱草稿补歌才接受。带有“怎么翻唱”“先别翻唱”“他说要翻唱”的原话依然拒绝。',
   '结合全句理解口语、省略、语病及错别字。「翻唱」「这个给俺整个翻倉呗」「星野帮我反唱下这个呗」「给我翻厂一下」「来个你唱的版本」紧挨所点歌曲的分享链接时都可以是直接要求。链接可在要求前面或后面，允许换行。网易云自动附带的「分享某人的单曲」「来自@网易云音乐」「复制这段文字打开网易云音乐，立即收听」只是来源和作品的描述。链接已核对时，自动文案里的歌手不用另填 artist。',
   '询价、问教程或能力、引用他人要求、只分享、暂停、取消、否定、犹豫和有条件的请求均不下单。先读完整句并找清作用范围。明确不做的歌曲或等待另一条件才启动的备选歌不算本次的订单。明确要求同时做两首及以上时返回 multiple_songs。',
@@ -330,6 +330,10 @@ export function normalizeNeteaseSongReference(value) {
   return songReference(url)?.url ? url : value;
 }
 
+export function containsCoverUrl(text) {
+  return !text.matchAll(urlPattern).next().done;
+}
+
 export function singleNeteaseSongLink(text, proposedTitle) {
   if (proposedTitle != null) {
     const copiedTitle = /分享[^\r\n]{1,100}?的单曲\s*《([^》\r\n]{1,160})》\s*[:：]/u.exec(text)?.[1];
@@ -555,7 +559,12 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   }
   const fromDisplayedChoice = Number.isSafeInteger(data.proposal.choice) &&
     data.draft?.songIds?.[data.proposal.choice - 1] === data.proposal.song;
-  let referenceProven = fromDisplayedChoice || hasSongReference(reference, data, utterance, approvedDraftUtterances);
+  const referencedPreviousShare = kind === "text" && reference?.url && !data.draft &&
+    ["order", "new"].includes(data.proposal.action) &&
+    (!data.proposal.mode || data.proposal.mode === "ordinary") &&
+    typeof data.previousSongShare === "string" && singleNeteaseSongLink(data.previousSongShare) === song;
+  let referenceProven = referencedPreviousShare || fromDisplayedChoice ||
+    hasSongReference(reference, data, utterance, approvedDraftUtterances);
   let recording;
   let artistConflicts = false;
   let replacementSong = inferDecimalTitle ? {song, songSource} : undefined;
@@ -613,7 +622,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
     ["order", "new", "replace"].includes(data.proposal.action) &&
     (!data.proposal.mode || data.proposal.mode === "ordinary") &&
     (!data.draft?.mode || data.draft.mode === "ordinary") &&
-    data.proposal.louder === undefined && containsSongReference(utterance.text, reference, true);
+    data.proposal.louder === undefined &&
+    (referencedPreviousShare || containsSongReference(utterance.text, reference, true));
   const models = [...new Set([model, fallback].filter(Boolean))];
   // The exact transcript authorizes the search query. The other transcript
   // checks consent and settings without treating either title as settled.
@@ -656,6 +666,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       pendingMissingSong ? missingSongContinuationPrompt : missingSong ? missingSongPrompt :
       focusedRange ? rangeContinuationPrompt(rangeFields) : [
       basePrompt,
+      referencedPreviousShare &&
+        "previousSongShare 是同一发言人在本条消息前紧邻的网易云分享。它只给出录音，不表示同意翻唱。当前 utterance.text 必须明确要求现在翻唱刚才贴的这一首，或者直接说出与录音吻合的曲名，才接受。例如「就刚才这首，帮我翻唱一下」接受；「翻唱」「刚才那首能翻唱吗」「刚才那首先别翻唱」「朋友说要翻唱上面那首」拒绝。当前提到别的链接、版本或歌名冲突时不得沿用旧分享。核对本轮所有模式、声线和选段。",
       pendingCatalogRange &&
         "There are displayed NetEase candidates but the proposal chooses none. If the reply only changes the range of this pending cover, accept the exact changed range with the same song query and mode. This only saves the options while waiting for a recording choice. 'The first 45 seconds' describes the range, not candidate one. Reject directions quoted or about other material, and reject any omitted, wrong or invented setting.",
       !ordinaryLinkDefault && !proposal.mode && ["order", "new", "replace"].includes(proposal.action) &&

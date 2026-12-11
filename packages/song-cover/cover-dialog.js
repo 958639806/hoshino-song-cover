@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript, previousQqCoverText,
   newerQqCoverInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
-import { isDecimalSong, normalizeNeteaseSongReference, numericSongId, reviewCoverIntent, singleNeteaseSongLink,
+import { containsCoverUrl, isDecimalSong, normalizeNeteaseSongReference, numericSongId, reviewCoverIntent, singleNeteaseSongLink,
   reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -27,6 +27,7 @@ const guidance = [
   "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清，请对方发网易云歌曲链接，或用文字补充歌名和翻唱要求。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
   "理解中文口语、省略、语病和明显错字。结合整条 QQ 原文（包括换行后的分享）判断『翻唱』『帮整一下这个你唱的』『反唱下呗』是否在要求机器人制作。『分享某人的单曲』『来自网易云音乐』是链接附带文字。询问如何翻唱、说先别翻唱、引用点歌示例、单纯发链接都不算点歌。明确选普通用 hoshino_song_cover(mode=\"ordinary\")，即使没说歌也先记录模式。明确选付费用 hoshino_paid_song_cover(mode=\"paid\")。没选模式时调用 hoshino_song_cover 并省略 mode，有网易云歌曲链接会默认普通。仅在整条消息都没有歌和选项时才空参数调用，等工具回执再问歌名或链接。第一行是『翻唱』、后面贴链接时仍要传 song。上一轮明确要翻唱，下一条贴这首链接时传 song，等工具回执。只有点歌人明确同意这次付费才可用付费版。",
   "点歌状态必须以工具回执为准。机器人上一条在问翻唱模式时，即使本轮只回『普通版』或其他语种的模式选项，也须在回话之前用对应的翻唱工具提交该选项；歌名还没给依然要调用。机器人上一条在问歌名时，本轮仅给歌名或链接也须先调用工具。直接写『记下了』没有保存任何选项。",
+  "对方先分享网易云歌曲，紧接着明确请求翻唱自己刚贴的那首时，普通翻唱工具的 song 填上一条原样链接。只在本轮确实指向刚分享的歌曲时这样做；仅问『刚才那首能翻唱吗』、引用、否定或缺少可辨认歌曲时不要借旧链接下单。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
   "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。用户指定其他平台的链接或上传音频作为要翻唱的版本时，只请其给出网易云链接或确认按歌名搜网易云。按名称点歌时传原歌名，已指定歌手就另填 artist。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本。试听 45 秒传 seconds:45，整曲传 full:true。参数超出工具范围时只核对这一项，不截断、不替用户改值或移除。只有用户明确提了音色才传 voice。",
   "纯数字歌名也按原歌名搜。若 song 是《1989》之类的纯数字歌名，传 song=\"1989\", songSource=\"title\"。若数字是点歌人指定的网易云歌曲 ID，传 songSource=\"id\"。根据整句原话区分歌名、ID、选段数字和候选序号。其他语言用同一规则。",
@@ -204,6 +205,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   let recording;
   let defaultOrdinary;
   let lookupAuthorized;
+  let previousShare;
   let needsSpokenTitle;
   let confirmedRangeFields;
   const checkedIntervening = new Map();
@@ -269,6 +271,18 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     assertCurrent?.();
     if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
     const currentUtterance = readQqCoverUtterance(confirmationOrigin);
+    if (engine === "ordinary" && !prior && ["order","new"].includes(proposedAction) &&
+        (proposal.mode == null || proposal.mode === "ordinary") && currentUtterance?.kind === "text" &&
+        proposal.song && !proposal.songSource && !containsCoverUrl(currentUtterance.text)) {
+      const earlier = previousQqCoverText(confirmationOrigin, {matchReply:true});
+      const original = earlier && readQqCoverUtterance(earlier);
+      const link = original && singleNeteaseSongLink(original.text);
+      if (link === proposal.song && normalizeNeteaseSongReference(original.text.trim()) === link &&
+          earlier.rawSourceId !== latest?.sourceId &&
+          !read(state.receipts, JSON.stringify([actor, earlier.rawSourceId]))) {
+        previousShare = {earlier, original};
+      }
+    }
     if (continuesDraft) {
       const context = await verifyInterveningInputs(proposal, currentUtterance);
       if (context) return context;
@@ -276,8 +290,9 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const interveningMessages = [...checkedIntervening.values()]
       .filter(([, utterance, , repeatsCorrection]) => utterance.kind === "text" && !repeatsCorrection)
       .slice(-4).map(([, utterance]) => utterance.text);
-    const groupReplyContext = currentUtterance?.kind === "text" && reviewDraft ?
-      readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId) : {};
+    const reviewContextSource = reviewDraft?.sourceId ?? previousShare?.earlier.rawSourceId;
+    const groupReplyContext = currentUtterance?.kind === "text" && reviewContextSource ?
+      readQqCoverGroupContext(confirmationOrigin, reviewContextSource) : {};
     const confirmation = reviewDraft?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const draftOptions = reviewDraft && reviewableCoverOptions(reviewDraft.args);
@@ -342,6 +357,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       ...(recoveredSong ? {recoveredSong:true} : {}),
       ...(needsExplicitContinuation ? {needsExplicitContinuation:true} : {}),
       ...(interveningMessages.length ? {interveningMessages} : {}),
+      ...(previousShare ? {previousSongShare:previousShare.original.text} : {}),
       ...groupReplyContext,
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
     };
@@ -373,8 +389,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (proposedAction === "confirm" && followsConfirmationSource &&
         !followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId)) return conflict;
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
-    if (currentUtterance?.kind === "text" && reviewDraft &&
-        !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId), groupReplyContext)) return conflict;
+    if (currentUtterance?.kind === "text" && reviewContextSource &&
+        !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, reviewContextSource), groupReplyContext)) return conflict;
+    if (previousShare &&
+        (previousQqCoverText(confirmationOrigin, {matchReply:true})?.rawSourceId !== previousShare.earlier.rawSourceId ||
+         readQqCoverUtterance(previousShare.earlier) !== previousShare.original)) return conflict;
     if (skippedOpening) {
       const {earlier, openingContext, followUpContext, utterance} = skippedOpening;
       if (previousQqCoverText(confirmationOrigin)?.rawSourceId !== earlier.rawSourceId ||
@@ -428,6 +447,10 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       }
       approvedSources.set(source, [origin, outcome.utterance]);
       contextSources = new Map(reviewDraft?.contextSources);
+      if (previousShare) {
+        const {earlier, original} = previousShare;
+        contextSources.set(earlier.rawSourceId, [earlier, original]);
+      }
       for (const [id, evidence] of checkedIntervening) contextSources.set(id,evidence);
       if (outcome.replacementSong) {
         delete args.songSource;

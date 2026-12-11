@@ -246,12 +246,13 @@ export function followsQqCoverInput(snapshot, earlierId) {
     current.receivedAt >= earlier.receivedAt && precedingQqCoverOrigin(current, earlier.receivedAt) === earlier);
 }
 
-export function previousQqCoverText(snapshot) {
+export function previousQqCoverText(snapshot, {matchReply = false} = {}) {
   const current = coverOrigin(snapshot);
   if (!current) return;
   const earlier = precedingQqCoverOrigin(current);
   if (earlier?.utterance?.kind !== "text" || earlier.conflict || earlier.voiceTranscriptUnavailable ||
       earlier.receivedAt < current.receivedAt - 90_000 || earlier.receivedAt > current.receivedAt ||
+      (matchReply && current.quotedSourceId && current.quotedSourceId !== earlier.replyToId) ||
       !sameId(earlier.senderId,current.senderId)) return;
   return {...snapshot, rawSourceId:earlier.replyToId, receivedAt:earlier.receivedAt};
 }
@@ -334,10 +335,8 @@ export function registerQqCoverOrigins(api) {
     };
     if (!validRoute(record) || e.metadata?.originatingTo !== record.to ||
         (e.sessionKey && e.sessionKey !== record.sessionKey)) return;
-    if (record.to.startsWith("qqbot:group:")) {
-      const reply = e.metadata.replyToIdFull ?? e.metadata.replyToId;
-      if (isId(reply) && reply !== record.replyToId) record.quotedSourceId = reply;
-    }
+    const reply = e.metadata.replyToIdFull ?? e.metadata.replyToId;
+    if (isId(reply) && reply !== record.replyToId) record.quotedSourceId = reply;
     const accepted = process[utteranceReader]?.(e, ctx);
     record.utterance = coverUtterance(accepted);
     record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted, record.utterance);

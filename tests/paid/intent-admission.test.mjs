@@ -100,8 +100,8 @@ function setup(t, complete, handleCommand) {
       hosts.set(plugin, {api, hooks});
     }
 
-    function receive(text, source = {kind:"text", text}, id = "intent-test-" + ++sequence, media = []) {
-      const event = {messageId:id, senderId, content:text, timestamp:Date.now(), metadata:{originatingTo:to}, media};
+    function receive(text, source = {kind:"text", text}, id = "intent-test-" + ++sequence, media = [], metadata = {}) {
+      const event = {messageId:id, senderId, content:text, timestamp:Date.now(), metadata:{...metadata,originatingTo:to}, media};
       const context = {accountId, sessionKey, channelId:"qqbot", conversationId:to};
       if (source) sources.set(event, source);
       for (const {hooks} of hosts.values()) hooks.message_received(event, context);
@@ -420,6 +420,120 @@ test("a copied share can follow an unsaved ordinary opener from the same sender"
   const submissions = commands.filter(({operation})=>operation === "submit");
   assert.equal(submissions.length,1);
   assert.ok(submissions[0].payload.argv.includes("--song=3442281398"));
+});
+
+test("an ordinary request can refer to the sender's immediately preceding NetEase share", async t => {
+  const short = "https://163cn.tv/bmgc471t";
+  const direct = "https://music.163.com/#/song?id=1911300549";
+  const copied = "分享カンザキイオリ的单曲《命に嫌われている》：" + short + "（来自＠网易云音乐）";
+  const requestsByText = new Map([
+    ["就上头这首给我翻唱下", {link:short, share:copied, args:{song:short}}],
+    ["刚发的这首能帮我翻唱一下吗？", {link:direct, share:direct, args:{song:direct, action:"new", mode:"ordinary"}}],
+  ]);
+  const {commands,connect,requests} = setup(t, review => {
+    const {utterance,proposal,previousSongShare,recording,referenceProven} = JSON.parse(review.messages[0].content);
+    const match = requestsByText.get(utterance.text);
+    assert.ok(match, "the original current QQ text reaches independent review");
+    assert.equal(previousSongShare,match.share, "the previous authenticated text is separate context");
+    assert.equal(proposal.song,match.link);
+    assert.equal(recording.id,"1911300549");
+    assert.equal(referenceProven,true);
+    return {text:'{"decision":"accept"}'};
+  });
+  const sourceIds = [];
+  for (const [message,{share,args}] of requestsByText) {
+    const {call,receive} = connect("previous-share-" + sourceIds.length);
+    const shared = receive(share);
+    const id = receive(message);
+    assert.notEqual(id,shared);
+    sourceIds.push(id);
+    assert.equal((await call(id,args,{plugin:ordinary})).details.state,"queued");
+    assert.equal((await call(id,args,{plugin:ordinary})).details.state,"duplicate");
+  }
+  assert.equal(requests.length,sourceIds.length);
+  const submitted = commands.filter(({operation})=>operation === "submit");
+  assert.equal(submitted.length,sourceIds.length);
+  for (const [index,{payload}] of submitted.entries()) {
+    assert.ok(payload.argv.includes("--song=1911300549"));
+    assert.equal(payload.route.replyToId,sourceIds[index]);
+  }
+});
+
+test("a share cannot alone authorize ordinary work or supply a song from a different sender", async t => {
+  const short = "https://163cn.tv/bmgc471t";
+  const unrelated = "https://music.163.com/song?id=3442281398";
+  const copied = "分享カンザキイオリ的单曲《命に嫌われている》：" + short + "（来自＠网易云音乐）";
+  const neutral = "就上头这首的翻唱，有这个功能吗？";
+  const refusal = "上头这首先别翻唱，发你听听而已。";
+  const order = "就上头这首给我翻唱下";
+  const groupId = "previous-share-isolation";
+  const guardKey = Symbol.for("openclaw.qqGroupOwnerGuard");
+  const formerGuard = globalThis[guardKey];
+  globalThis[guardKey] = {active:true, registerReadContext() {}, registerGeneratedAsset() {}};
+  t.after(() => {
+    if (formerGuard === undefined) delete globalThis[guardKey];
+    else globalThis[guardKey] = formerGuard;
+  });
+  const {commands,connect,requests} = setup(t, review => {
+    const {utterance,previousSongShare} = JSON.parse(review.messages[0].content);
+    if ([neutral,refusal].includes(utterance.text)) assert.equal(previousSongShare,copied);
+    else assert.equal(previousSongShare,undefined);
+    return {text:'{"decision":"reject"}'};
+  });
+  const bare = connect("previous-share-no-request");
+  assert.equal((await bare.call(bare.receive(copied),{song:short},{plugin:ordinary})).details.state,
+    "unconfirmed_intent");
+  for (const [index,text] of [neutral,refusal].entries()) {
+    const {call,receive} = connect("previous-share-negative-" + index);
+    receive(copied);
+    assert.equal((await call(receive(text),{song:short},{plugin:ordinary})).details.state,"unconfirmed_intent");
+  }
+  const nonAdjacent = connect("previous-share-nonadjacent");
+  nonAdjacent.receive(copied);
+  nonAdjacent.receive("刚才那条发错了。");
+  const wrongSong = connect("previous-share-wrong-song");
+  wrongSong.receive(copied);
+  const sameGroup = connect("previous-share-group",{groupId});
+  connect("previous-share-group",{groupId,senderId:"c".repeat(32)}).receive(copied);
+  const abandoned = connect("previous-share-with-comment");
+  abandoned.receive(copied + " 先别做。");
+  const noModel = connect("previous-share-omitted-link");
+  noModel.receive(copied);
+  for (const [fixture,args] of [
+    [nonAdjacent,{song:short}], [wrongSong,{song:unrelated}], [sameGroup,{song:short}],
+    [abandoned,{song:short}], [noModel,{}],
+  ]) {
+    const result = await fixture.call(fixture.receive(order),args,{plugin:ordinary});
+    assert.ok(["unproven_song_id","unconfirmed_intent"].includes(result.details.state), result.details.state);
+  }
+  const replying = connect("previous-share-quoted-reply",{groupId});
+  const older = replying.receive(unrelated);
+  replying.receive(copied);
+  const reply = replying.receive(order,undefined,undefined,[],{replyToIdFull:older});
+  assert.equal((await replying.call(reply,{song:short},{plugin:ordinary})).details.state,"unproven_song_id");
+  assert.ok(requests.some(review => JSON.parse(review.messages[0].content).utterance.text === refusal));
+  assert.deepEqual(commands,[]);
+});
+
+test("a newer QQ message supersedes the previously adjacent share during independent review", {timeout:6000}, async t => {
+  const live = Promise.withResolvers();
+  const verdict = Promise.withResolvers();
+  const {commands,connect} = setup(t, review => {
+    live.resolve(JSON.parse(review.messages[0].content));
+    return verdict.promise;
+  });
+  const link = "https://163cn.tv/bmgc471t";
+  const request = "就上头这首给我翻唱下";
+  const {call,receive} = connect("previous-share-race");
+  receive(link);
+  const pending = call(receive(request),{song:link},{plugin:ordinary});
+  const input = await Promise.race([live.promise,pending]);
+  assert.equal(input.previousSongShare,link);
+  assert.equal(input.utterance.text,request);
+  receive("不是这首，先等一下。");
+  verdict.resolve({text:'{"decision":"accept"}'});
+  assert.equal((await pending).details.state,"conflict");
+  assert.deepEqual(commands,[]);
 });
 
 test("the standalone QQ shortcut can only save an empty draft", async t => {
