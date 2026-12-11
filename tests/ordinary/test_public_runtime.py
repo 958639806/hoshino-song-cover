@@ -98,6 +98,19 @@ class PublicWorker(unittest.TestCase):
         self.assertEqual(heard["verifier"], "sensevoice_consensus")
         self.assertGreater(heard["whisper_edits"], .25 * len(phones))
 
+    def test_short_mandarin_line_can_use_a_perfect_blind_result(self):
+        metrics = {
+            "phones": 4,
+            "speech_per": .50,
+            "blind_edits": 0,
+            "blind_exact": 4,
+            "matched": 1,
+            "mean_error_ms": 8,
+        }
+        self.assertTrue(sung_japanese.acceptable(metrics, 1.))
+        self.assertFalse(sung_japanese.acceptable({**metrics, "blind_exact": 3}, 1.))
+        self.assertFalse(sung_japanese.acceptable({**metrics, "matched": 0}, 1.))
+
     def test_wider_mandarin_context_recovers_a_boundary_clipped_line(self):
         with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
                 SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):

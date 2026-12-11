@@ -226,7 +226,16 @@ def line_readings(words, preferred):
 def acceptable(metrics, guide_per):
     total = metrics["phones"]
     if "blind_edits" in metrics:
-        return (metrics["speech_per"] <= .40 and metrics["blind_edits"] <= .25*total
+        short_blind = (
+            total <= 4
+            and metrics["speech_per"] <= .55
+            and metrics["blind_edits"] == 0
+            and metrics["blind_exact"] == total
+            and metrics["matched"] >= 1
+            and metrics["mean_error_ms"] <= 100
+        )
+        return (short_blind
+                or metrics["speech_per"] <= .40 and metrics["blind_edits"] <= .25*total
                 and metrics["blind_exact"] >= .75*total
                 and metrics["matched"] >= max(min(2, total), .30*total)
                 and metrics["mean_error_ms"] <= 100)
