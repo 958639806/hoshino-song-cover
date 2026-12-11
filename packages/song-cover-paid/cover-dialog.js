@@ -1,5 +1,5 @@
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
-  readQqCoverUtterance } from "./qq-completion.js";
+  qqCoverDraftIdentity, readQqCoverUtterance } from "./qq-completion.js";
 import { reviewCoverIntent, reviewableCoverOptions } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -34,7 +34,7 @@ function identity(ctx) {
   if (r?.channel !== "qqbot" || [ctx?.trigger, r.trigger].some(t => t != null && t !== "user") ||
       (!r.trigger && !ctx.trigger && !r.sourceMessageId) || typeof r.senderId !== "string" || !r.senderId ||
       !r.accountId || !ctx.sessionKey) return undefined;
-  return JSON.stringify([r.sourceSessionKey || ctx.sessionKey, r.accountId, r.senderId.toLowerCase()]);
+  return qqCoverDraftIdentity({ ...ctx, rawSourceId:recentSource(ctx) });
 }
 function read(map, key) {
   const item = map.get(key);
@@ -97,12 +97,7 @@ export function coverPrompt(ctx) {
       hasUnavailableQqVoiceTranscript({requester, rawSourceId:requester.sourceMessageId, sessionKey:ctx.sessionKey})) {
     return guidance + "\nQQ 已确认当前这条原生语音转写失败。只说明没听清，再请点歌人发网易云歌曲链接，或用文字告诉你歌名和翻唱要求。";
   }
-  // 2026.12.3 supplies senderId/accountId on the prompt hook. The tool hook
-  // uses a separately verified requester object for all mutations.
-  const actor = ctx?.requester ? identity(ctx) : ctx?.trigger === "user" &&
-    (ctx.channel === "qqbot" || ctx.messageProvider === "qqbot") && ctx.sessionKey &&
-    ctx.accountId && typeof ctx.senderId === "string" && ctx.senderId &&
-    JSON.stringify([ctx.sessionKey, ctx.accountId, ctx.senderId.toLowerCase()]);
+  const actor = identity(ctx);
   const draft = actor && read(state.drafts, actor);
   if (!draft || draft.closed || draft.args.audio || !currentDraftSources(draft)) return guidance;
   const known = {mode: draft.mode, ...draft.args, songIds: draft.choices};
@@ -158,6 +153,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   const priorIsCurrent = currentDraftSources(prior);
   const verifiedPrior = priorIsCurrent ? prior : undefined;
+  const reviewDraft = proposedAction === "new" ? undefined : verifiedPrior;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
   const confirmationOrigin = {...snapshot,rawSourceId:sourceId};
   const continuesDraft = verifiedPrior && !["new","cancel"].includes(proposedAction);
@@ -174,13 +170,13 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     signal?.throwIfAborted();
     assertCurrent?.();
     if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
-    const confirmation = verifiedPrior?.paidVoiceConfirmation;
+    const confirmation = reviewDraft?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const outcome = await reviewCoverIntent(api, snapshot, {
-      ...(verifiedPrior ? {draft:{mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
+      ...(reviewDraft ? {draft:{mode:reviewDraft.mode, ...reviewableCoverOptions(reviewDraft.args),
         ...(rangeToReview && Object.keys(rangeToReview).length ? {pendingRange:rangeToReview} : {}),
-        ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices,
-          ...(verifiedPrior.spokenCandidates ? {spokenCandidates:true} : {})} : {}),
+        ...(reviewDraft.choices ? {songIds:reviewDraft.choices,
+          ...(reviewDraft.spokenCandidates ? {spokenCandidates:true} : {})} : {}),
         ...(confirmation ? {
           awaitingPaidVoiceConfirmation:confirmation.text,
           followsConfirmationSource,
@@ -191,7 +187,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       ...(resolvedRecording ? {resolvedRecording} : {}),
       ...(needsExplicitContinuation ? {needsExplicitContinuation:true} : {}),
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
-    }, signal, [...(verifiedPrior?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
+    }, signal, [...(reviewDraft?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
     signal?.throwIfAborted();
     assertCurrent?.();
     const newerReceipt = read(state.receipts, source);
@@ -211,6 +207,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的歌曲，本次未提交。"};
     if (outcome === "voice_review_required") return {kind:"unverified_intent",
       text:"语音点歌还未配置意图核验。可以发网易云歌曲链接，或用文字告诉我歌名和翻唱要求。本次没有入队。"};
+    if (outcome === "text_review_required") return {kind:"unverified_intent",
+      text:"这台机器人尚未配置翻唱意图核验。本次没有入队。"};
     if (outcome === "unavailable") return {kind:"unverified_intent", text:"翻唱工具已收到这次请求，但意图核验服务暂时不可用。这次没有入队，请稍后再试。"};
     if (!["new","cancel"].includes(proposedAction) && priorSubmission()) {
       return {kind:"submission_pending", text:"上一条点歌已开始提交，暂时无法确认是否受理。这次未重复提交，请查询翻唱进度。"};
@@ -283,7 +281,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (fields.backingDb != null && fields.backingTrimDb != null) throw new Error("请选择固定伴奏增益或自动微调。");
   if (fields.song && args.song && fields.song !== args.song) delete args.artist;
   if (fields.full === true) {
-    delete args.start;
+    if (!base?.args.full) delete args.start;
     delete args.seconds;
   }
   if (fields.seconds != null) delete args.full;

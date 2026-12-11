@@ -15,6 +15,9 @@ registerHooks({resolve(specifier,ctx,next) {
 }});
 const paid = (await import("../../packages/song-cover-paid/index.js")).default;
 const ordinary = (await import("../../packages/song-cover/index.js")).default;
+const readerKey = Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1");
+const sources = new WeakMap();
+
 function host(plugin) {
   const hooks = {};
   const api = {
@@ -24,15 +27,30 @@ function host(plugin) {
       assert.equal(name,plugin.id.replaceAll("-","_"));
       this.createTool=factory;
     },
-    runtime:{channel:{outbound:{loadAdapter:async()=>null}}},
+    pluginConfig:{intentModel:"fixture/reviewer"},
+    runtime:{channel:{outbound:{loadAdapter:async()=>null}},
+      llm:{complete:async () => ({text:'{"decision":"accept"}'})}},
   };
   plugin.register(api);
   return {api,hooks};
 }
 
+function receive(host, event, context, text = event.content) {
+  if (typeof text === "string") sources.set(event,{kind:"text",text});
+  host.hooks.message_received(event,context);
+}
+
 function mockWorker(t, outcome = () => undefined) {
   const jobId = "f".repeat(24), ops = [];
   const original = child.spawn;
+  const originalReader = process[readerKey];
+  const originalFetch = globalThis.fetch;
+  process[readerKey] = event => sources.get(event);
+  globalThis.fetch = async url => {
+    assert.equal(url.origin,"https://music.163.com");
+    const [id] = JSON.parse(url.searchParams.get("ids"));
+    return Response.json({songs:[{id,name:"样例曲",artists:[]}]});
+  };
   child.spawn = (_exe,argv) => {
     const proc = new EventEmitter();
     proc.stdout = new PassThrough();
@@ -48,7 +66,13 @@ function mockWorker(t, outcome = () => undefined) {
     return proc;
   };
   syncBuiltinESMExports();
-  t.after(()=>{child.spawn=original;syncBuiltinESMExports()});
+  t.after(()=>{
+    child.spawn=original;
+    globalThis.fetch=originalFetch;
+    if (originalReader) process[readerKey]=originalReader;
+    else delete process[readerKey];
+    syncBuiltinESMExports();
+  });
   return {jobId,ops};
 }
 
@@ -58,7 +82,7 @@ test("QQ text only records an ingress receipt; a model tool call binds exactly t
   const p=host(paid), {ops}=mockWorker(t,op=>op==="submit"?{reply:{state:"queued",jobId:"f".repeat(24)}}:undefined);
   const receipt=(id,content,actor=sender)=>{
     const target="qqbot:c2c:"+actor;
-    p.hooks.message_received({messageId:id,senderId:actor,content,timestamp:Date.now(),metadata:{originatingTo:target}},
+    receive(p,{messageId:id,senderId:actor,content,timestamp:Date.now(),metadata:{originatingTo:target}},
       {accountId:account,sessionKey:session,channelId:"qqbot",conversationId:target});
   };
   const call=async(id,args,overrides={},actual=args)=>{
@@ -103,8 +127,8 @@ test("QQ text only records an ingress receipt; a model tool call binds exactly t
   await assert.rejects(call("query",{action:"status",song:"7777"}),/单独查询/u);
   await assert.rejects(call("query",{action:"collect"}),/任务号/u);
   const nonOwner={senderIsOwner:false};
-  p.api.pluginConfig={allowedPayers:[{accountId:"another-account",senderId:sender}]};
-  receipt("allowlisted","用积分做个试听");
+  p.api.pluginConfig.allowedPayers=[{accountId:"another-account",senderId:sender}];
+  receipt("allowlisted","给网易云歌曲 11001 做个 30 秒付费试听");
   const order={action:"new",mode:"paid",song:"11001",seconds:30};
   const commandsBeforeDenial=ops.length;
   assert.equal((await call("allowlisted",order,nonOwner)).details.state,"denied");
@@ -125,7 +149,7 @@ test("a 12.3 QQ group order stays with the admitted member and group",async t=>{
   const guard=Symbol.for("openclaw.qqGroupOwnerGuard"), original=process[guard];
   t.after(()=>{if(original) process[guard]=original;else delete process[guard]});
   const ingress={channelId:"qqbot",accountId,conversationId:to,sessionKey};
-  p.hooks.message_received({senderId,messageId,timestamp:Date.now(),content:"群里说的那首，整首",metadata:{originatingTo:to}},ingress);
+  receive(p,{senderId,messageId,timestamp:Date.now(),content:"用付费版整曲翻唱网易云 11002。",metadata:{originatingTo:to}},ingress);
   const stamp="channel-user:v1:"+createHash("sha256").update(JSON.stringify(["qqbot",accountId,to,messageId])).digest("hex");
   p.hooks.before_prompt_build({currentUserMessageId:stamp},{sessionKey,runId,channel:"qqbot",senderId,accountId,trigger:"user"});
   const requester={channel:"qqbot",senderId,accountId,senderIsOwner:true};
@@ -155,10 +179,10 @@ test("a native QQ voice with unavailable transcription cannot advance an order",
   const envelope="[qqbot Test Thu 2026-12-10 04:18:08 GMT+8] Test: ";
   for (const [plugin,mode] of [[ordinary,"ordinary"],[paid,"paid"]]) {
     const p=host(plugin), accountId="voice-"+mode, toolName=plugin.id.replaceAll("-","_");
-    const receipt=(id,content,mediaSource=id,includeAudio=true)=>{
+    const receipt=(id,content,mediaSource=id,includeAudio=true,verifiedText)=>{
       const media=includeAudio?[{url:"https://example.invalid/voice.silk",contentType:"audio/silk",messageId:mediaSource}]:[];
-      p.hooks.message_received({messageId:id,senderId,content,media,timestamp:Date.now(),metadata:{originatingTo:to}},
-        {accountId,sessionKey,channelId:"qqbot",conversationId:to});
+      receive(p,{messageId:id,senderId,content,media,timestamp:Date.now(),metadata:{originatingTo:to}},
+        {accountId,sessionKey,channelId:"qqbot",conversationId:to},verifiedText ?? null);
     };
     const call=async (id,args,explicit=false)=>{
       const runId="native-voice-"+mode+"-"+id;
@@ -175,7 +199,7 @@ test("a native QQ voice with unavailable transcription cannot advance an order",
     };
     const before=ops.filter(x=>x.op==="submit").length;
     const order={song:"11002",mode,seconds:45};
-    receipt("draft","帮我翻唱这首歌",undefined,false);
+    receipt("draft","帮我翻唱这首歌",undefined,false,"帮我翻唱网易云歌曲 11003。");
     assert.equal((await call("draft",{song:"11003"})).details.state,"missing");
     for (const explicit of [false,true]) {
       const id=explicit?"missing-with-id":"missing-with-binding";
@@ -188,20 +212,22 @@ test("a native QQ voice with unavailable transcription cannot advance an order",
       assert.equal(ops.at(-1).op,"status");
     }
     assert.equal(ops.filter(x=>x.op==="submit").length,before);
-    receipt("mode-only-follow-up","选 "+mode,undefined,false);
-    assert.equal((await call("mode-only-follow-up",{mode})).details.state,"unverified_intent");
+    receipt("mode-only-follow-up","选 "+mode,undefined,false,"选 "+mode);
+    assert.equal((await call("mode-only-follow-up",{mode})).details.state,"needs_continuation");
     assert.equal(ops.filter(x=>x.op==="submit").length,before);
     for (const [id,content,mediaSource,includeAudio] of [
       ["positive-voice",envelope+"[Voice message] Sing song 11002, please."],
-      ["text-and-audio","普通翻唱 11002\n"+marker],
       ["typed-marker",marker],
       ["unproven-media",envelope+marker,"another-source"],
       ["typed-envelope",envelope+marker,undefined,false],
     ]) {
       receipt(id,content,mediaSource,includeAudio);
-      await call(id,{action:"new",...order});
-      assert.ok(ops.find(x=>x.op==="submit" && x.payload.route.replyToId===id &&
-        x.payload.route.accountId===accountId),id);
+      assert.equal((await call(id,{action:"new",...order})).details.state,"unverified_intent",id);
     }
+    const text=`用${mode === "paid" ? "付费" : "普通"}版翻唱网易云 11002，试听 45 秒。`;
+    receipt("verified-text-and-audio",text+"\n"+marker,undefined,true,text);
+    await call("verified-text-and-audio",{action:"new",...order});
+    assert.ok(ops.find(x=>x.op==="submit" && x.payload.route.replyToId==="verified-text-and-audio" &&
+      x.payload.route.accountId===accountId));
   }
 });

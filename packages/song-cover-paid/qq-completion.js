@@ -119,7 +119,7 @@ export function bindQqCoverPrompt(event,ctx) {
       if (rawMessageId) rememberRun(directRunKey(origin.accountId,origin.senderId,rawMessageId),receiptKey,directRuns,proof);
     }
     return {channel:"qqbot",trigger:"user",accountId:origin.accountId,senderId:origin.senderId,
-      sourceMessageId:origin.replyToId,sourceSessionKey:origin.sessionKey};
+      sourceMessageId:origin.replyToId,sourceSessionKey:origin.sessionKey,sourceSessionId:ctx.sessionId};
   }
   if (!ctx.siteObserveQQCoverCommit) return bind(event.currentUserMessageId);
   // The embedded harness can build the prompt before the transcript append.
@@ -156,6 +156,7 @@ export function resolveQqCoverRequester(ctx,runId) {
   }
   const actual=bridge.assets.get(bound) ?? [];
   return {...r,trigger:"user",sourceMessageId:r.sourceMessageId || origin.replyToId,sourceSessionKey:origin.sessionKey,
+    sourceSessionId:typeof binding === "object" ? binding.sessionId : ctx.sessionId,
     readAssets:Array.isArray(r.readAssets) ? r.readAssets.filter(path=>actual.includes(path)) : actual};
 }
 
@@ -167,6 +168,16 @@ function coverOrigin({requester,rawSourceId,sessionKey}) {
   if (requester?.channel !== "qqbot" || !rawSourceId) return;
   const origin = verifiedOrigin(keyFor(requester.accountId,rawSourceId));
   if (origin && sameSession(sessionKey,origin) && sameId(requester.senderId,origin.senderId)) return origin;
+}
+
+export function qqCoverDraftIdentity(snapshot) {
+  const origin = coverOrigin(snapshot);
+  if (!origin) return;
+  // A private QQ admission can use either host session alias. Group drafts
+  // stay in the verified group session, and a host session reset starts fresh.
+  const conversation = origin.to.startsWith("qqbot:c2c:") ? origin.to.toLowerCase() : origin.sessionKey;
+  const generation = snapshot.requester.sourceSessionId ?? snapshot.sessionId ?? null;
+  return JSON.stringify([conversation, origin.accountId, origin.senderId.toLowerCase(), generation]);
 }
 
 export function readQqCoverUtterance(snapshot) {

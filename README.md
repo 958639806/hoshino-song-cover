@@ -55,7 +55,7 @@
 
 后台入队需要 OpenClaw 或 QQ 连接器提供可核验的原消息标识、账号、发件人和会话。通常使用宿主已有的消息来源字段。对于先构建提示、随后才写入原始 QQ 消息的运行器，宿主还需提供插件可订阅的原消息提交回调。这类回调由所用的 OpenClaw 部署提供。本仓库另附 QQ 投递适配器示例。
 
-QQ 原生语音点歌需要独立意图核验。在插件配置中用 `intentModel` 指定主模型，可用 `intentFallbackModel` 指定备用模型。两个插件共用核验设置，若分别配置，模型名称须一致。没有配置核验模型时，可用文字继续点歌。宿主需通过 `Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1")` 提供可信发言读取器。读取器只应返回与当前 `message_received` 事件、账号、会话、发送人和消息 ID 对应的原始文字或原生语音转写。返回值含 `kind` 和 `text`。有两份独立的同源转写时，可令 `kind` 为 `voice`、`source` 为 `asr`，另传 `alternateText`。语音识别由宿主连接器提供，两个安装包均不自带识别模型。
+QQ 点歌需要独立意图核验。在插件配置中用 `intentModel` 指定主模型，可用 `intentFallbackModel` 指定备用模型。两个插件共用核验设置，若分别配置，模型名称须一致。宿主需通过 `Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1")` 提供可信发言读取器。读取器只应返回与当前 `message_received` 事件、账号、会话、发送人和消息 ID 对应的原始文字或原生语音转写。返回值含 `kind` 和 `text`。有两份独立的同源转写时，可令 `kind` 为 `voice`、`source` 为 `asr`，另传 `alternateText`。语音识别由宿主连接器提供，两个安装包均不自带识别模型。
 
 当经过核验的单条原生语音无法转写时，宿主读取器可返回 `{kind:"voice_unavailable"}`，并在同消息 ID 的音频事实中标记 `nativeVoice:true`、省略 `transcribed:true`。宿主只应为来自 QQ 原生语音入口的媒体设置这个标记。
 

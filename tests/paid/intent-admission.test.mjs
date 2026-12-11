@@ -692,9 +692,9 @@ test("paid voice confirmation pins the original recording when a short link is s
   assert.equal(commands[0].payload.song,"3442281398");
 });
 
-test("without a review model no verified speech can submit, while legacy typed requests still work", async t => {
+test("without a review model neither typed nor spoken proposals can submit", async t => {
   const {commands, connect} = setup(t, () => assert.fail("an unconfigured reviewer was called"));
-  for (const [mode,plugin,state] of [["ordinary",ordinary,"queued"],["paid",paid,"accepted"]]) {
+  for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
     const {call,receive}=connect("voice-without-review-"+mode,{configured:[]});
     const text=mode === "paid" ? `『${title}』を有料で45秒カバーして。` : `『${title}』を通常版で45秒カバーして。`;
     const args={mode,song:title,seconds:45};
@@ -707,22 +707,56 @@ test("without a review model no verified speech can submit, while legacy typed r
       assert.equal(result.details.state,"unverified_intent");
       assert.match(result.content[0].text,/语音点歌还未配置意图核验/u);
     }
+    for (const input of [
+      receive(text),
+      receive(`Não faça um cover de «${title}». 付費はしないで。`),
+      receive(text,null),
+    ]) {
+      const result = await call(input,args,{plugin});
+      assert.equal(result.details.state,"unverified_intent");
+      assert.match(result.content[0].text,/尚未配置翻唱意图核验/u);
+    }
     assert.equal(commands.length,before);
-    assert.equal((await call(receive(text),args,{plugin})).details.state,state);
-    assert.equal(commands.slice(before).filter(({operation}) => operation === "submit").length,1);
   }
 });
 
-test("without a review model a voice reply cannot choose from an existing song search", async t => {
-  const {commands,connect}=setup(t, () => assert.fail("an unconfigured reviewer was called"),
-    operation => operation === "lookup-song" ? {matches:[{id:"11001",title},{id:"11002",title}]} : undefined);
-  const {call,receive}=connect("voice-choice-without-review",{configured:[]});
-  const order=await call(receive(`『${title}』を有料で45秒カバーして。`),paidPreview);
-  assert.equal(order.details.state,"needs_song");
-  const text="一つ目にしてください。";
-  const selection=await call(receive(text,{kind:"voice",text,source:"local-whisper"}),{choice:1});
-  assert.equal(selection.details.state,"unverified_intent");
+test("a new typed request cannot receive another draft's song, duration or paid consent", async t => {
+  const {commands,connect}=setup(t, request => {
+    const {utterance, proposal, draft} = JSON.parse(request.messages[0].content);
+    if (proposal.action === "new") {
+      assert.equal(draft,undefined);
+      assert.equal(proposal.seconds,undefined);
+      return {text:JSON.stringify({decision:utterance.text.startsWith("新的一首") ? "accept" : "reject"})};
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => operation === "lookup-song" ? {matches:[{id:"11001",title},{id:"11002",title}]} : undefined);
+  const {call,receive}=connect("new-typed-order-without-old-consent");
+  assert.equal((await call(receive(`有料で『${title}』を45秒お願いします。`),paidPreview)).details.state,"needs_song");
+  const wrongConsent=await call(receive("Y para la otra, ¿cuánto cuesta?"),
+    {action:"new", mode:"paid", song:"别的歌"});
+  assert.equal(wrongConsent.details.state,"unconfirmed_intent");
+  const fresh=await call(receive("新的一首：《流光纸船》也想听翻唱。"),
+    {action:"new",song:"流光纸船"},{plugin:ordinary});
+  assert.equal(fresh.details.state,"missing");
+  assert.match(fresh.content[0].text,/普通翻唱还是付费翻唱/u);
   assert.deepEqual(commands.map(({operation}) => operation),["lookup-song"]);
+});
+
+test("a typed whole-track continuation retains an already approved start", async t => {
+  const {commands,connect}=setup(t, request => {
+    const {proposal,draft} = JSON.parse(request.messages[0].content);
+    if (draft) assert.equal(proposal.start,15);
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call,receive}=connect("typed-whole-song-start");
+  const first=await call(receive(`«${title}» с 15-й секунды до конца, пожалуйста.`),
+    {song:title,start:15,full:true},{plugin:ordinary});
+  assert.equal(first.details.state,"missing");
+  const selected=await call(receive("普通版で、最後まで。"),{mode:"ordinary",full:true},{plugin:ordinary});
+  assert.equal(selected.details.state,"queued");
+  const submitted=commands.find(entry => entry.operation === "submit");
+  assert.ok(submitted.payload.argv.includes("--start=15"));
+  assert.ok(submitted.payload.argv.includes("--full"));
 });
 
 test("neither tool can queue a model-guessed ID or a link absent from the original QQ message", async t => {
@@ -1697,6 +1731,31 @@ test("an explicit NetEase share link still identifies the song without a search 
   assert.equal(result.details.state,"accepted");
   assert.deepEqual(commands.map(item => item.operation), ["submit"]);
   assert.equal(commands[0].payload.song, link);
+});
+
+test("multilingual punctuation ends a NetEase link without consuming its query or fragment", async t => {
+  const direct = "https://music.163.com/#/song?id=1911300549&userid=11001";
+  const short = "https://163cn.tv/example";
+  const {commands, connect, requests} = setup(t, request => {
+    const {proposal, recording, referenceProven} = JSON.parse(request.messages[0].content);
+    assert.equal(referenceProven, true);
+    assert.equal(recording.id, proposal.mode === "ordinary" ? "1911300549" : "3442281398");
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call, receive} = connect("intent-net-ease-link-multilingual-punctuation");
+  const regular = await call(receive(`Sí, cover normal ${direct}：お願いします。`),
+    {mode:"ordinary",song:direct}, {plugin:ordinary});
+  assert.equal(regular.details.state,"queued");
+  const premium = await call(receive(`أريد نسخة مدفوعة من ${short}،من فضلك.`), {mode:"paid",song:short});
+  assert.equal(premium.details.state,"accepted");
+  const marked = await call(receive(`أريد نسخة مدفوعة من \u2066${short}\u2069🙏`), {mode:"paid",song:short});
+  assert.equal(marked.details.state,"accepted");
+  const submitted = commands.filter(({operation}) => operation === "submit");
+  assert.equal(submitted.length, 3);
+  assert.ok(submitted[0].payload.argv.includes("--song=" + direct));
+  assert.equal(submitted[1].payload.song, short);
+  assert.equal(submitted[2].payload.song, short);
+  assert.equal(requests.length, 3);
 });
 
 test("a fixed NetEase link retries a fallback approval that adds an artist", async t => {

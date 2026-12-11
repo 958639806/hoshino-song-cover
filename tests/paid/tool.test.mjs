@@ -11,11 +11,14 @@ const ctx = (msg, person="owner", extras={})=>({
     senderIsOwner:person==="owner",...extras},
 });
 const shim=(s)=>({url:"data:text/javascript,"+encodeURIComponent(s),shortCircuit:true});
+const utterances=globalThis.fishTestUtterances=new Map();
 registerHooks({resolve(s,c,next){
   if(s==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if(s==="./qq-completion.js")return shim(`export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;
-    export const hasUnavailableQqVoiceTranscript=()=>false,readQqCoverUtterance=()=>undefined,followsQqCoverInput=()=>false;
+    export const hasUnavailableQqVoiceTranscript=()=>false,followsQqCoverInput=()=>false;
+    export const readQqCoverUtterance=s=>globalThis.fishTestUtterances.get(s.rawSourceId || s.requester.sourceMessageId);
     export const hasUnreadableVoiceAfter=()=>false;
+    export const qqCoverDraftIdentity=s=>JSON.stringify([s.sessionKey,s.requester.accountId,s.requester.senderId,s.sessionId]);
     export const rememberQqCoverReceipt=()=>{},qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
     export const registerQqCoverOrigins=(a,f)=>{a.received=f};
     export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}}
@@ -64,6 +67,16 @@ syncBuiltinESMExports();
 globalThis.fishTestSend=async(x,c,p)=>{ if(!await c())return{state:"claimable"};outbound.push([p,x.fileName]);return{state:"sent",messageId:"qq-"+outbound.length};};
 const api={
   on:(type,f)=>callbacks[type]=f,
+  pluginConfig:{intentModel:"fixture/intent-review"},
+  runtime:{llm:{async complete(request) {
+    assert.equal(request.model,"fixture/intent-review");
+    const {utterance,proposal,draft}=JSON.parse(request.messages[0].content);
+    assert.equal(utterance.kind,"text");
+    const expected = proposal.action === "new" ? `另开一单付费翻唱《${proposal.song}》。` :
+      draft ? "这首用付费版。" : "请整曲翻唱网易云歌曲 12345。";
+    assert.equal(utterance.text,expected);
+    return {text:'{"decision":"accept"}'};
+  }}},
   registerService:s=>api.service=s,
   registerTool(factory, {name}) {
     assert.equal(name,"hoshino_paid_song_cover");
@@ -162,6 +175,12 @@ test("owner DM alias uses the same signed direct peer and account on the active 
 });
 test("only a bound model invocation submits, then reports every paid output and its charges",async t=>{
   t.after(()=>{api.service.stop();child.spawn=original;syncBuiltinESMExports();delete process[guardKey];});
+  t.mock.method(globalThis,"fetch",async url=>{
+    assert.equal(url.origin,"https://music.163.com");
+    assert.equal(url.pathname,"/api/song/detail/");
+    assert.deepEqual(JSON.parse(url.searchParams.get("ids")),[12345]);
+    return Response.json({songs:[{id:12345,name:"同名",artists:[{name:"歌手甲"}]}]});
+  });
   assert.equal(callbacks.before_dispatch,undefined);
   assert.equal(callbacks.before_prompt_build({currentUserMessage:"付费翻唱 9999"},{}),undefined);
   const invoke=async(options,c,actual=options)=>{
@@ -178,6 +197,8 @@ test("only a bound model invocation submits, then reports every paid output and 
   assert.match(voices.content[0].text,/参考声（默认）/u);
   assert.equal((await invoke({mode:"paid",song:"12345"},ctx("no-credit","stranger"))).details.state,"denied");
   assert.equal(ops.filter(v=>v.op==="submit").length,0);
+  utterances.set("draft-start",{kind:"text",text:"请整曲翻唱网易云歌曲 12345。"});
+  utterances.set("bound-create",{kind:"text",text:"这首用付费版。"});
   assert.equal((await invoke({song:"12345",full:true},ctx("draft-start"))).details.state,"missing");
   api.service.start();
   const r=await invoke({mode:"paid"},c);
@@ -193,7 +214,10 @@ test("only a bound model invocation submits, then reports every paid output and 
   assert.equal(ops.filter(v=>v.op==="submit").length,1);
   await new Promise(resolve=>setTimeout(resolve,5));
   assert.equal(outbound.length,6);
-  const viaTitle=(title,ref)=>invoke({action:"new",mode:"paid",song:title},ctx(ref));
+  const viaTitle=(title,ref)=>{
+    utterances.set(ref,{kind:"text",text:`另开一单付费翻唱《${title}》。`});
+    return invoke({action:"new",mode:"paid",song:title},ctx(ref));
+  };
   await viaTitle("样例曲","exact");
   assert.equal(ops.filter(v=>v.op==="submit").at(-1).d.song,"54321");
   const submits=ops.filter(v=>v.op==="submit").length;
