@@ -10,7 +10,7 @@ import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, cap
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
   rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, prepareCover, markCoverChoices, offerSpokenChoices, submitCoverOnce, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
+import { coverPrompt, prepareCover, offerSpokenChoices, selectCoverSong, submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -140,11 +140,6 @@ function jobCommand(api, operation, payload) {
       try { data = JSON.parse(output); } catch { return reject(new Error("翻唱任务服务没有返回有效回执。")); }
       if (code !== 0) {
         const error = new Error(data.error || "翻唱任务服务暂时不可用。");
-        if (operation === "submit" && data.state === "needs_song") {
-          error.state = data.state;
-          error.songIds = data.songIds;
-          error.spokenCandidates = data.spokenCandidates === true;
-        }
         return reject(error);
       }
       resolve(data);
@@ -456,28 +451,33 @@ export default definePluginEntry({
                 const {text,songIds} = offerSpokenChoices(snapshot,prepared,found.matches);
                 return {content:[{type:"text",text}],details:{state:"needs_song", ...(songIds ? {songIds} : {})}};
               }
-              const argv = workerArguments(args);
               const requestKey = hashParts(scope, route.replyToId);
-              try {
-                toolContext.assertInvocationCurrent?.();
-                job = await submitCoverOnce(snapshot,prepared,() => {
-                  signal?.throwIfAborted();
-                  toolContext.assertInvocationCurrent?.();
-                  assertPreparedCoverCurrent(snapshot,prepared);
-                  return jobCommand(api, "submit", {scope,requestKey,argv,route,
-                    ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
-                });
-              } catch (error) {
-                if (error.state !== "needs_song") throw error;
+              function checkCurrent() {
                 signal?.throwIfAborted();
                 toolContext.assertInvocationCurrent?.();
-                const {songIds} = error;
-                const validChoices = markCoverChoices(snapshot,prepared,songIds,error.spokenCandidates);
-                const instruction = error.spokenCandidates ?
-                  "\n可以回复序号、显示的歌名或网易云歌曲链接。之前选的模式、音色和范围会保留。" :
-                  "\n可以直接回复序号、歌手或版本。之前选的模式、音色和范围会保留。";
-                return {content:[{type:"text",text:error.message+instruction}],
-                  details:{state:"needs_song", ...(validChoices ? {songIds} : {})}};
+              }
+              job = await submitCoverOnce(snapshot, prepared, {
+                assertCurrent:checkCurrent,
+                submit:payload => jobCommand(api, "submit", payload),
+                async plan() {
+                  let order = args;
+                  const song = args.song.trim();
+                  if (!/^(?:[a-z][\w+.-]*:|[/\\]|\p{Nd}+$)/iu.test(song)) {
+                    const found = await jobCommand(api, "lookup-song", {title:song,
+                      ...(args.artist ? {artist:args.artist} : {}),
+                      ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
+                    checkCurrent();
+                    const selected = selectCoverSong(snapshot, prepared, found);
+                    if (!selected.id) return {reply:selected};
+                    order = {...args, song:selected.id};
+                    delete order.artist;
+                  }
+                  return {payload:{scope, requestKey, argv:workerArguments(order), route}};
+                },
+              });
+              if (job.state === "needs_song") {
+                const {text, songIds} = job;
+                return {content:[{type:"text",text}],details:{state:"needs_song", ...(songIds ? {songIds} : {})}};
               }
               routeBound = job.deliveryRouteBound === true;
               if (job.state === "queued" || job.state === "running") {

@@ -215,13 +215,16 @@ test("the ordinary tool accepts one valid fenced JSON decision after a model thi
   const {commands,connect} = setup(t, () => ({
     text:'<think>The sender specified the title and artist.</think>\r\n```json\r\n{"artist":"北岛节拍","decision":"accept"}\r\n```',
     stopReason:"stop",
-  }));
+  }), operation => {
+    if (operation === "lookup-song") return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
   const {call,receive} = connect("ordinary-wrapped-review-decision");
   const order = await call(receive("用普通版翻唱北岛节拍的《流光纸船》，试听30秒。"),
     {mode:"ordinary",song:"流光纸船",seconds:30},{plugin:ordinary});
   assert.equal(order.details.state,"queued");
-  assert.deepEqual(commands.map(row => row.operation),["submit","status"]);
-  assert.ok(commands[0].payload.argv.includes("--artist=北岛节拍"));
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit","status"]);
+  assert.deepEqual(commands[0].payload,{title:"流光纸船",artist:"北岛节拍"});
+  assert.ok(commands[1].payload.argv.includes("--song=73001"));
 });
 
 test("a wrapped rejection or a non-unique decision cannot authorize a typed paid order", async t => {
@@ -692,14 +695,17 @@ test("a guessed catalog ID is restored to title and artist search even if both m
     assert.equal(data.proposal.song, "雨爱");
     assert.equal(Object.hasOwn(data, "recording"), false);
     return {text:'{"decision":"accept","artist":"DJ冷冰冰"}'};
+  }, operation => {
+    if (operation === "lookup-song") return {matches:[{id:"3442281400",title:"雨爱"}]};
   });
   const {call, receive} = connect("intent-catalog-resolution");
   const result = await call(receive("普通版で、DJ冷冰冰の《雨爱》を15秒から45秒だけカバーしてください。"),
     {mode:"ordinary", song:"3442281398", start:15, seconds:45}, {plugin:ordinary});
   assert.equal(result.details.state, "queued");
-  assert.equal(commands[0].operation, "submit");
-  assert.ok(commands[0].payload.argv.includes("--song=雨爱"));
-  assert.ok(commands[0].payload.argv.includes("--artist=DJ冷冰冰"));
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song","submit","status"]);
+  assert.deepEqual(commands[0].payload,{title:"雨爱",artist:"DJ冷冰冰"});
+  assert.ok(commands[1].payload.argv.includes("--song=3442281400"));
+  assert.ok(!commands[1].payload.argv.includes("--song=3442281398"));
   assert.equal(requests.length, 1);
 });
 
@@ -898,10 +904,9 @@ test("native QQ voice supplies NetEase song and artist search terms without supp
     assert.equal((await call(id, {mode, song, artist, start:15, seconds:45}, {plugin})).details.state, state);
   }
   const orders = commands.filter(({operation}) => operation !== "status");
-  assert.deepEqual(orders.map(({operation}) => operation), ["submit", "lookup-song", "submit"]);
-  assert.ok(orders[0].payload.argv.includes(`--song=${song}`));
-  assert.ok(orders[0].payload.argv.includes(`--artist=${artist}`));
-  assert.equal(orders[2].payload.song, songId);
+  assert.deepEqual(orders.map(({operation}) => operation), ["lookup-song", "submit", "lookup-song", "submit"]);
+  assert.ok(orders[1].payload.argv.includes(`--song=${songId}`));
+  assert.equal(orders[3].payload.song, songId);
   assert.doesNotMatch(JSON.stringify(commands), /native-qq-voice|--audio/u);
   assert.equal(requests.length, 3);
 });
@@ -924,11 +929,6 @@ for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
         assert.deepEqual(payload,{title:"與愛",artist:"DJ冷冰冰",spokenCandidates:true});
         return {matches:[candidate]};
       }
-      if (operation === "submit" && payload.argv?.includes("--song=與愛")) {
-        assert.equal(payload.spokenCandidates,true);
-        return {error:"网易云找到可能的歌曲\n1. "+candidate.label,state:"needs_song",
-          songIds:[candidate.id],spokenCandidates:true};
-      }
     });
     const {call,receive} = connect("intent-spoken-candidate-"+mode);
     const spoken = `請用${mode === "paid" ? "付費" : "普通"}版翻唱 DJ 冷冰冰的與愛，從第十五秒起試聽四十五秒。`;
@@ -938,6 +938,7 @@ for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
     assert.equal(offered.details.state,"needs_song");
     assert.match(offered.content[0].text,/《雨爱》/u);
     assert.equal(commands.length,1);
+    assert.equal(commands[0].operation,"lookup-song");
     assert.equal((await call(receive("好的"),{choice:1},{plugin})).details.state,"unconfirmed_intent");
     assert.equal((await call(receive("DJ冷冰冰"),{song:candidate.id},{plugin})).details.state,"unproven_song_id");
     assert.equal(commands.length,1);
@@ -1127,16 +1128,20 @@ test("two model approvals cannot submit a corrected title absent from both trans
 
     const order = await call(receive("歌名是《流光纸船》。"),{song:"流光纸船"},{plugin});
     assert.ok(["queued","accepted"].includes(order.details.state));
+    assert.equal(commands[before].operation,"lookup-song");
+    assert.equal(commands[before].payload.title,"流光纸船");
     const {payload} = commands.slice(before).find(command => command.operation === "submit");
     assert.ok(plugin === ordinary ?
-      ["--song=流光纸船","--start=10","--seconds=30"].every(flag => payload.argv.includes(flag)) :
+      ["--song=73001","--start=10","--seconds=30"].every(flag => payload.argv.includes(flag)) :
       payload.song === "73001" && payload.start === 10 && payload.seconds === 30);
     assert.equal(JSON.parse(requests.at(-1).messages[0].content).draft.mode,mode);
   }
 });
 
 test("a single spoken draft leaves a corrected title unset when the sender later supplies the mode", async t => {
-  const {commands,connect}=setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {commands,connect}=setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+    if (operation === "lookup-song") return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
   const direct=connect("voice-single-title-unproven-direct");
   const directText="用普通版翻唱《留光纸船》，从10秒开始试听30秒。";
   const directInput=direct.receive(directText,{kind:"voice",source:"local-whisper",text:directText});
@@ -1157,9 +1162,10 @@ test("a single spoken draft leaves a corrected title unset when the sender later
 
   const order=await call(receive("歌名是《流光纸船》。"),{song:"流光纸船"},{plugin:ordinary});
   assert.equal(order.details.state,"queued");
-  assert.deepEqual(commands.map(({operation}) => operation),["submit","status"]);
-  assert.ok(["--song=流光纸船","--artist=北岛节拍","--start=10","--seconds=30"]
-    .every(flag => commands[0].payload.argv.includes(flag)));
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song","submit","status"]);
+  assert.deepEqual(commands[0].payload,{title:"流光纸船",artist:"北岛节拍"});
+  assert.ok(["--song=73001","--start=10","--seconds=30"]
+    .every(flag => commands[1].payload.argv.includes(flag)));
 });
 
 test("a single spoken paid request needs a genuine title and a separate payment confirmation", async t => {
@@ -1180,7 +1186,9 @@ test("a single spoken paid request needs a genuine title and a separate payment 
 });
 
 test("voice mode selection can keep a trusted draft title that the sender does not repeat", async t => {
-  const {commands,connect,requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {commands,connect,requests} = setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+    if (operation === "lookup-song") return {matches:[{id:"73001",title:"流光纸船"}]};
+  });
   const {call,receive} = connect("voice-mode-for-trusted-title");
   const first = await call(receive("帮我翻唱《流光纸船》，试听30秒。"),{song:"流光纸船",seconds:30},{plugin:ordinary});
   assert.equal(first.details.state,"missing");
@@ -1188,19 +1196,23 @@ test("voice mode selection can keep a trusted draft title that the sender does n
   const input = receive(text,{kind:"voice",source:"asr",text,alternateText:"普通版でお願いします。"});
   const order = await call(input,{mode:"ordinary"},{plugin:ordinary});
   assert.equal(order.details.state,"queued");
-  assert.deepEqual(commands.map(({operation}) => operation),["submit","status"]);
-  assert.ok(commands[0].payload.argv.includes("--song=流光纸船"));
+  assert.deepEqual(commands.map(({operation}) => operation),["lookup-song","submit","status"]);
+  assert.deepEqual(commands[0].payload,{title:"流光纸船"});
+  assert.ok(commands[1].payload.argv.includes("--song=73001"));
   assert.equal(requests.length,3);
 });
 
 test("a one-character quoted title can be verified across two transcriptions", async t => {
-  const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+    if (operation === "lookup-song") return {matches:[{id:"73002",title:"光"}]};
+  });
   const {call,receive} = connect("voice-one-character-title");
   const text = "用普通版翻唱《光》，试听30秒。";
   const input = receive(text,{kind:"voice",source:"asr",text,alternateText:"通常版で『光』を30秒カバーして。"});
   const order = await call(input,{mode:"ordinary",song:"光",seconds:30},{plugin:ordinary});
   assert.equal(order.details.state,"queued");
-  assert.ok(commands[0].payload.argv.includes("--song=光"));
+  assert.deepEqual(commands[0].payload,{title:"光",spokenCandidates:true});
+  assert.ok(commands[1].payload.argv.includes("--song=73002"));
 });
 
 test("a title-only discovery review still rejects a withdrawal or conflicting artist, mode, or range", async t => {
@@ -1302,13 +1314,15 @@ test("a rejected verified voice transcript cannot become a NetEase order through
 });
 
 test("a Japanese request can recover the artist omitted by the dialogue model", async t => {
-  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept","artist":"DJ冷冰冰"}'}));
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept","artist":"DJ冷冰冰"}'}), operation => {
+    if (operation === "lookup-song") return {matches:[{id:"3442281398",title:"雨爱"}]};
+  });
   const {call, receive} = connect("intent-net-ease-japanese-artist");
   const result = await call(receive("普通版で、DJ冷冰冰の《雨爱》を第15秒から45秒間カバーしてください。"),
     {mode:"ordinary", song:"雨爱", start:15, seconds:45}, {plugin:ordinary});
   assert.equal(result.details.state, "queued");
-  assert.ok(commands[0].payload.argv.includes("--song=雨爱"));
-  assert.ok(commands[0].payload.argv.includes("--artist=DJ冷冰冰"));
+  assert.deepEqual(commands[0].payload,{title:"雨爱",artist:"DJ冷冰冰"});
+  assert.ok(commands[1].payload.argv.includes("--song=3442281398"));
 });
 
 test("paid song search keeps the artist separate and submits the exact NetEase result", async t => {
@@ -1519,4 +1533,122 @@ test("a malformed negative or contradictory verdict cannot be overridden by a fa
   }
   assert.equal(requests.length,3);
   assert.equal(commands.length,0);
+});
+
+const track = {id:"11001", title:"Кукушка", label:"《Кукушка》"};
+
+// The plugin test harness uses in-process QQ ingress and worker doubles. The
+// held promises model cancellation before and after the DB commit is initiated.
+for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+  test(`${mode} cancellation during lookup prevents a later DB submit`, {timeout:5000}, async t => {
+    const workerReached = Promise.withResolvers();
+    const lookupReply = Promise.withResolvers();
+    const {commands,connect} = setup(t,()=>({text:'{"decision":"accept"}'}),(operation) => {
+      if (["lookup-song","submit"].includes(operation)) {
+        workerReached.resolve(operation);
+        return lookupReply.promise;
+      }
+      if (operation === "status") return {state:"queued",jobId:"d".repeat(24)};
+    });
+    const {call,receive} = connect("test-cancel-during-lookup-"+mode);
+    const original = call(receive(`Сделайте ${mode} кавер песни Кукушка на 52 секунды.`),
+      {mode,song:track.title,seconds:52},{plugin}).then(value => ({value}),error => ({error}));
+    const operation = await workerReached.promise;
+    let canceled;
+    try {
+      canceled = await call(receive("Отмена, не делайте кавер."),{action:"cancel"},{plugin});
+    } finally {
+      lookupReply.resolve(operation === "lookup-song" ? {matches:[track]} : {state:"queued",jobId:"d".repeat(24)});
+    }
+    const terminal = await original;
+    assert.equal(operation,"lookup-song");
+    assert.equal(canceled.details.state,"cancelled");
+    assert.equal(commands.filter(row => row.operation === "submit").length,0);
+    if (terminal.error) assert.equal(terminal.error.code,"COVER_DRAFT_CHANGED");
+    else assert.ok(["cancelled","conflict","unverified_intent"].includes(terminal.value.details.state));
+  });
+
+  test(`${mode} cancellation reports an in-flight submission truthfully`, {timeout:5000}, async t => {
+    const submitStarted = Promise.withResolvers();
+    const submitReply = Promise.withResolvers();
+    const {commands,connect} = setup(t,()=>({text:'{"decision":"accept"}'}),(operation,payload) => {
+      if (operation === "lookup-song") return {matches:[track]};
+      if (operation === "submit") {
+        submitStarted.resolve(payload);
+        return submitReply.promise;
+      }
+      if (operation === "status") return {state:"queued",jobId:"d".repeat(24)};
+    });
+    const {call,receive} = connect("test-cancel-during-submit-"+mode);
+    const original = call(receive(`Сделайте ${mode} кавер песни Кукушка на 52 секунды.`),
+      {mode,song:track.title,seconds:52},{plugin});
+    const workerRequest = await submitStarted.promise;
+    let canceled;
+    try {
+      canceled = await call(receive("Отмена, не делайте кавер."),{action:"cancel"},{plugin});
+    } finally {
+      submitReply.resolve({state:"queued",jobId:"d".repeat(24)});
+    }
+    const terminal = await original;
+    assert.equal(canceled.details.state,"submission_pending");
+    assert.doesNotMatch(canceled.content[0].text,/已取消|已停止/u);
+    assert.equal(commands.filter(row => row.operation === "submit").length,1);
+    assert.ok(["accepted","queued"].includes(terminal.details.state),terminal.details.state);
+    if (plugin === ordinary) assert.ok(workerRequest.argv.includes("--song="+track.id));
+    else assert.equal(workerRequest.song,track.id);
+  });
+}
+
+for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+  test(`${mode} cancellation reports an unknown submission truthfully even after a repeated cancel`, async t => {
+    const {commands,connect} = setup(t,()=>({text:'{"decision":"accept"}'}),(operation,payload) => {
+      if (operation === "lookup-song") return {matches:[track]};
+      if (operation === "submit" && commands.filter(row=>row.operation==="submit").length === 1) {
+        return {error:"Simulated lost worker acknowledgement"};
+      }
+      if (operation === "status") return {state:"queued",jobId:"d".repeat(24)};
+    });
+    const {call,receive,payloadReply} = connect("test-cancel-after-worker-loss-"+mode);
+    const args = {mode,song:track.title,seconds:52};
+    const originalId = receive(`Сделайте ${mode} кавер песни Кукушка на 52 секунды.`);
+    await assert.rejects(call(originalId,args,{plugin}),/Simulated lost worker acknowledgement/u);
+    const cancelId = receive("Отмена, не делайте кавер.");
+    const cancellation = await call(cancelId,{action:"cancel"},{plugin});
+    assert.equal(cancellation.details.state,"submission_pending");
+    const repeated = await call(cancelId,{action:"cancel"},{plugin});
+    assert.ok(["duplicate","submission_pending"].includes(repeated.details.state));
+    const actualReply = {text:"这次待定点歌已取消。"};
+    const outbound = payloadReply(plugin,cancelId,actualReply);
+    assert.equal(outbound?.payload?.text,cancellation.content[0].text);
+    const retry = await call(originalId,args,{plugin});
+    assert.ok(["duplicate","submission_pending"].includes(retry.details.state));
+    assert.equal(commands.filter(row=>row.operation==="submit").length,1);
+  });
+}
+
+test("a follow-up cannot create a second paid request while the original worker acknowledgement is missing", async t => {
+  const independentTrack = {id:"1911300549",title:"命に嫌われている"};
+  const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}), (operation,payload) => {
+    if (operation === "lookup-song") return {matches:[payload.title === track.title ? track : independentTrack]};
+    if (operation === "submit" && commands.filter(row => row.operation === "submit").length === 1) {
+      return {error:"Simulated lost worker acknowledgement"};
+    }
+  });
+  const {call,receive} = connect("paid-followup-after-worker-loss");
+  const original = receive(`Сделайте платный кавер песни ${track.title} на 52 секунды.`);
+  await assert.rejects(call(original,{mode:"paid",song:track.title,seconds:52}),
+    /Simulated lost worker acknowledgement/u);
+
+  const followup = await call(receive("Ту же песню на 50 секунд."),{seconds:50});
+  assert.equal(followup.details.state,"submission_pending");
+  assert.equal(commands.filter(row => row.operation === "submit").length,1);
+
+  const independent = await call(receive(`別に『${independentTrack.title}』も有料で30秒カバーしてください。`),
+    {action:"new",mode:"paid",song:independentTrack.title,seconds:30});
+  assert.equal(independent.details.state,"accepted");
+  const submissions = commands.filter(row => row.operation === "submit");
+  assert.equal(submissions.length,2);
+  assert.equal(submissions[1].payload.song,independentTrack.id);
+  assert.equal(submissions[1].payload.seconds,30);
+  assert.notEqual(submissions[1].payload.requestKey,submissions[0].payload.requestKey);
 });

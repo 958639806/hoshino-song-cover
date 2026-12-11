@@ -18,6 +18,7 @@ const guidance = [
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
   "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。按名称点歌时把原歌名放在 song，已指定歌手就另填 artist。例如「DJ冷冰冰的《雨爱》」传 {\"song\":\"雨爱\",\"artist\":\"DJ冷冰冰\"}。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本，不要要求重新提供歌名、ID、模式或时长。试听 45 秒传 seconds:45，整曲传 full:true。只有用户明确提了音色才传 voice。参数校验失败时，按 schema 修正本轮调用并读回执。",
   "按翻唱工具的实际回执回复。只有回执明确说明 QQ 账号无权使用付费额度时，才说用户没有付费权限。收到意图核验服务不可用的回执时，说明核验暂时失败和本次没有受理。收到转写分歧或曲目候选时，只核对对应选项。翻唱只通过翻唱工具提交，别改服务文件、直接调用后台脚本或改用其他方式交付。",
+  "收到 submission_pending 时，按回执说明这单已经开始提交，受理结果暂未确认。收到点歌人明确提出的进度查询后再查询，不重复提交。",
   "只用本轮翻唱工具回执报告任务号、曲目、队列状态和 Fish 消耗。取消待定点歌的回执只说明本轮草稿的结果。说明本次取消、核验失败或未入队时，不引用历史任务或猜测其状态和扣费。只有点歌人明确要查询时才调用任务或队列查询。回执没有曲目或实扣数时不猜测。",
 ].join("\n");
 
@@ -105,7 +106,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (receipt) {
     // A lost worker reply can only be retried with the same engine, original
     // arguments and durable request key. Switching engines could charge twice.
-    if (receipt.uncertain && !receipt.order.args.audio && (!fields.action || fields.action === "order" ||
+    if (receipt.uncertain && !receipt.withdrawn && !receipt.order.args.audio && (!fields.action || fields.action === "order" ||
         (fields.action === "confirm" && receipt.order.confirmedPaidVoice)) &&
         engine === receipt.order.mode && (!fields.mode || fields.mode === engine)) {
       return missingAttachment(receipt.order.args, snapshot.requester) || receipt.order;
@@ -118,6 +119,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (latest && receivedAt < latest.receivedAt) return conflict;
   const prior = latest?.closed || latest?.args?.audio ? undefined : latest;
   const proposedAction = fields.action ?? "order";
+  const submissionPending = {kind:"submission_pending", text:"上一条点歌已开始提交，暂时无法确认是否受理。这次没有取消，请查询翻唱进度。"};
+  function priorSubmission() {
+    const submission = prior && read(state.receipts, prior.source);
+    if (submission?.submitting || submission?.uncertain) return submission;
+  }
   const priorIsCurrent = currentDraftSources(prior);
   const verifiedPrior = priorIsCurrent ? prior : undefined;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
@@ -163,6 +169,9 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (outcome === "voice_review_required") return {kind:"unverified_intent",
       text:"语音点歌还未配置意图核验。可以发网易云歌曲链接，或用文字告诉我歌名和翻唱要求。本次没有入队。"};
     if (outcome === "unavailable") return {kind:"unverified_intent", text:"翻唱工具已收到这次请求，但意图核验服务暂时不可用。这次没有入队，请稍后再试。"};
+    if (!["new","cancel"].includes(proposedAction) && priorSubmission()) {
+      return {kind:"submission_pending", text:"上一条点歌已开始提交，暂时无法确认是否受理。这次未重复提交，请查询翻唱进度。"};
+    }
     if (outcome.utterance) {
       utterance = outcome.utterance;
       recording = outcome.recording;
@@ -203,6 +212,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (Object.keys(fields).some(k => k !== "action")) throw new Error("取消待定点歌时只传 action=cancel。");
     const rejected = await authorize({});
     if (rejected) return rejected;
+    const submission = priorSubmission();
+    if (submission) {
+      submission.withdrawn = true;
+      return submissionPending;
+    }
     const text = prior ? "这次待定点歌已取消。" : "当前没有待定点歌。";
     closeDraft({actor, source, receivedAt});
     save(state.receipts, source, {text});
@@ -326,6 +340,31 @@ export function offerSpokenChoices(snapshot, prepared, matches) {
   return {text:`按语音里的歌名，网易云搜到了这些可能的曲目。\n${list}\n可以回复序号、显示的歌名或网易云歌曲链接。已选的翻唱设置会保留。`,songIds};
 }
 
+export function selectCoverSong(snapshot, prepared, found) {
+  assertPreparedCoverCurrent(snapshot, prepared);
+  const matches = (found.matches || []).filter(match => /^[1-9]\d{0,14}$/u.test(String(match.id))).slice(0, 4);
+  const [first] = matches;
+  const {song, artist} = prepared.args;
+  if (matches.length === 1 && first.spokenCandidate !== true) {
+    return {id:String(first.id), title:first.title || song, label:first.label || `《${first.title || song}》`};
+  }
+  if (!first) {
+    const label = `${artist ? `${artist}的` : ""}《${song}》`;
+    return {state:"needs_song", text:`网易云没有找到${label}。可以发网易云歌曲链接，或换个歌名再搜。`};
+  }
+  if (matches.some(match => match.spokenCandidate === true)) {
+    return {state:"needs_song", ...offerSpokenChoices(snapshot, prepared, matches)};
+  }
+  const songIds = matches.map(match => String(match.id));
+  const saved = markCoverChoices(snapshot, prepared, songIds);
+  const list = matches.map((match, index) => `${index + 1}. ${String(
+    match.label || [match.title, match.artist].filter(Boolean).join(" · "),
+  ).slice(0, 300)}`).join("\n");
+  return {state:"needs_song",
+    text:`网易云搜到多个同名结果。\n${list}\n可以直接回复序号、歌手或版本。之前选的模式、音色和范围会保留。`,
+    ...(saved ? {songIds} : {})};
+}
+
 export function assertPreparedCoverCurrent(snapshot, prepared) {
   if (read(state.drafts, prepared.actor) !== prepared.draft) {
     throw Object.assign(new Error("点歌选项已更新，请按最新选择继续。"), {code:"COVER_DRAFT_CHANGED"});
@@ -335,7 +374,7 @@ export function assertPreparedCoverCurrent(snapshot, prepared) {
   }
 }
 
-export async function submitCoverOnce(snapshot, prepared, submit) {
+export async function submitCoverOnce(snapshot, prepared, {plan, assertCurrent, submit}) {
   const actor = identity(snapshot);
   if (!actor || prepared.actor !== actor || prepared.sourceId !== recentSource(snapshot)) {
     throw new Error("点歌与当前 QQ 请求不一致。");
@@ -345,8 +384,18 @@ export async function submitCoverOnce(snapshot, prepared, submit) {
   if (previous?.result) return previous.result;
   if (previous && (!previous.uncertain || previous.order !== prepared)) throw new Error("这条消息的受理状态已更新。");
   if (!previous) assertPreparedCoverCurrent(snapshot,prepared);
-  const entry = {order: prepared};
-  entry.running = Promise.resolve().then(submit);
+  const entry = previous ?? {order:prepared};
+  entry.running = Promise.resolve().then(async () => {
+    if (!entry.payload) {
+      const planned = await plan();
+      if (planned.reply) return planned.reply;
+      entry.payload = planned.payload;
+    }
+    assertCurrent();
+    assertPreparedCoverCurrent(snapshot, prepared);
+    entry.submitting = true;
+    return submit(entry.payload);
+  });
   save(state.receipts, prepared.source, entry);
   try {
     const response = await entry.running;
@@ -359,12 +408,11 @@ export async function submitCoverOnce(snapshot, prepared, submit) {
     }
     return response;
   } catch (err) {
-    if (Array.isArray(err?.songIds) || err?.state === "needs_song" ||
-        ["COVER_DRAFT_CHANGED", "COVER_SOURCE_CHANGED"].includes(err?.code))
-      state.receipts.delete(prepared.source);
-    else entry.uncertain = true;
+    if (entry.submitting) entry.uncertain = true;
+    if (!entry.uncertain) state.receipts.delete(prepared.source);
     throw err;
   } finally {
+    delete entry.submitting;
     delete entry.running;
   }
 }

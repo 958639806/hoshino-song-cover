@@ -474,7 +474,7 @@ def handle(command, data):
         return dict(defaultId=DEFAULT_VOICE, voices=[{"name": v["name"], "id": v["id"]} for v in voice_catalog()])
     if command == "lookup-song":
         return {"matches": lookup_songs(ROOT.parent / "downloads", data.get("title"),
-                                        artist=data.get("artist"), spoken_candidates=True)}
+                                        artist=data.get("artist"), spoken_candidates=data.get("spokenCandidates") is True)}
     if command == "list-deliveries" and not data:
         with contextlib.closing(open_db()) as db, transaction(db):
             return list_deliveries(db)
@@ -516,7 +516,9 @@ def handle(command, data):
                              "ON q.scope=r.scope AND q.key=r.key "
                              "WHERE r.scope=? AND r.key=?", (scope, request)).fetchone()
             reused = row is not None
-            if row is not None and row["input_argv"] != raw_args:
+            # A retried QQ request may now supply the same recording already
+            # pinned by the worker on the first, title-based submission.
+            if row is not None and raw_args not in (row["input_argv"], row["argv"]):
                 raise ValueError("此请求已绑定到其他翻唱参数。")
             if row is None:
                 if selection_error:

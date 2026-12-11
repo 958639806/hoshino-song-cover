@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
-import { coverPrompt, prepareCover, submitCoverOnce, markCoverChoices, offerSpokenChoices,
+import { coverPrompt, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
   markPaidVoiceConfirmation, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
 import { intentModelSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
@@ -66,28 +66,6 @@ function command(api, operation, payload) {
 function payer(api,r) {
   return r?.senderIsOwner === true || (api.pluginConfig?.allowedPayers || []).some(
     a => a.accountId === r?.accountId && a.senderId === r.senderId);
-}
-
-async function plannedPaidSong(api, payload, spokenSong) {
-  const {title,artist,...resolved} = payload;
-  if (!title) return {payload:resolved};
-  const found=await command(api,"lookup-song",{title,...(artist ? {artist} : {}),
-    ...(spokenSong ? {spokenCandidates:true} : {})});
-  const matches=(found.matches || []).filter(m=>/^[1-9]\d{0,14}$/u.test(String(m.id)));
-  const spokenCandidates=matches.some(m=>m.spokenCandidate === true);
-  if (matches.length === 1 && !spokenCandidates) {
-    const [match] = matches;
-    return {payload:{...resolved,song:String(match.id)}, label:match.label || `《${match.title || title}》`,
-      title:match.title || title};
-  }
-  const list=matches.slice(0,4).map((m,i)=>(i+1)+". "+String(
-    m.label || [m.title,m.artist].filter(Boolean).join(" · ")).slice(0,300)).join("\n");
-  const message=spokenCandidates && list ?
-    "按语音里的歌名，网易云搜到了这些可能的曲目。\n"+list+"\n可以回复序号、显示的歌名或网易云歌曲链接，其他选项会保留。" :
-    list ? "网易云搜到多个同名结果。\n"+list+"\n可以直接回复序号、歌手或版本，其他选项会保留。"
-    : "网易云没有找到"+(artist ? artist+"的" : "")+"《"+title+"》。可以发网易云歌曲链接，或换个歌名再搜。";
-  return {state:"needs_song",text:message+"本次未提交收费任务。",songIds:matches.slice(0,4).map(m=>String(m.id)),
-    spokenCandidates};
 }
 
 function sameReceiptSession(binding, session, run, started, details) {
@@ -376,29 +354,33 @@ function createPaidCoverTool(api, toolContext) {
       const {text}=offerSpokenChoices(snapshot,prepared,found.matches);
       return textResult("needs_song",text);
     }
-    const job=await submitCoverOnce(snapshot,prepared,async()=>{
-      const payload={...prepared.args,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route};
-      if (payload.song && !/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(payload.song)) {
-        payload.title=payload.song;
-        delete payload.song;
-      }
-      const planned=await plannedPaidSong(api,payload,prepared.spokenSong);
-      checkCurrent();
-      assertPreparedCoverCurrent(snapshot,prepared);
-      if (planned.state==="needs_song") {
-        markCoverChoices(snapshot,prepared,planned.songIds,planned.spokenCandidates);
-        return planned;
-      }
-      if (prepared.singleVoiceOptions?.size) {
-        const {scope,requestKey,route,...order} = planned.payload;
-        const recording = prepared.recording;
-        const label = planned.label || (recording ?
-          [`《${recording.title}》`, recording.artists[0], recording.album].filter(Boolean).join(" · ") :
-          prepared.args.song);
-        return markPaidVoiceConfirmation(snapshot,prepared,
-          {...order,...(recording ? {song:recording.id} : {})},label,planned.title || recording?.title || prepared.args.song);
-      }
-      return command(api,"submit",planned.payload);
+    const job = await submitCoverOnce(snapshot, prepared, {
+      assertCurrent:checkCurrent,
+      submit:payload => command(api,"submit",payload),
+      async plan() {
+        const {song, artist, ...options} = prepared.args;
+        const order = {...options,song};
+        let selected;
+        if (!/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(song)) {
+          const found = await command(api,"lookup-song",{title:song,...(artist ? {artist} : {}),
+            ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
+          checkCurrent();
+          selected = selectCoverSong(snapshot,prepared,found);
+          if (!selected.id) return {reply:{...selected,text:selected.text+"本次未提交收费任务。"}};
+          order.song = selected.id;
+        }
+        if (prepared.singleVoiceOptions?.size) {
+          checkCurrent();
+          assertPreparedCoverCurrent(snapshot,prepared);
+          const recording = prepared.recording;
+          const label = selected?.label || (recording ?
+            [`《${recording.title}》`, recording.artists[0], recording.album].filter(Boolean).join(" · ") :
+            song);
+          return {reply:markPaidVoiceConfirmation(snapshot,prepared,
+            recording ? {...order,song:recording.id} : order,label,selected?.title || recording?.title || song)};
+        }
+        return {payload:{...order,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route}};
+      },
     });
     if (job.state==="needs_song" || job.state==="awaiting_confirmation") return textResult(job.state,job.text);
     if (job.state==="succeeded") void process[stateKey]?.({scope,jobId:job.jobId,route});

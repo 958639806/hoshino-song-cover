@@ -334,7 +334,7 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
 }
 
 export function rememberQqCoverReceipt(route, result) {
-  if (["cancelled","unverified_intent"].includes(result.kind) && validRoute(route) &&
+  if (["cancelled","submission_pending","unverified_intent"].includes(result.kind) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});
@@ -367,7 +367,9 @@ export function qqCoverToolReply(event,ctx) {
   const r=resolveQqCoverRequester(ctx,runId), {route,text}=reply;
   if (!r || !sameId(r.senderId,route.senderId) || r.sourceMessageId!==route.sourceMessageId) return;
   if (coverTool) {
-    if (reply.kind!=="cancelled" || args?.action!=="cancel") coverReceipts.delete(keyFor(route.accountId,runId));
+    if (args?.action!=="cancel" || !["cancelled","submission_pending"].includes(reply.kind)) {
+      coverReceipts.delete(keyFor(route.accountId,runId));
+    }
     return;
   }
   // The message tool is a separate outbound lane. Only rewrite plain text
