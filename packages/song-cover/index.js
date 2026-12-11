@@ -12,6 +12,7 @@ import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, cap
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 import { coverPrompt, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
   submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
+import { isDecimalSong, numericSongId, songSourceSchema } from "./intent-review.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -38,6 +39,7 @@ const parameters = {
     jobId: { type: "string", pattern: "^[a-f0-9]{24}$", description: "在原 QQ 会话查询此任务；明确要领取时加 collect:true" },
     collect: { type: "boolean", const: true, description: "用户明确要求领取或重发成品时，与 jobId 一起传" },
     song: { type: "string", minLength: 1, maxLength: 2048, description: "网易云歌曲链接、明确的网易云歌曲 ID，或要在网易云搜索的原歌名" },
+    songSource: songSourceSchema,
     artist: { type: "string", minLength: 1, maxLength: 160, description: "点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。" },
     choice: { type: "integer", minimum: 1, maximum: 4, description: "点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
     lyrics: { type: "string", description: "可选的原文 LRC 附件绝对路径" },
@@ -67,6 +69,14 @@ function validateOrderFields(args) {
 
 function workerArguments(args) {
   if (!args.song?.trim()) throw new Error(songSourceHelp);
+  let song = args.song;
+  if (args.songSource === "title") {
+    if (!isDecimalSong(song)) throw new Error("只有纯数字歌名可以指定 songSource=title。");
+    song = "https://music.163.com/#/search?s=" + encodeURIComponent(song.trim());
+  } else if (args.songSource === "id") {
+    song = numericSongId(song);
+    if (!song) throw new Error("请提供有效的网易云歌曲 ID。");
+  }
   if (args.full && args.seconds != null) throw new Error("请选择整首或选段时长。");
   if (args.backingDb != null && args.backingTrimDb != null) throw new Error("请选择自动配平微调或固定增益。");
   if (args.voice !== undefined) {
@@ -81,7 +91,8 @@ function workerArguments(args) {
   };
   const argv = [];
   for (const [key, flag] of Object.entries(flags)) {
-    if (args[key] != null) argv.push(flag + "=" + String(args[key]));
+    const value = key === "song" ? song : args[key];
+    if (value != null) argv.push(flag + "=" + String(value));
   }
   if (args.full) argv.push("--full");
   return argv;
@@ -466,7 +477,8 @@ export default definePluginEntry({
                   let order = prepared.recording ? {...args, song:prepared.recording.id} : args;
                   let selected;
                   const song = args.song.trim();
-                  if (!/^(?:[a-z][\w+.-]*:\/\/|[a-z]:[/\\]|[/\\]|\p{Nd}+$)/iu.test(song)) {
+                  if (args.songSource === "title" || (!numericSongId(song) &&
+                      !/^(?:[a-z][\w+.-]*:\/\/|[a-z]:[/\\]|[/\\])/iu.test(song))) {
                     const found = await jobCommand(api, "lookup-song", {title:song,
                       ...(args.artist ? {artist:args.artist} : {}),
                       ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
@@ -475,6 +487,7 @@ export default definePluginEntry({
                     if (!selected.id) return {reply:selected};
                     order = {...args, song:selected.id};
                     delete order.artist;
+                    delete order.songSource;
                   }
                   const range = holdCoverRange(snapshot, prepared, selected ?? prepared.recording);
                   if (range) return {reply:range};

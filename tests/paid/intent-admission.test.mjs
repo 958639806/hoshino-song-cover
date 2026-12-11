@@ -30,9 +30,9 @@ function setup(t, complete, handleCommand) {
     assert.equal(url.pathname, "/api/song/detail/");
     const [id] = JSON.parse(url.searchParams.get("ids"));
     if (id === 99999) return new Response(null, {status:503});
-    const names = {73001:"流光纸船", 1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱",
+    const names = {505:"A Different Recording", 73001:"流光纸船", 73002:"505", 1911300549:"命に嫌われている", 3442281398:"雨爱", 3442281400:"雨爱",
       3442281401:"雨爱", 3442281402:"雨爱", 3442281403:"雨爱"};
-    const artists = {73001:"北岛节拍", 3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰",
+    const artists = {73001:"北岛节拍", 73002:"Arctic Monkeys", 3442281398:"DJ冷冰冰", 3442281400:"DJ冷冰冰",
       3442281401:"DJ冷冰冰", 3442281402:"DJ冷冰冰", 3442281403:"DJ冷冰冰", 11001:"其他歌手", 11002:"カンザキイオリ"};
     const albums = {3442281398:"雨爱", 3442281400:"深夜特别版", 3442281401:"愛", 3442281402:"愛", 3442281403:"𠮷"};
     return Response.json({songs:[{id, name:names[id] ?? title,
@@ -891,6 +891,62 @@ test("a QQ requester can give a song ID in Unicode digits or in an exact NetEase
   }
   assert.equal(requests.length, 4);
   assert.deepEqual(commands.map(({payload}) => payload.song), [songId, songId, songId, songId]);
+});
+
+test("a decimal title stays a search across modes, while a declared numeric ID pins the recording", async t => {
+  const {commands, connect} = setup(t, request => {
+    const {proposal, draft, recording} = JSON.parse(request.messages[0].content);
+    if (proposal.songSource === "title") {
+      assert.equal(recording, undefined);
+      if (proposal.mode) assert.equal(draft.songSource, "title");
+    } else {
+      assert.equal(proposal.songSource, "id");
+      assert.equal(recording.id, "505");
+      assert.equal(recording.title, "A Different Recording");
+    }
+    return {text:'{"decision":"accept"}'};
+  }, operation => operation === "lookup-song" ? {matches:[{id:"73002",title:"505"}]} : undefined);
+  const {call, receive} = connect("numeric-title-and-id");
+  const first = await call(receive("Peux-tu reprendre « 505 » d’Arctic Monkeys pendant 45 secondes ?"),
+    {song:"505",artist:"Arctic Monkeys",seconds:45}, {plugin:ordinary});
+  assert.equal(first.details.state, "missing");
+  const paidChoice = receive("有料版でお願いします。");
+  const misread = await call(paidChoice, {mode:"paid",song:"505",songSource:"id"});
+  assert.equal(misread.details.state, "unproven_song_id");
+  assert.deepEqual(commands, []);
+  const paidResult = await call(paidChoice, {mode:"paid"});
+  assert.equal(paidResult.details.state, "accepted");
+  assert.deepEqual(commands[0], {operation:"lookup-song",payload:{title:"505",artist:"Arctic Monkeys"}});
+  assert.equal(commands[1].payload.song, "73002");
+  assert.equal(Object.hasOwn(commands[1].payload, "songSource"), false);
+  const idResult = await call(receive("普通版翻唱网易云歌曲 ID ٥٠٥，试听 45 秒。"),
+    {action:"new",mode:"ordinary",song:"٥٠٥",songSource:"id",seconds:45}, {plugin:ordinary});
+  assert.equal(idResult.details.state, "queued");
+  assert.equal(commands.filter(({operation})=>operation === "lookup-song").length, 1);
+  assert.ok(commands[2].payload.argv.includes("--song=505"));
+});
+
+test("ordinary decimal titles reach song lookup, while rejected title requests and guessed IDs do not submit", async t => {
+  const {commands, connect, requests} = setup(t, request => {
+    const {proposal, utterance, recording} = JSON.parse(request.messages[0].content);
+    assert.equal(proposal.song, "００５");
+    assert.equal(proposal.songSource, "title");
+    assert.equal(recording, undefined);
+    return {text:utterance.text.includes("しないで") ? '{"decision":"reject"}' : '{"decision":"accept"}'};
+  }, operation => operation === "lookup-song" ? {matches:[{id:"73002",title:"００５"}]} : undefined);
+  const {call, receive} = connect("ordinary-decimal-title");
+  const titleOrder = {action:"new",mode:"ordinary",song:"００５",songSource:"title",seconds:45};
+  const refused = await call(receive("『００５』を普通版で45秒カバーしないで。"), titleOrder, {plugin:ordinary});
+  assert.equal(refused.details.state, "unconfirmed_intent");
+  const guessed = await call(receive("Please make a paid cover of Arctic Monkeys' “505”."),
+    {action:"new",mode:"paid",song:"73002",songSource:"id"});
+  assert.equal(guessed.details.state, "unproven_song_id");
+  assert.deepEqual(commands, []);
+  assert.equal(requests.length, 1);
+  const order = await call(receive("『００５』を普通版で45秒カバーしてください。"), titleOrder, {plugin:ordinary});
+  assert.equal(order.details.state, "queued");
+  assert.deepEqual(commands[0], {operation:"lookup-song",payload:{title:"００５"}});
+  assert.ok(commands[1].payload.argv.includes("--song=73002"));
 });
 
 test("both engines submit the recording already verified from a NetEase short link", async t => {

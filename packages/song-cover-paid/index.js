@@ -7,7 +7,7 @@ import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-
 import { isDeepStrictEqual } from "node:util";
 import { coverPrompt, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
   markPaidVoiceConfirmation, songSourceHelp } from "./cover-dialog.js";
-import { intentModelSchema } from "./intent-review.js";
+import { intentModelSchema, numericSongId, songSourceSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
   rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
@@ -20,6 +20,7 @@ const schema = {type:"object",additionalProperties:false,properties:{
   action:{type:"string",enum:["order","new","replace","confirm","cancel","status","queue","collect","voices"],description:"默认 order。另开点歌用 new，保留模式和范围换曲用 replace。对现有待确认的付费点歌表示同意时，只传 confirm。status 可省略任务号查询最近一单。"},
   mode:{type:"string",enum:["ordinary","paid"],description:"只传点歌人已明确选择的模式。"},
   song:{type:"string",minLength:1,maxLength:2048,description:"用户指定的歌名、网易云歌曲 ID 或网易云链接。"},
+  songSource:songSourceSchema,
   artist:{type:"string",minLength:1,maxLength:160,description:"点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。"},
   choice:{type:"integer",minimum:1,maximum:4,description:"点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
   start:{type:"number",minimum:0},seconds:{type:"number",exclusiveMinimum:0},full:{type:"boolean"},
@@ -360,11 +361,11 @@ function createPaidCoverTool(api, toolContext) {
       signal,
       submit:payload => command(api,"submit",payload),
       async plan() {
-        const {song, artist, ...options} = prepared.args;
+        const {song, songSource, artist, ...options} = prepared.args;
         const recording = prepared.recording;
         const order = {...options,song:recording?.id ?? song};
         let selected;
-        if (!/^(?:[1-9]\d{0,14}$|https?:\/\/)/iu.test(song)) {
+        if (songSource === "title" || (!numericSongId(song) && !/^https?:\/\//iu.test(song))) {
           const found = await command(api,"lookup-song",{title:song,...(artist ? {artist} : {}),
             ...(prepared.spokenSong ? {spokenCandidates:true} : {})});
           checkCurrent();

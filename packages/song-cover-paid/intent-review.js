@@ -13,6 +13,7 @@ export const coverIntentPrompt = [
   "Compare the proposed mode, action, song, voice, range and all other supplied options to the request. Preserve song identity, edition, and specified artist. Allow ordinary translations of option names and number formats. An explicitly chosen song ID from draft.songIds resolves the draft's track choice. Do not guess a song ID, variant, time range, mode or voice. An unset mode or song in a draft is fine when the request leaves it unknown. Default render settings do not need to be proposed.",
   "For typed requests, check both directions: every proposed value must be authorized, and every explicit rendering requirement must be represented by a matching value in the proposal. Reject omissions as well as wrong values. For example, a named voice needs proposal.voice, a requested full song needs proposal.full=true, an explicit positive start needs proposal.start, and a request to reduce the backing track by 6 dB relative to the automatic mix needs proposal.backingTrimDb=-6. A requested paid vocal boost needs proposal.louder=true. If the selected tool cannot express a required option, reject; defaults cannot stand in for settings the sender explicitly requested. The existing artist completion and paid confirmation with pinned settings have their own rules.",
   "Use a song ID only when the sender supplies a matching ID or link or chooses a uniquely identified, previously displayed search result. A title and artist alone can match several versions and must be handled as a search. When resolvedRecording identifies the same recording as the proposed song, the host has already pinned it from this sender's draft. A continuation that addresses another option need not restate the song. Still reject changes to the song identity that the proposal does not honor.",
+  "For a song made entirely of digits, distinguish a literal title from a NetEase ID by what the sender means. proposal.songSource=title searches the exact title, including its digit script. Catalog recording metadata is intentionally absent for a title search. For example, 'Make a paid 45-second cover of “505” by Arctic Monkeys' authorizes song='505', songSource='title', artist='Arctic Monkeys', mode='paid' and seconds=45. A matching verified draft can carry a numeric title forward. proposal.songSource=id chooses a recording by ID. Approve a numeric reference as an ID only when the sender means an ID or selects a displayed result. A number supplied as a title, duration, or option is not an ID.",
   "If proposal.choice is present, accept only if the current sender selects that exact displayed one-based result number in draft.songIds. That verified choice supplies the song ID; the sender need not repeat it.",
   "A proposed song title with no recording metadata is a NetEase search query. If the sender clearly requests a cover and the query preserves the title in their words, approve the search even if the transcribed title looks unusual or probably misspelled. The catalog never automatically selects a phonetic-only match. Reject replacing the query with a merely similar-sounding title. Spacing and punctuation differences in an otherwise identical artist name are fine. When draft.spokenCandidates is true, the displayed matches are suggestions. Require the current sender to select the result by its number, distinctly identifiable title, or an explicit NetEase song reference. A bare yes, a mode, or the already given artist or misheard query alone does not select a suggestion.",
   "When proposal.lookupOnly is true, approval allows only retrieving NetEase candidates. It cannot submit a cover, render audio, or charge credits. Approve a clear, unwithdrawn cover request whose search keeps the exact transcribed title and other supplied options, even if that title has no catalog identity yet. Reject quotes, lyrics, questions, refusals, and stated uncertainty between songs. Do not allow a title substitution.",
@@ -175,13 +176,30 @@ function catalogLabel(value) {
 }
 
 const songIdPattern = /^[1-9][0-9]{0,14}$/u;
+const decimalSong = /^\p{Nd}+$/u;
+export const songSourceSchema = {
+  type: "string", enum: ["title", "id"],
+  description: "仅在 song 全是数字时填写。数字是歌名（如《1989》）用 title，明确用网易云歌曲 ID 时用 id。"
+};
+
+export function isDecimalSong(song) {
+  return typeof song === "string" && decimalSong.test(song.trim());
+}
+
+export function numericSongId(song) {
+  if (!isDecimalSong(song)) return undefined;
+  const id = decimalDigits(song.trim());
+  return songIdPattern.test(id) ? id : undefined;
+}
+
 const neteaseHosts = new Set(["music.163.com", "y.music.163.com", "163cn.tv"]);
 const urlPattern = /https?:\/\/[^\s<>"'`。，、！：；？¿¡،؛؟…\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Extended_Pictographic}\p{Cf}]+/giu;
 
 function songReference(value) {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
-  if (songIdPattern.test(text)) return { id: text };
+  const numericId = numericSongId(text);
+  if (numericId) return { id: numericId };
   if (!/^https?:\/\//iu.test(text)) return undefined;
   let url;
   try { url = new URL(text); } catch { return undefined; }
@@ -225,7 +243,8 @@ function transcriptsOf({text, alternateText}) {
 
 function hasSongReference(reference, data, utterance, approvedDraftUtterances) {
   if (!reference || transcriptsOf(utterance).every(text => containsSongReference(text, reference))) return true;
-  if (data.proposal.action !== "order" || data.proposal.song !== data.draft?.song || data.draft.songIds) return false;
+  if (data.proposal.action !== "order" || data.proposal.song !== data.draft?.song ||
+      data.draft.songIds || data.draft.songSource === "title") return false;
   // A previously reviewed draft can retain the ID of a selected NetEase result.
   if (data.proposal.choice === undefined && reference.id &&
       data.resolvedRecording?.id === reference.id && approvedDraftUtterances.length) return true;
@@ -252,7 +271,20 @@ function hasSpokenTitle(text, song) {
   return Boolean(title && foldedLabel(text).includes(title));
 }
 
-const catalogLabelDelimiters = ["「」", "『』", "《》", "〈〉", "【】", "«»", "‹›", "“”", "‘’", "„“", '""', "''", "()", "[]"];
+const titleQuotes = ["「」", "『』", "《》", "〈〉", "【】", "«»", "‹›", "“”", "‘’", "„“", '""', "''"];
+const catalogLabelDelimiters = [...titleQuotes, "()", "[]"];
+
+function quotesDecimalTitle(text, song) {
+  const number = song.normalize("NFKC").trim();
+  const normalized = text.normalize("NFKC");
+  return titleQuotes.some(([open, close]) => {
+    const fragments = normalized.split(open.normalize("NFKC")).slice(1);
+    return fragments.some(fragment => {
+      const end = fragment.indexOf(close.normalize("NFKC"));
+      return end > 0 && fragment.slice(0, end).trim() === number;
+    });
+  });
+}
 
 function spokenCatalogChoice(text, candidates, requireTitle) {
   const folded = foldedLabel(text);
@@ -290,12 +322,17 @@ export function reviewableCoverOptions({ lyrics, ...options }) {
 
 export async function reviewCoverIntent(api, snapshot, data, signal, approvedDraftUtterances = []) {
   const {song} = data.proposal;
-  let reference = songReference(song);
+  const utterance = readQqCoverUtterance(snapshot);
+  const transcripts = utterance ? transcriptsOf(utterance) : [];
+  const inferDecimalTitle = !data.proposal.songSource && !data.draft?.songIds && !data.resolvedRecording &&
+    data.proposal.choice === undefined && utterance?.kind === "text" && isDecimalSong(song) &&
+    transcripts.every(text => quotesDecimalTitle(text, song));
+  if (inferDecimalTitle) data.proposal.songSource = "title";
+  const {songSource} = data.proposal;
+  let reference = songSource === "title" ? undefined : songReference(song);
   if (!reference && typeof song === "string" && /^[a-z][a-z\d+.-]*:\/\//iu.test(song.trim())) {
     return "unsupported_song_link";
   }
-  const utterance = readQqCoverUtterance(snapshot);
-  const transcripts = utterance ? transcriptsOf(utterance) : [];
   const canLookUpSpokenTitle = utterance?.kind === "voice" && !reference &&
     (!data.draft?.songIds?.length || data.proposal.action !== "order") &&
     ["order", "new", "replace"].includes(data.proposal.action) && typeof song === "string";
@@ -325,7 +362,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   let referenceProven = fromDisplayedChoice || hasSongReference(reference, data, utterance, approvedDraftUtterances);
   let recording;
   let artistConflicts = false;
-  let replacementSong;
+  let replacementSong = inferDecimalTitle ? {song, songSource} : undefined;
   if ((!reference || !referenceProven) && data.proposal.action === "order" && data.draft?.songIds?.length &&
       typeof data.proposal.song === "string") {
     if (reference && !data.draft.songIds.includes(reference.id)) return "unproven_song_id";
@@ -347,13 +384,15 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       recording = selected;
       reference = {id:recording.id};
       referenceProven = true;
-      replacementSong = recording.id;
+      replacementSong = {song:recording.id};
       data.proposal.song = recording.id;
+      delete data.proposal.songSource;
     } else if (reference) {
       return "unproven_song_id";
     }
   }
   if (reference) {
+    if (songSource === "id" && !referenceProven) return "unproven_song_id";
     try { recording ||= await lookupRecording(reference, reviewSignal); }
     catch { /* A missing catalog answer cannot establish recording identity. */ }
     if (!recording) return "catalog_unavailable";
@@ -364,8 +403,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       if (!transcripts.every(text => hasLabel(foldedLabel(text), labels))) {
         return "unproven_song_id";
       }
-      replacementSong = recording.title;
-      data.proposal.song = replacementSong;
+      replacementSong = {song:recording.title, ...(isDecimalSong(recording.title) ? {songSource:"title"} : {})};
+      Object.assign(data.proposal,replacementSong);
       reference = undefined;
       recording = undefined;
       referenceProven = true;
@@ -402,7 +441,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
         "There are displayed NetEase candidates but the proposal chooses none. If the reply only changes the range of this pending cover, accept the exact changed range with the same song query and mode. This only saves the options while waiting for a recording choice. 'The first 45 seconds' describes the range, not candidate one. Reject directions quoted or about other material, and reject any omitted, wrong or invented setting.",
       !proposal.mode && ["order", "new", "replace"].includes(proposal.action) &&
         "The proposal has no mode, so even an accept verdict only saves pending fields for the sender. It cannot submit a cover. For a clear request with no mode specified, accept saving the exact song and options so the bot can ask which mode to use. Absence of a mode is expected at this stage and is not a reason to reject. Continue to reject guesses, inquiries, quotes, conditions and withdrawn requests.",
-      !canAddArtist && "Do not include the artist field for this proposal.",
+      !canAddArtist && "Do not add an artist field to the JSON verdict. Verify any artist already supplied in proposal.",
       rangeFields.length && [
         `An accept response may include a confirmedRangeFields array using only these keys: ${rangeFields.join(", ")}.`,
         "The host has asked the sender to confirm or correct an unverified voice range in their pending draft. A typed reply can settle it by stating the desired range without repeating any other confirmed settings or requesting a new order. When the sender gives a new value now, verify it against the proposal and prefer it over the old draft value. This is true even when the reply is a short answer or also selects a recording.",
