@@ -14,6 +14,8 @@ registerHooks({resolve(specifier, context, next) {
 
 const paid = (await import("../../packages/song-cover-paid/index.js")).default;
 const ordinary = (await import("../../packages/song-cover/index.js")).default;
+const {normalizeNeteaseSongReference, singleNeteaseSongLink} =
+  await import("../../packages/song-cover/intent-review.js");
 const sourceReader = Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1");
 const title = "夜の紙ひこうき";
 const paidPreview = {mode:"paid", song:title, seconds:45};
@@ -2601,6 +2603,75 @@ test("a copied NetEase song share supplies one verified link while retaining ful
   assert.ok(requests.some(request => JSON.parse(request.messages[0].content).utterance.text === withdraw));
   assert.equal(commands.filter(({operation}) => operation === "lookup-song").length, 0);
   assert.equal(commands.filter(({operation}) => operation === "submit").length, 6);
+});
+
+test("plain Han text joined to an app song link remains in the independently reviewed QQ request", async t => {
+  const short = "https://163cn.tv/bmgc471t";
+  const direct = "https://music.163.com/#/song?id=1911300549";
+  const wideDirect = "ｈｔｔｐｓ：／／ｍｕｓｉｃ．１６３．ｃｏｍ／＃／ｓｏｎｇ？ｉｄ＝１９１１３００５４９";
+  const heading = "分享カンザキイオリ的单曲《命に嫌われている (被生命所厌恶)》: ";
+  const attribution = " (来自@网易云音乐)";
+  const shortRequest = short + "翻唱下";
+  const fullwidthRequest = heading + wideDirect + "给我反潮一下" + attribution;
+  const shortRefusal = heading + short + "不要翻唱" + attribution;
+  const longRefusal = direct + "先不翻唱";
+  const rows = [
+    [shortRequest, short, {song:short}, "queued"],
+    [fullwidthRequest, direct, {}, "queued"],
+    [shortRefusal, short, {song:shortRefusal}, "unconfirmed_intent"],
+    [longRefusal, direct, {song:direct}, "unconfirmed_intent"],
+  ];
+  const {commands, connect, requests} = setup(t, request => {
+    const {proposal, recording, referenceProven, utterance, requestText} = JSON.parse(request.messages[0].content);
+    const matching = rows.find(row => row[0] === utterance.text);
+    assert.ok(matching, "the reviewer receives the exact QQ source");
+    assert.equal(proposal.song, matching[1]);
+    assert.equal(referenceProven, true);
+    assert.equal(recording.id, "1911300549");
+    assert.equal(requestText, undefined, "do not remove the joined comment as app metadata");
+    return {text:JSON.stringify({decision:matching[3] === "queued" ? "accept" : "reject"})};
+  });
+  for (const [index, [message, link, fields, state]] of rows.entries()) {
+    assert.equal(singleNeteaseSongLink(message), link);
+    const {call, receive} = connect("joined-han-song-link-" + index);
+    assert.equal((await call(receive(message), fields, {plugin:ordinary})).details.state, state);
+  }
+  assert.equal(requests.length, rows.length);
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 2);
+});
+
+test("joined Han text does not relax NetEase URL trust or rewrite ambiguous URLs", async t => {
+  const short = "https://163cn.tv/bmgc471t";
+  const direct = "https://music.163.com/#/song?id=1911300549";
+  const longAppLink = direct + "&userid=11001";
+  const foreign = "https://outside.invalid/song?id=1911300549翻唱";
+  const lookalike = "https://music.163.com例.example/song?id=1911300549翻唱";
+  const malformed = "https://music.163.com/#/song?id=abc翻唱";
+  const encoded = short + "%E5%94%B1";
+  assert.equal(normalizeNeteaseSongReference(encoded), encoded);
+  assert.equal(normalizeNeteaseSongReference(longAppLink), longAppLink);
+  assert.equal(normalizeNeteaseSongReference(longAppLink + "翻唱"), longAppLink + "翻唱");
+  assert.equal(normalizeNeteaseSongReference(short + "?id=abc翻唱"), short + "?id=abc翻唱");
+  for (const song of [foreign, lookalike, malformed]) {
+    assert.equal(singleNeteaseSongLink(song), undefined);
+    assert.equal(normalizeNeteaseSongReference(song), song);
+  }
+  const multiple = "分享某人的单曲《某首歌》: " + short + "翻唱 " + direct + " (来自@网易云音乐)";
+  const gluedMultiple = short + "翻唱" + foreign;
+  for (const song of [multiple, gluedMultiple]) {
+    assert.equal(singleNeteaseSongLink(song), undefined);
+    assert.equal(normalizeNeteaseSongReference(song), song);
+  }
+  const {commands, connect, requests} = setup(t, () => assert.fail("unsupported URLs must not reach review"));
+  for (const [index, song] of [foreign, lookalike, malformed, multiple, gluedMultiple].entries()) {
+    const {call, receive} = connect("joined-han-invalid-song-link-" + index);
+    assert.equal((await call(receive(song), {song}, {plugin:ordinary})).details.state, "unsupported_song_link");
+  }
+  const {call, receive} = connect("joined-han-other-url-concatenated");
+  assert.equal((await call(receive(gluedMultiple), {song:short}, {plugin:ordinary})).details.state,
+    "unproven_song_id");
+  assert.equal(requests.length, 0);
+  assert.equal(commands.length, 0);
 });
 
 test("multilingual punctuation ends a NetEase link without consuming its query or fragment", async t => {

@@ -273,6 +273,8 @@ const appSharePrefix = /^分享[^\r\n]{1,100}的单曲\s*《[^\r\n]{1,160}》\s*
 const appShareAttribution = /[（(]\s*(?:来自\s*[@＠]?|[@＠])\s*网易云音乐\s*[）)]/u;
 const appShareInstructions = /复制这段文字打开网易云音乐[，,]\s*立即收听/u;
 const trailingLinkPunctuation = /^[\s，,。.!！?？;；]*$/u;
+const neteaseLinkBeforeHan = /^https?:\/\/(?:163cn\.tv\/[a-z0-9_-]+|(?:y\.)?music\.163\.com\/(?:#\/)?(?:m\/)?song\/?\?id=[1-9][0-9]{0,14})(?=\p{Script=Han})/iu;
+const plainHanComment = /^\p{Script=Han}[\p{Script=Han}\p{M}\p{Nd}~.,!?;]*$/u;
 
 function looksLikeNeteaseShare(value) {
   return appSharePrefix.test(value) || appShareAttribution.test(value) || appShareInstructions.test(value);
@@ -282,8 +284,16 @@ function asciiWidth(text) {
   return text.replace(/[\uff01-\uff5e]/gu, character => String.fromCharCode(character.charCodeAt(0) - 0xfee0));
 }
 
+function songLinkTokenEnd(token) {
+  // Split chat text only after the app's short slug or plain numeric song URL.
+  // Leave encoded paths, extra query fields, and other URLs uninterpreted.
+  const ascii = asciiWidth(token);
+  const link = neteaseLinkBeforeHan.exec(ascii)?.[0];
+  return link && plainHanComment.test(ascii.slice(link.length)) ? link.length : token.length;
+}
+
 function normalizeSongLinkToken(token) {
-  return asciiWidth(token).replace(/[.,!?;]+$/u, "");
+  return asciiWidth(token.slice(0, songLinkTokenEnd(token))).replace(/[.,!?;]+$/u, "");
 }
 
 function songReference(value) {
@@ -291,6 +301,8 @@ function songReference(value) {
   const text = asciiWidth(value.trim());
   const numericId = numericSongId(text);
   if (numericId) return { id: numericId };
+  const joinedLink = neteaseLinkBeforeHan.exec(text)?.[0];
+  if (joinedLink && /https?:\/\//iu.test(text.slice(joinedLink.length))) return undefined;
   const hostname = /^https?:\/\/([a-z0-9.]+)(?::[0-9]+)?(?=[/?#]|$)/iu.exec(text)?.[1];
   if (!neteaseHosts.has(hostname?.toLowerCase())) return undefined;
   let url;
@@ -356,7 +368,7 @@ function coverRequestOutsideShare(text) {
   const [link, other] = text.matchAll(urlPattern);
   if (!link || other) return undefined;
   const beforeLink = text.slice(0, link.index);
-  const afterLink = text.slice(link.index + link[0].length);
+  const afterLink = text.slice(link.index + songLinkTokenEnd(link[0]));
   const heading = /分享[^\r\n]{1,100}?的单曲\s*《[^》\r\n]{1,160}》\s*[:：]\s*$/u.exec(beforeLink);
   const attribution = appShareAttribution.exec(afterLink.trimStart());
   if (!heading || attribution?.index !== 0) return undefined;
