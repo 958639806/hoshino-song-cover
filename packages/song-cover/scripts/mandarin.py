@@ -312,6 +312,75 @@ def partial_syllable_landmarks(phones, original, views, duration, ctc_peaks):
     return np.column_stack((marks, timed))
 
 
+def estimated_landmarks(wave, rate, phones, begin, end, signal_start, template=None):
+    """Place syllables inside an LRC line when acoustic word recognition fails.
+
+    Repeated lyrics reuse the normalized rhythm of an earlier verified line.
+    New lyrics combine the LRC span with local energy onsets. The third column
+    marks these as timing-only estimates so callers can tune them while keeping
+    the evidence distinction visible in their reports.
+    """
+    count = len(phones)
+    if not count:
+        return None
+    duration = len(wave) / rate
+    left = max(0., min(duration, begin-signal_start))
+    right = max(left, min(duration, end-signal_start))
+    minimum = max(.24, .055*count)
+    if right-left < minimum:
+        right = min(duration, left+minimum)
+    if right-left < .12:
+        return None
+
+    if template is not None and len(template) == count:
+        source = np.asarray(template, dtype=float)
+        span = source[-1] - source[0]
+        if np.isfinite(source).all() and span > .05:
+            normalized = (source-source[0])/span
+            times = left + normalized*(right-left)
+            times[0], times[-1] = left+.025, right-.025
+            return np.column_stack((times, np.full(count, .18), np.ones(count)))
+
+    hop = max(1, round(.005*rate))
+    frames = wave[:len(wave)//hop*hop].reshape(-1, hop)
+    energy = np.sqrt((frames**2).mean(axis=1))
+    log_energy = np.log(energy+1e-7)
+    onset = np.maximum(0., np.diff(log_energy, prepend=log_energy[0]))
+    onset = np.convolve(onset, np.ones(3)/3., mode="same")
+    times = (np.arange(len(energy))+.5)*hop/rate
+    interval = (right-left)/count
+    radius = min(.14, interval*.38)
+    selected = []
+    for index in range(count):
+        expected = left+(index+.5)*interval
+        nearby = np.flatnonzero((times >= max(left, expected-radius))
+                                & (times <= min(right, expected+radius)))
+        if not len(nearby):
+            selected.append(expected)
+            continue
+        local = nearby
+        score = onset[local]+.12*np.maximum(0., log_energy[local])
+        score -= .55*np.abs(times[local]-expected)/max(radius, 1e-6)
+        selected.append(float(times[local[np.argmax(score)]]))
+
+    uniform = left+(np.arange(count)+.5)*interval
+    estimated = .70*np.asarray(selected)+.30*uniform
+    minimum_gap = min(.09, (right-left)/max(1, count*1.35))
+    estimated[0] = max(left+.025, estimated[0])
+    estimated[-1] = min(right-.025, estimated[-1])
+    for index in range(1, count):
+        estimated[index] = max(estimated[index], estimated[index-1]+minimum_gap)
+    overflow = estimated[-1]-(right-.025)
+    if overflow > 0:
+        estimated -= overflow
+    for index in range(count-2, -1, -1):
+        estimated[index] = min(estimated[index], estimated[index+1]-minimum_gap)
+    estimated[0] = max(left+.025, estimated[0])
+    if np.any(np.diff(estimated) <= 0):
+        return None
+    return np.column_stack((estimated, np.full(count, .18), np.ones(count)))
+
+
 
 class MandarinAligner(PhoneAligner):
     def __init__(self, folder):

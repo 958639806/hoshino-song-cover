@@ -54,6 +54,37 @@ class PublicWorker(unittest.TestCase):
         self.assertEqual(int((marks[:,1] > .12).sum()), 6)
         self.assertTrue(np.all(np.diff(marks[:,0]) > 0))
 
+    def test_mandarin_lrc_fallback_keeps_estimated_syllables_distinct(self):
+        with patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
+                SessionOptions=MagicMock, InferenceSession=MagicMock, CPUExecutionProvider="CPU")}):
+            from mandarin import estimated_landmarks
+        rate = 1000
+        wave = np.zeros(rate*4, dtype=np.float32)
+        for at in (1.12, 1.58, 2.03):
+            wave[round(at*rate):round(at*rate)+10] = 1.
+        phones = ["wo", "ai", "ni"]
+        marks = estimated_landmarks(wave, rate, phones, 1.0, 2.5, 0.)
+        self.assertIsNotNone(marks)
+        self.assertEqual(marks.shape, (3, 3))
+        self.assertTrue(np.all(np.diff(marks[:,0]) > 0))
+        self.assertTrue(np.all((marks[:,0] > 1.0) & (marks[:,0] < 2.5)))
+        np.testing.assert_allclose(marks[:,1], .18)
+        np.testing.assert_allclose(marks[:,2], 1.)
+
+        repeated = estimated_landmarks(
+            wave,
+            rate,
+            phones,
+            1.0,
+            2.5,
+            0.,
+            template=np.array([5.0, 5.25, 5.6]),
+        )
+        self.assertIsNotNone(repeated)
+        self.assertAlmostEqual(repeated[0,0], 1.025, places=3)
+        self.assertAlmostEqual(repeated[-1,0], 2.475, places=3)
+        self.assertTrue(np.all(np.diff(repeated[:,0]) > 0))
+
     def set_legacy_source(self, base, requested, *, embedded_id=None):
         folder = base / "downloads" / requested
         folder.mkdir(parents=True)

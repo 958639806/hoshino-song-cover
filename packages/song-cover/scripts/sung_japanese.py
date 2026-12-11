@@ -433,6 +433,7 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
     requests = 0
     report = []
     passed_takes = {}
+    guide_patterns = {}
 
     def remember_take(words, entry):
         if entry.get("fish_take_sha256"):
@@ -496,12 +497,24 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
             signal = src.read(round((t1-t0)*rate), always_2d=True).mean(axis=1)
             post = rec.posterior(signal, rate)
             align_guide = getattr(type(rec), "align_guide", None)
+            guide_timing = {}
             try:
                 marks = align_guide(rec, signal, rate, phones, post) if align_guide else rec.align(post, phones)
             except ValueError as exc:
-                raise ValueError(f"{begin:.2f} 秒的原唱无法对齐。{exc}") from exc
+                from mandarin import estimated_landmarks
+                if language == "zh" and not any(str(unit).startswith("@") for unit in phones):
+                    marks = estimated_landmarks(signal, rate, phones, begin, end, t0,
+                                                guide_patterns.get(words))
+                    if marks is None:
+                        raise ValueError(f"{begin:.2f} 秒的原唱无法对齐。{exc}") from exc
+                    guide_timing = {
+                        "guide_timing": "reused_rhythm" if words in guide_patterns else "lrc_energy",
+                        "guide_supported_syllables": len(phones),
+                        "guide_estimated_syllables": len(phones),
+                    }
+                else:
+                    raise ValueError(f"{begin:.2f} 秒的原唱无法对齐。{exc}") from exc
             supported = int((marks[:,1] > .12).sum())
-            guide_timing = {}
             corroborated = False
             # A backing tail can pull a weak final vowel several seconds past
             # the singing even when the phrase's overall coverage is sufficient.
@@ -602,8 +615,25 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                         if checked is not None:
                             post, marks = checked
                             corroborated = True
+                if not corroborated and language == "zh" and not any(
+                        str(unit).startswith("@") for unit in phones):
+                    from mandarin import estimated_landmarks
+                    estimated = estimated_landmarks(signal, rate, phones, begin, end, t0,
+                                                    guide_patterns.get(words))
+                    if estimated is not None:
+                        marks = estimated
+                        supported = int((marks[:, 1] > .12).sum())
+                        corroborated = True
+                        guide_timing = {
+                            "guide_timing": "reused_rhythm" if words in guide_patterns else "lrc_energy",
+                            "guide_supported_syllables": supported,
+                            "guide_estimated_syllables": len(phones),
+                        }
                 if not corroborated:
                     raise ValueError(f"{begin:.2f} 秒附近的歌词与原唱匹配不足，请检查 LRC 和读法。")
+            if (language == "zh" and marks[-1, 0] > marks[0, 0] + .05
+                    and words not in guide_patterns):
+                guide_patterns[words] = marks[:, 0].copy()
             if language == "zh":
                 from mandarin import pause_reading, fallback_readings
                 paused = pause_reading(words, signal, rate, marks)
