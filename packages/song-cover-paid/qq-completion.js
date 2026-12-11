@@ -185,7 +185,7 @@ export function readQqCoverUtterance(snapshot) {
   if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
 }
 
-function qqTextOriginsBetween(earlier, before, includeOrigin) {
+function qqOriginsBetween(earlier, before, includeOrigin) {
   const inputs = [];
   if (!earlier || before === earlier) return inputs;
   let pastEarlier = false;
@@ -208,12 +208,12 @@ function qqTextOriginsBetween(earlier, before, includeOrigin) {
   return inputs.sort((left,right) => left.receivedAt - right.receivedAt);
 }
 
-export function newerQqCoverTextInputs(snapshot, beforeSourceId) {
+export function newerQqCoverInputs(snapshot, beforeSourceId) {
   const earlier = coverOrigin(snapshot);
   const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId});
   if (!earlier || (beforeSourceId && !before)) return [];
-  return qqTextOriginsBetween(earlier, before, origin => sameId(origin.senderId, earlier.senderId) &&
-    (origin.utterance?.kind === "text" || origin.textUnavailable))
+  return qqOriginsBetween(earlier, before, origin => sameId(origin.senderId, earlier.senderId) &&
+    (origin.utterance || origin.textUnavailable))
     .map(origin => ({...snapshot, rawSourceId:origin.replyToId, receivedAt:origin.receivedAt}));
 }
 
@@ -222,7 +222,7 @@ export function readQqCoverGroupContext(snapshot, earlierId) {
   if (!current?.to.startsWith("qqbot:group:")) return {};
   const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
   if (!earlier || earlier.receivedAt > current.receivedAt) return {};
-  const groupReplyContext = qqTextOriginsBetween(earlier, current, origin => !origin.conflict &&
+  const groupReplyContext = qqOriginsBetween(earlier, current, origin => !origin.conflict &&
     origin.utterance?.kind === "text" && !sameId(origin.senderId, current.senderId))
     .slice(-4).map(origin => origin.utterance.text.slice(0, 512));
   const quoted = current.quotedSourceId && verifiedOrigin(keyFor(current.accountId, current.quotedSourceId));

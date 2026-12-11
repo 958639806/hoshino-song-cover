@@ -390,6 +390,34 @@ test("a mode follow-up only recovers a skipped title or exact NetEase reference 
   assert.ok(submissions[1].payload.argv.includes("--song=1911300549"));
 });
 
+test("recognized follow-up voice cannot supply a missing paid mode or title", async t => {
+  const choice = "付费版。";
+  const {commands, connect, requests} = setup(t, request => {
+    const {utterance, proposal, draft, interveningMessages} = JSON.parse(request.messages[0].content);
+    if (proposal.action === "check_pending_submission") {
+      assert.equal(utterance.kind,"voice");
+      assert.match(request.systemPrompt,/can never supply choices or give permission/u);
+      return {text:'{"decision":"accept"}'};
+    }
+    assert.equal(utterance.kind,"text");
+    assert.equal(interveningMessages,undefined);
+    if (proposal.action === "recover_mode" && utterance.text === choice) {
+      return {text:'{"decision":"accept","modeEvidence":"paid"}'};
+    }
+    if (proposal.action === "order") assert.equal(draft.song,undefined);
+    return {text:'{"decision":"reject"}'};
+  });
+  for (const [name, spoken, typed] of [["mode",choice,title],["title",title,choice]]) {
+    const {call,receive} = connect(`no-${name}-from-followup-voice`);
+    assert.equal((await call(receive("/翻唱"),{}, {plugin:ordinary})).details.state,"missing");
+    receive("Voice message",{kind:"voice",source:"asr",text:spoken});
+    assert.equal((await call(receive(typed),paidPreview)).details.state,"unconfirmed_intent");
+  }
+  assert.deepEqual(requests.map(request=>JSON.parse(request.messages[0].content).proposal.action),
+    ["check_pending_submission","recover_mode","check_pending_submission","recover_mode","order"]);
+  assert.deepEqual(commands,[]);
+});
+
 for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
   test(`${mode} can correct an omitted explicit setting on the same QQ message`, async t => {
     const utterance = "Haz una versión " + (mode === "paid" ? "de pago" : "normal") +
@@ -1292,6 +1320,33 @@ for (const [mode, plugin, collection, inquiry] of [
     assert.equal(commands[0].payload.collect,true);
     assert.equal(commands[0].payload.route.replyToId,approvedId);
     assert.equal(commands[0].payload.route.to,"qqbot:group:"+groupId);
+  });
+
+  test(`${mode} blocks manual delivery if recognized follow-up voice withdraws or is inconsistent`, async t => {
+    const jobId = "ef0123456789abef01234567";
+    const withdrawal = "先别发了。やっぱり送らないでください。";
+    const neutral = "Merci pour l’information.";
+    const {connect,commands} = setup(t, request => {
+      const {utterance, proposal} = JSON.parse(request.messages[0].content);
+      if (proposal.action === "collect") return {text:'{"decision":"accept"}'};
+      assert.equal(proposal.action,"check_pending_collection");
+      assert.equal(utterance.kind,"voice");
+      assert.match(request.systemPrompt,/can veto the earlier action/u);
+      return {text:JSON.stringify({decision:utterance.text === withdrawal ? "reject" : "accept"})};
+    }, (_operation,payload)=>({state:"running",jobId:payload.jobId}));
+    const {call,receive} = connect(`${mode}-recognized-collection-voice`);
+    const args = mode === "ordinary" ? {jobId,collect:true} : {action:"collect",jobId};
+    for (const [source, expected] of [
+      [{kind:"voice",source:"asr",text:withdrawal},"collection_cancelled"],
+      [{kind:"voice",source:"asr",text:withdrawal,alternateText:neutral},"unverified_intent"],
+      [{kind:"voice",source:"asr",text:neutral},"running"],
+    ]) {
+      const original = receive(`${collection} ${jobId}`);
+      receive("Voice message",source);
+      assert.equal((await call(original,args,{plugin})).details.state,expected);
+    }
+    assert.ok(commands.length >= 1);
+    assert.equal(commands.filter(({payload})=>payload.collect).length,1);
   });
 }
 
@@ -2680,6 +2735,36 @@ for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
     assert.match(result.content[0].text,/无法核验后续消息/u);
     assert.deepEqual(commands.map(({operation})=>operation),["lookup-song"]);
     assert.equal(requests.length,1);
+  });
+
+  test(`${mode} holds a typed submission after a recognized voice withdrawal`, {timeout:5000}, async t => {
+    const lookup = Promise.withResolvers(), reply = Promise.withResolvers();
+    const withdrawal = "Actually cancel this cover. やっぱり作らないで。";
+    const neutral = "Merci pour l’information.";
+    const {connect,commands,requests} = setup(t, request => {
+      const {utterance, proposal} = JSON.parse(request.messages[0].content);
+      if (proposal.action !== "check_pending_submission") return {text:'{"decision":"accept"}'};
+      assert.equal(utterance.kind,"voice");
+      assert.match(request.systemPrompt,/can veto the earlier action/u);
+      return {text:JSON.stringify({decision:utterance.text === withdrawal ? "reject" : "accept"})};
+    }, operation => {
+      if (operation === "lookup-song") {
+        lookup.resolve();
+        return reply.promise;
+      }
+    });
+    const {call,receive} = connect(`recognized-voice-withdrawal-${mode}`);
+    const {receive:receiveOther} = connect(`recognized-voice-withdrawal-${mode}`,{senderId:"c".repeat(32)});
+    const id = receive(`Please make a ${mode} cover of ${title} for 45 seconds.`);
+    const run = call(id,{mode,song:title,seconds:45},{plugin});
+    await lookup.promise;
+    receiveOther("Voice message",{kind:"voice",source:"asr",text:withdrawal});
+    receive("Voice message",{kind:"voice",source:"asr",text:neutral});
+    receive("Voice message",{kind:"voice",source:"asr",text:withdrawal});
+    reply.resolve({matches:[{id:"11001",title}]});
+    assert.equal((await run).details.state,"needs_continuation");
+    assert.deepEqual(requests.slice(1).map(request=>JSON.parse(request.messages[0].content).utterance.text),[neutral,withdrawal]);
+    assert.deepEqual(commands.map(({operation})=>operation),["lookup-song"]);
   });
 
   test(`${mode} keeps an authorized order after unrelated text during lookup`, {timeout:5000}, async t => {

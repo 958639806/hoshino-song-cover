@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
-  newerQqCoverTextInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
+  newerQqCoverInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
 import { isDecimalSong, numericSongId, reviewCoverIntent, reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -162,7 +162,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const receivedAt = snapshot.receivedAt ?? Date.now();
   const conflict = {kind:"conflict", text:"已有更新的点歌消息，请沿用最新选择。"};
   if (latest && (receivedAt < latest.receivedAt || (latest.closed && latest.sourceId &&
-      receivedAt === latest.receivedAt && newerQqCoverTextInputs({...snapshot,rawSourceId:sourceId})
+      receivedAt === latest.receivedAt && newerQqCoverInputs({...snapshot,rawSourceId:sourceId})
         .some(input => input.rawSourceId === latest.sourceId)))) return conflict;
   const prior = latest?.closed || latest?.args?.audio ? undefined : latest;
   const proposedAction = fields.action ?? "order";
@@ -204,13 +204,13 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   let confirmedRangeFields;
   const checkedIntervening = new Map();
   let historySignal;
-  const interveningText = () => continuesDraft ? newerQqCoverTextInputs({
+  const interveningInputs = () => continuesDraft ? newerQqCoverInputs({
     ...confirmationOrigin, rawSourceId:verifiedPrior.sourceId,
   }, sourceId) : [];
-  async function verifyInterveningText() {
+  async function verifyInterveningInputs() {
     const pendingSubmission = {mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
       ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices} : {})};
-    for (const input of interveningText()) {
+    for (const input of interveningInputs()) {
       const context = readQqCoverGroupContext(input, verifiedPrior.sourceId);
       const previous = checkedIntervening.get(input.rawSourceId);
       if (previous && readQqCoverUtterance(input) === previous[1] &&
@@ -235,7 +235,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
         return submissionPending;
       }
       if (outcome !== "reject") return {kind:"unverified_intent",
-        text:"暂时无法核验你在两条点歌消息之间发的文字。本次没有入队。"};
+        text:"暂时无法核验两条点歌消息之间的发言。本次没有入队。"};
       const sourceId = input.rawSourceId;
       closeDraft({actor, source:JSON.stringify([actor,sourceId]), sourceId, receivedAt:input.receivedAt});
       return {kind:"superseded_draft", text:"此前的翻唱请求已被后续消息取消或更改，这次没有提交。"};
@@ -246,10 +246,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     assertCurrent?.();
     if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
     if (continuesDraft) {
-      const context = await verifyInterveningText();
+      const context = await verifyInterveningInputs();
       if (context) return context;
     }
-    const interveningMessages = [...checkedIntervening.values()].slice(-4).map(([, utterance]) => utterance.text);
+    const interveningMessages = [...checkedIntervening.values()]
+      .filter(([, utterance]) => utterance.kind === "text").slice(-4).map(([, utterance]) => utterance.text);
     const currentUtterance = readQqCoverUtterance(confirmationOrigin);
     const groupReplyContext = currentUtterance?.kind === "text" && reviewDraft ?
       readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId) : {};
@@ -264,22 +265,25 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (proposedAction === "order" && reviewDraft && !reviewDraft.args.song &&
         !needsExplicitContinuation && currentUtterance?.kind === "text" && proposal.song && proposal.mode && preceding) {
       const [input, original] = preceding;
-      recoveredContext = readQqCoverGroupContext(input, reviewDraft.sourceId);
-      // A prior planner can answer without saving the choice. Reuse it only
-      // when the original sender's immediately preceding input proves it.
-      const earlier = reviewDraft.mode ? undefined : await reviewCoverIntent(api, input,
-        {...recoveredContext, proposal:{action:"recover_mode"}}, signal);
-      if (earlier?.utterance === original && earlier.modeEvidence === proposal.mode) {
-        reviewedOptions.mode = proposal.mode;
-      } else {
-        const song = {song:proposal.song, songSource:proposal.songSource, artist:proposal.artist};
-        const earlierSong = await reviewCoverIntent(api, input, {draft:reviewedOptions,
-          ...recoveredContext, proposal:{action:"order", ...reviewedOptions, ...song}}, signal, earlierApprovals);
-        if (earlierSong?.utterance === original && !earlierSong.songConflict && !earlierSong.lookupOnly &&
-            !earlierSong.replacementSong && (!earlierSong.artist || earlierSong.artist === song.artist)) {
-          Object.assign(reviewedOptions, song);
-          earlierApprovals.push(original);
-          recoveredSong = true;
+      // Follow-up voice can pause an action but cannot recover a missing choice.
+      if (original.kind === "text") {
+        recoveredContext = readQqCoverGroupContext(input, reviewDraft.sourceId);
+        // A prior planner can answer without saving the choice. Reuse it only
+        // when the original sender's immediately preceding text proves it.
+        const earlier = reviewDraft.mode ? undefined : await reviewCoverIntent(api, input,
+          {...recoveredContext, proposal:{action:"recover_mode"}}, signal);
+        if (earlier?.utterance === original && earlier.modeEvidence === proposal.mode) {
+          reviewedOptions.mode = proposal.mode;
+        } else {
+          const song = {song:proposal.song, songSource:proposal.songSource, artist:proposal.artist};
+          const earlierSong = await reviewCoverIntent(api, input, {draft:reviewedOptions,
+            ...recoveredContext, proposal:{action:"order", ...reviewedOptions, ...song}}, signal, earlierApprovals);
+          if (earlierSong?.utterance === original && !earlierSong.songConflict && !earlierSong.lookupOnly &&
+              !earlierSong.replacementSong && (!earlierSong.artist || earlierSong.artist === song.artist)) {
+            Object.assign(reviewedOptions, song);
+            earlierApprovals.push(original);
+            recoveredSong = true;
+          }
         }
       }
       signal?.throwIfAborted();
@@ -330,7 +334,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
         !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId), groupReplyContext)) return conflict;
     if (recoveredContext &&
         !isDeepStrictEqual(readQqCoverGroupContext(preceding[0], reviewDraft.sourceId), recoveredContext)) return conflict;
-    if (continuesDraft && interveningText().some(input =>
+    if (continuesDraft && interveningInputs().some(input =>
       checkedIntervening.get(input.rawSourceId)?.[1] !== readQqCoverUtterance(input))) {
       return conflict;
     }
@@ -642,7 +646,7 @@ export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurr
     if (planned) entry.payload = planned.payload;
     assertPreparedCoverCurrent(snapshot, prepared);
     const checked = new Map();
-    const nextInput = () => newerQqCoverTextInputs(snapshot).find(input => !checked.has(input.rawSourceId));
+    const nextInput = () => newerQqCoverInputs(snapshot).find(input => !checked.has(input.rawSourceId));
     let input = nextInput();
     if (input) {
       const timeout = AbortSignal.timeout(20_000);

@@ -8,7 +8,7 @@ registerHooks({resolve(specifier,context,next){
   if (specifier==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
   if (specifier==="./qq-completion.js") return shim(`
     export const hasUnavailableQqVoiceTranscript=()=>false,readQqCoverUtterance=()=>undefined,followsQqCoverInput=()=>false;
-    export const newerQqCoverTextInputs=()=>[];
+    export const newerQqCoverInputs=()=>[];
     export const hasUnreadableVoiceAfter=()=>false,qqCoverDraftIdentity=()=>undefined,readQqCoverGroupContext=()=>({});
     export const rememberQqCoverReceipt=()=>{},qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
     export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(api,listener)=>{api.ingress=listener};
