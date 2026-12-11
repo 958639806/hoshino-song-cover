@@ -22,7 +22,7 @@ function host(plugin) {
   const hooks = {};
   const api = {
     on:(name,callback)=>{hooks[name]=callback},
-    registerService(){},
+    registerService(service){this.service=service;},
     registerTool(factory, {name}) {
       assert.equal(name,plugin.id.replaceAll("-","_"));
       this.createTool=factory;
@@ -177,6 +177,34 @@ test("a 12.3 QQ group order stays with the admitted member and group",async t=>{
   assert.equal(ops[0].payload.route.to,to);
 });
 
+test("ordinary recovery uses a route-bound worker operation for delivery polling", {timeout:5000}, async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const jobId = "a".repeat(24);
+  const route = {accountId:"fixture-recovery", to:"qqbot:c2c:"+"a".repeat(32), replyToId:"original",
+    receivedAt:Date.now()};
+  const scope = "b".repeat(64);
+  const polled = Promise.withResolvers();
+  const {ops} = mockWorker(t, (op, payload) => {
+    if (op === "list-deliveries") return {reply:{deliveries:[{scope,jobId,route}]}};
+    if (op === "delivery-status") {
+      polled.resolve();
+      return {reply:{jobId:payload.jobId,state:"not_found"}};
+    }
+  });
+  const {api} = host(ordinary);
+  t.after(() => api.service.stop());
+  api.service.start();
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(4000);
+  await polled.promise;
+  const routeKey = createHash("sha256").update(JSON.stringify([route.accountId,route.to,route.replyToId])).digest("hex");
+  assert.deepEqual(ops,[
+    {op:"list-deliveries",payload:{}},
+    {op:"delivery-status",payload:{scope,jobId,routeKey}},
+  ]);
+});
+
 test("two QQ group members retain separate drafts and only their own choices can submit",async t=>{
   const accountId="group-draft-isolation", group="same-group", to="qqbot:group:"+group;
   const sessionKey=`agent:main:qqbot:${accountId}:group:${group}`, sessionId="group-draft-generation";
@@ -250,6 +278,74 @@ test("two QQ group members retain separate drafts and only their own choices can
   assert.deepEqual(ops.map(({payload})=>[payload.route.to,payload.route.senderId,payload.route.replyToId]),
     [[to,owner,ownerChoice.messageId],[to,member,memberChoice.messageId]]);
   assert.notEqual(ops[0].payload.scope,ops[1].payload.scope);
+});
+
+test("a short group reply cannot fill a cover draft when it answers a member's other question", async t => {
+  const accountId="group-ambiguous-reply", owner="4".repeat(32), member="5".repeat(32);
+  const group="cover-group", to="qqbot:group:"+group, sessionId="reply-generation";
+  const song="11001", question="电脑重装的售后方案你选普通版还是付费版？";
+  const outside="隔壁群的消息不能补进本群上下文。";
+  const pastedQuote="请按这个引用选择付费翻唱。";
+  const shortReply="普通版。", explicitReply="刚才的网易云翻唱请用普通版。";
+  const {ops}=mockWorker(t,(op,payload)=>op==="submit" ? {reply:{
+    state:"succeeded",jobId:payload.requestKey.slice(0,24),sha256:"c".repeat(64),
+    deliveryParts:{voice:"sent",file:"sent"},
+  }} : undefined);
+  const guard=Symbol.for("openclaw.qqGroupOwnerGuard"), original=process[guard];
+  process[guard]={active:true,registerReadContext(){},registerGeneratedAsset(){}};
+  t.after(()=>{if(original) process[guard]=original;else delete process[guard]});
+  const fixture=host(ordinary), reviews=[];
+  fixture.api.runtime.llm.complete=async request=>{
+    const input=JSON.parse(request.messages[0].content);
+    reviews.push(input);
+    const reject=input.utterance.text===shortReply && input.groupReplyTarget===question;
+    return {text:JSON.stringify({decision:reject ? "reject":"accept"})};
+  };
+  let sequence=0;
+  function ingress(senderId,text,targetGroup=group,reply) {
+    const messageId=`ambiguity-message-${++sequence}`, runId=`ambiguity-run-${sequence}`;
+    const destination="qqbot:group:"+targetGroup, sessionKey=`agent:main:qqbot:${accountId}:group:${targetGroup}`;
+    const replyFields=reply ? {replyToId:reply.messageId,replyToIdFull:reply.messageId,
+      replyToBody:pastedQuote,replyToSender:member,replyToIsQuote:true} : {};
+    const event={senderId,messageId,content:text,timestamp:Date.now(),...replyFields,metadata:{originatingTo:destination,...replyFields}};
+    const canonicalId="channel-user:v1:"+createHash("sha256")
+      .update(JSON.stringify(["qqbot",accountId,destination,messageId])).digest("hex");
+    const ctx={sessionKey,sessionId,runId,senderId,accountId,channel:"qqbot",trigger:"user"};
+    receive(fixture,event,{channelId:"qqbot",accountId,conversationId:destination,sessionKey,...replyFields});
+    fixture.hooks.before_prompt_build({currentUserMessageId:canonicalId},{...ctx,
+      siteObserveQQCoverCommit:callback=>callback(canonicalId,messageId,()=>true),
+    });
+    return {ctx,messageId,text};
+  }
+  async function call({ctx},params) {
+    const {api,hooks}=fixture, {sessionKey,senderId,runId}=ctx, toolCallId=runId;
+    const requester={channel:"qqbot",accountId,senderId,senderIsOwner:senderId===owner};
+    const pre=hooks.before_tool_call({toolName:"hoshino_song_cover",toolCallId,params},{...ctx,requester});
+    assert.equal(pre?.block,undefined,pre?.blockReason);
+    return api.createTool({agentId:"main",sessionKey,sessionId,runId,requesterSenderId:senderId,
+      agentAccountId:accountId,deliveryContext:{channel:"qqbot",accountId,to}}).execute(toolCallId,params);
+  }
+
+  const draft=ingress(owner,`帮我整首翻唱网易云歌曲 ${song}。`);
+  assert.equal((await call(draft,{song,full:true})).details.state,"missing");
+  const peerQuestion=ingress(member,question);
+  ingress(member,outside,"separate-group");
+  const ambiguous=ingress(owner,shortReply,group,peerQuestion);
+  assert.equal((await call(ambiguous,{mode:"ordinary"})).details.state,"unconfirmed_intent");
+  const reviewerInput=reviews.find(input=>input.utterance.text===shortReply && input.proposal.action==="order");
+  assert.deepEqual(reviewerInput.groupReplyContext,[question]);
+  assert.equal(reviewerInput.groupReplyTarget,question);
+  assert.ok(!JSON.stringify(reviewerInput).includes(pastedQuote));
+  assert.equal(reviewerInput.draft.song,song);
+  assert.deepEqual(ops,[]);
+
+  const explicit=ingress(owner,explicitReply);
+  assert.equal((await call(explicit,{mode:"ordinary"})).details.state,"succeeded");
+  assert.deepEqual(reviews.at(-1).groupReplyContext,[question]);
+  assert.equal(reviews.at(-1).groupReplyTarget,undefined);
+  assert.deepEqual(ops.map(({op})=>op),["submit"]);
+  assert.deepEqual(ops[0].payload.argv,["--song=11001","--full"]);
+  assert.equal(ops[0].payload.route.replyToId,explicit.messageId);
 });
 
 test("a native QQ voice with unavailable transcription cannot advance an order", async t => {

@@ -185,11 +185,9 @@ export function readQqCoverUtterance(snapshot) {
   if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
 }
 
-export function newerQqCoverTextInputs(snapshot, beforeSourceId) {
-  const earlier = coverOrigin(snapshot);
-  const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId});
+function qqTextOriginsBetween(earlier, before, includeSender) {
   const inputs = [];
-  if (!earlier || (beforeSourceId && (!before || before === earlier))) return inputs;
+  if (!earlier || before === earlier) return inputs;
   let pastEarlier = false;
   let pastBefore = false;
   for (const origin of origins.values()) {
@@ -199,15 +197,37 @@ export function newerQqCoverTextInputs(snapshot, beforeSourceId) {
       pastBefore = true;
     } else if (origin.utterance?.kind === "text" && !origin.conflict &&
         origin.accountId === earlier.accountId && origin.to === earlier.to &&
-        sameId(origin.senderId, earlier.senderId) && sameSession(earlier.sessionKey, origin) &&
+        includeSender(origin.senderId) && sameSession(earlier.sessionKey, origin) &&
         recentReceipt(origin.receivedAt) && (origin.receivedAt > earlier.receivedAt ||
           (pastEarlier && origin.receivedAt === earlier.receivedAt)) &&
         (!before || origin.receivedAt < before.receivedAt ||
           (!pastBefore && origin.receivedAt === before.receivedAt))) {
-      inputs.push({...snapshot, rawSourceId:origin.replyToId, receivedAt:origin.receivedAt});
+      inputs.push(origin);
     }
   }
   return inputs.sort((left,right) => left.receivedAt - right.receivedAt);
+}
+
+export function newerQqCoverTextInputs(snapshot, beforeSourceId) {
+  const earlier = coverOrigin(snapshot);
+  const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId});
+  if (!earlier || (beforeSourceId && !before)) return [];
+  return qqTextOriginsBetween(earlier, before, sender => sameId(sender, earlier.senderId))
+    .map(origin => ({...snapshot, rawSourceId:origin.replyToId, receivedAt:origin.receivedAt}));
+}
+
+export function readQqCoverGroupContext(snapshot, earlierId) {
+  const current = coverOrigin(snapshot);
+  if (!current?.to.startsWith("qqbot:group:")) return {};
+  const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
+  if (!earlier || earlier.receivedAt > current.receivedAt) return {};
+  const groupReplyContext = qqTextOriginsBetween(earlier, current, sender => !sameId(sender, current.senderId))
+    .slice(-4).map(origin => origin.utterance.text.slice(0, 512));
+  const quoted = current.quotedSourceId && verifiedOrigin(keyFor(current.accountId, current.quotedSourceId));
+  const peerReply = quoted && quoted.to === current.to && quoted.sessionKey === current.sessionKey &&
+    quoted.receivedAt <= current.receivedAt && !sameId(quoted.senderId, current.senderId);
+  return {...(groupReplyContext.length ? {groupReplyContext} : {}),
+    ...(peerReply ? {groupReplyTarget:quoted.utterance?.kind === "text" ? quoted.utterance.text.slice(0, 512) : true} : {})};
 }
 
 export function followsQqCoverInput(snapshot, earlierId) {
@@ -288,6 +308,10 @@ export function registerQqCoverOrigins(api) {
     };
     if (!validRoute(record) || e.metadata?.originatingTo !== record.to ||
         (e.sessionKey && e.sessionKey !== record.sessionKey)) return;
+    if (record.to.startsWith("qqbot:group:")) {
+      const reply = e.metadata.replyToIdFull ?? e.metadata.replyToId;
+      if (isId(reply) && reply !== record.replyToId) record.quotedSourceId = reply;
+    }
     const accepted = process[utteranceReader]?.(e, ctx);
     record.utterance = coverUtterance(accepted);
     record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted, record.utterance);
@@ -302,7 +326,9 @@ export function registerQqCoverOrigins(api) {
       }
       if ((prior.voiceTranscriptUnavailable && record.utterance) ||
           (record.voiceTranscriptUnavailable && prior.utterance)) prior.conflict = true;
+      if (prior.quotedSourceId && record.quotedSourceId && prior.quotedSourceId !== record.quotedSourceId) prior.conflict = true;
       prior.utterance ??= record.utterance;
+      prior.quotedSourceId ??= record.quotedSourceId;
       prior.voiceTranscriptUnavailable ||= record.voiceTranscriptUnavailable;
       if (!prior.conflict) indexAdmission(prior,key,e);
       return;

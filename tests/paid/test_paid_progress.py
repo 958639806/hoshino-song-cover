@@ -48,6 +48,27 @@ class PaidProgressTests(unittest.TestCase):
         args = dict(scope=self.scope, jobId=self.jid, marker=marker, routeKey=jobs.target_key(self.route))
         return jobs.command("claim-progress", {**args, **changes}).get("claimed", False)
 
+    def test_status_never_wakes_paid_work_but_background_poll_does(self):
+        another_job = "e" * 24
+        with contextlib.closing(jobs.db_open()) as conn:
+            conn.execute("INSERT INTO jobs(id,scope,request,args,route,created,updated,state,stage) "
+                         "VALUES(?,?,?,'{}','{}',?,?,'queued','等待制作')",
+                         (another_job, "f" * 64, another_job, self.at - 1, self.at - 1))
+        self.launch.reset_mock()
+        self.mark("waiting_login", "Fish 分轨")
+        exact = jobs.command("status", dict(scope=self.scope, jobId=self.jid))
+        latest = jobs.command("status", dict(scope=self.scope, latest=True))
+        queue = jobs.command("queue-status", dict(scope=self.scope))
+        self.assertEqual((exact["jobId"], exact["state"]), (self.jid, "waiting_login"))
+        self.assertEqual(latest, exact)
+        self.assertEqual(queue["paused"], 1)
+        self.launch.assert_not_called()
+        with contextlib.closing(jobs.db_open()) as conn:
+            self.assertEqual(conn.execute("SELECT state FROM jobs WHERE id=?", (another_job,)).fetchone()[0],
+                             "queued")
+        self.poll()
+        self.launch.assert_called_once()
+
     def test_original_route_only_and_real_state_at_send_time(self):
         self.assertTrue(self.acknowledged())
         self.mark("running","Fish 分轨")

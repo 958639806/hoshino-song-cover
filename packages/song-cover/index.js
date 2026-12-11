@@ -252,7 +252,7 @@ function watchCompletion(api, route, scope, jobId, initialProgress, ready = fals
     let again = false;
     try {
       if (!current() || Date.now() >= deadline) return;
-      const job = await jobCommand(api, "status", { scope, jobId });
+      const job = await jobCommand(api, "delivery-status", { scope, jobId, routeKey });
       if (!current() || job.jobId !== jobId) return;
       if (job.state === "queued" || job.state === "running") {
         again = true;

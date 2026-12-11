@@ -477,6 +477,10 @@ def handle(command, data):
                                         artist=data.get("artist"), spoken_candidates=data.get("spokenCandidates") is True)}
     if command == "list-deliveries" and not data:
         with contextlib.closing(open_db()) as db, transaction(db):
+            # The delivery service polls this endpoint independently of QQ
+            # queries. Recover the render queue even before it has a reply route.
+            if db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running') LIMIT 1").fetchone():
+                start_drainers(db)
             return list_deliveries(db)
     scope = check_hex(data.get("scope"), 64)
     if command == "submit":
@@ -506,9 +510,6 @@ def handle(command, data):
         if command == "queue-status":
             if set(data) != {"scope"}:
                 raise ValueError("查询本会话翻唱队列时无需其他参数。")
-            if db.execute("SELECT 1 FROM jobs WHERE scope=? AND state IN ('queued','running') LIMIT 1",
-                          (scope,)).fetchone():
-                start_drainers(db)
             return queue_status(db, scope)
         if command == "submit":
             row = db.execute("SELECT j.*,COALESCE(q.input_argv,j.argv) AS input_argv FROM jobs j "
@@ -536,10 +537,13 @@ def handle(command, data):
                     db.execute("INSERT INTO request_song_queries VALUES(?,?,?)", (scope, request, raw_args))
             else:
                 job_id = row["id"]
-        elif command in {"status", "claim-delivery", "claim-failure", "claim-progress", "begin-delivery", "finish-delivery"}:
+        elif command in {"status", "delivery-status", "claim-delivery", "claim-failure", "claim-progress",
+                         "begin-delivery", "finish-delivery"}:
             has_id = data.get("jobId") is not None
             if command in {"claim-progress", "begin-delivery", "finish-delivery"} and not has_id:
                 raise ValueError("发送进度或成品需要明确的翻唱任务号。")
+            if command == "delivery-status" and (not has_id or set(data) != {"scope", "jobId", "routeKey"}):
+                raise ValueError("成品投递需要绑定原会话地址。")
             if has_id:
                 job_id = check_hex(data["jobId"], 24)
             if not has_id or data.get("requestKey") is not None:
@@ -552,7 +556,7 @@ def handle(command, data):
             raise ValueError("未知的翻唱任务操作。")
         row = db.execute("SELECT * FROM jobs WHERE id=? AND scope=?", (job_id,scope)).fetchone()
         if row is None:
-            if command == "status" and data.get("jobId") and data.get("requestKey") is None:
+            if command in {"status", "delivery-status"} and data.get("jobId") and data.get("requestKey") is None:
                 return dict(jobId=job_id, state="not_found")
             raise ValueError("未找到当前请求的翻唱任务。")
         if command in {"begin-delivery", "finish-delivery"}:
@@ -564,7 +568,7 @@ def handle(command, data):
         if data.get("route") is not None and (command == "submit" or
                 (command == "status" and (collect or row["state"] in {"queued", "running"}))):
             route_bound = register_delivery(db, row, data["route"], collect=collect)
-        if row["state"] in {"queued","running"}:
+        if command == "submit" and row["state"] in {"queued", "running"}:
             start_drainers(db)
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if command in {"claim-delivery", "claim-failure"}:
@@ -581,11 +585,12 @@ def handle(command, data):
             return claim_progress(db, row, data)
         result = status(db, row)
         if row["state"] == "succeeded" and "pending" in result.get("deliveryParts", {}).values():
-            # A pending part can still upload while its sibling awaits a QQ receipt.
-            # A plain query on a delivered task does no media IO.
-            watching = (data.get("route") is None and db.execute(
-                "SELECT 1 FROM qq_deliveries WHERE job=? AND state IN ('pending','sending') AND received_at>=?",
-                (job_id, now()-DELIVERY_RECOVERY_MS)).fetchone())
+            # Only the current delivery watcher or a newly bound delivery may
+            # restore media. A plain status query reports persisted state.
+            watching = (command == "delivery-status" and db.execute(
+                "SELECT 1 FROM qq_deliveries WHERE job=? AND route_key=? AND state IN ('pending','sending') "
+                "AND received_at>=?", (job_id, check_hex(data["routeKey"], 64),
+                                      now()-DELIVERY_RECOVERY_MS)).fetchone())
             if route_bound or watching:
                 ensure_delivery_media(row)
         if route_bound is not None:

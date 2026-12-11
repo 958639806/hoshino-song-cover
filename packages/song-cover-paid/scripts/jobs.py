@@ -313,7 +313,8 @@ def command(op, data):
                           "((part!='usage' AND (state!='sent' OR ?)) OR "
                           "(part='usage' AND state IN ('pending','rejected')))",(jid,not incomplete))
         if op in ("submit","status"):
-            if r["state"] in ACTIVE or r["state"]=="waiting_login":launch(c)
+            if op == "submit" and (r["state"] in ACTIVE or r["state"] == "waiting_login"):
+                launch(c)
             job = describe(c,c.execute("SELECT * FROM jobs WHERE id=?",(jid,)).fetchone())
             if op=="submit":
                 c.execute("UPDATE submission_replies SET initial_state=? WHERE job=? AND sent=0",(job["state"],jid))

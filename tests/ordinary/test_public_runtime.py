@@ -1,5 +1,5 @@
 """Offline integration checks for the public ordinary-cover runtime."""
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -27,9 +27,56 @@ import score_guide
 import separation
 import sung_japanese
 import worker
+if sys.platform == "win32":
+    # These queue checks use SQLite and mock the Linux drainer.
+    with patch.dict(sys.modules, fcntl=ModuleType("fcntl")):
+        import cover_job
+else:
+    import cover_job
 
 
 class PublicWorker(unittest.TestCase):
+    def test_qq_queries_do_not_wake_drainers_or_restore_delivery_media(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(cover_job, "ROOT", Path(directory)):
+            queued = "b" * 24
+            finished = "c" * 24
+            account, sender, session = "fixture", "a" * 32, "agent:main:main"
+            scope = cover_job.hash_parts(session, account, sender)
+            now = cover_job.now()
+            route = dict(accountId=account, senderId=sender, sessionKey=session,
+                         to="qqbot:c2c:" + sender, replyToId="original", sourceMessageId="original",
+                         runId="original", receivedAt=now - 30000)
+            route_key = cover_job.hash_parts(account, route["to"], route["replyToId"])
+            with closing(cover_job.open_db()) as db:
+                db.executemany("INSERT INTO jobs(id,scope,argv,state,created,updated) VALUES(?,?,?,?,?,?)",
+                               [(queued, scope, '["--song=123"]', "queued", now, now),
+                                (finished, scope, '["--song=456"]', "succeeded", now, now)])
+                row = db.execute("SELECT * FROM jobs WHERE id=?", (finished,)).fetchone()
+                self.assertTrue(cover_job.register_delivery(db, row, route))
+
+            with patch.object(cover_job, "start_drainers") as start, patch.object(
+                    cover_job, "ensure_delivery_media") as restore:
+                self.assertEqual(cover_job.handle("queue-status", {"scope": scope})["activeCount"], 1)
+                self.assertEqual(cover_job.handle("status", {"scope": scope, "jobId": queued})["state"], "queued")
+                result = cover_job.handle("status", {"scope": scope, "jobId": finished})
+                self.assertEqual(result["deliveryParts"], {"voice": "pending", "file": "pending"})
+                start.assert_not_called()
+                restore.assert_not_called()
+
+                cover_job.handle("list-deliveries", {})
+                start.assert_called_once()
+                cover_job.handle("delivery-status", {"scope": scope, "jobId": finished, "routeKey": "0" * 64})
+                restore.assert_not_called()
+                cover_job.handle("delivery-status", {"scope": scope, "jobId": finished, "routeKey": route_key})
+                restore.assert_called_once()
+
+                collect = dict(route, replyToId="collection", sourceMessageId="collection", receivedAt=now)
+                result = cover_job.handle("status", {"scope": scope, "jobId": finished,
+                                                     "route": collect, "collect": True})
+                self.assertTrue(result["deliveryRouteBound"])
+                self.assertEqual(restore.call_count, 2)
+                self.assertEqual(start.call_count, 1)
+
     def test_recording_specific_lyrics_preserve_other_versions_and_request_attachments(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

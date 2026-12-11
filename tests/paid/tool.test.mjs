@@ -18,7 +18,7 @@ registerHooks({resolve(s,c,next){
     export const hasUnavailableQqVoiceTranscript=()=>false,followsQqCoverInput=()=>false;
     export const readQqCoverUtterance=s=>globalThis.fishTestUtterances.get(s.rawSourceId || s.requester.sourceMessageId);
     export const newerQqCoverTextInputs=()=>[];
-    export const hasUnreadableVoiceAfter=()=>false;
+    export const hasUnreadableVoiceAfter=()=>false,readQqCoverGroupContext=()=>({});
     export const qqCoverDraftIdentity=s=>JSON.stringify([s.sessionKey,s.requester.accountId,s.requester.senderId,s.sessionId]);
     export const rememberQqCoverReceipt=()=>{},qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
     export const registerQqCoverOrigins=(a,f)=>{a.received=f};

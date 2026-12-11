@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
-  newerQqCoverTextInputs, qqCoverDraftIdentity, readQqCoverUtterance } from "./qq-completion.js";
+  newerQqCoverTextInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
 import { isDecimalSong, numericSongId, reviewCoverIntent, reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -246,6 +246,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     }
     const interveningMessages = [...checkedIntervening.values()].slice(-4).map(([, utterance]) => utterance.text);
     const currentUtterance = readQqCoverUtterance(confirmationOrigin);
+    const groupReplyContext = currentUtterance?.kind === "text" && reviewDraft ?
+      readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId) : {};
     const confirmation = reviewDraft?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const draftOptions = reviewDraft && reviewableCoverOptions(reviewDraft.args);
@@ -293,6 +295,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       ...(recoveredSong ? {recoveredSong:true} : {}),
       ...(needsExplicitContinuation ? {needsExplicitContinuation:true} : {}),
       ...(interveningMessages.length ? {interveningMessages} : {}),
+      ...groupReplyContext,
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
     }, signal, earlierApprovals);
     signal?.throwIfAborted();
@@ -304,6 +307,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (proposedAction === "confirm" && followsConfirmationSource &&
         !followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId)) return conflict;
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
+    if (currentUtterance?.kind === "text" && reviewDraft &&
+        !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId), groupReplyContext)) return conflict;
     if (continuesDraft && interveningText().some(input =>
       checkedIntervening.get(input.rawSourceId)?.[1] !== readQqCoverUtterance(input))) {
       return conflict;
