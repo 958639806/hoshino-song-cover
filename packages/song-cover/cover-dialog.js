@@ -16,16 +16,18 @@ const interruptedCover = {
   text:"刚才有一条语音没听清。先保留已选的歌和设置。还想继续这次翻唱的话，可以在回复里一起告诉我你的选择或更改。",
 };
 const guidance = [
-  "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。分辨当前点歌人自己的请求、引用或转发的内容、聊天、询价、假设、否定和延后。只有当前点歌人明确要求制作时才调用下单工具。其他人的发言和旧任务不能替当前点歌人选择歌曲、模式或范围。",
+  "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。只有当前点歌人要求现在制作，或明确回答本人一项待定点歌设置时，才调用下单工具。聊天、询价、条件付费、假设、引用、转发和延后只用文字回复。只有明确要求取消本人当前的待定点歌时才传 action=cancel，引用或一句带否定的点歌示例不能当作取消。没有待定点歌时，单发「付费」「普通」「第一个」「可以」等短答按聊天处理，不调用翻唱工具，也不追问歌名或翻唱设置。",
+  "Read the whole QQ message before deciding on a tool. If the user only agrees to make a cover below a price or on another condition, answer without a tool call. If the user withdraws the same message's request and there is no pending draft, acknowledge without a tool call. If the user chooses a recording from another service, ask for NetEase or permission to search by title before calling a cover tool. If start is negative or preview duration is zero or negative, ask for a valid value before calling. These rules apply in every language.",
   "普通与付费都从网易云选歌，支持网易云歌曲链接或按歌名搜索，可加歌手。QQ 语音及同条语音的候补转写只用来理解点歌人的话。如果点歌人要求翻唱某个上传的音频或其他平台链接，请对方给出网易云歌曲链接或歌名。只有唱歌、朗读歌词或背景音乐时，不视为点歌。保留原语种歌名和音色名。",
   "如果两份转写只在歌名上有出入，而点歌意图、模式、歌手及选项一致，用其中一份原样歌名调用翻唱工具查询网易云候选，将工具查到的版本交给点歌人选择。如果转写在是否点歌、普通或付费、歌手或其他选项上有出入，只核对有疑问的部分。",
   "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清，请对方发网易云歌曲链接，或用文字补充歌名和翻唱要求。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
-  "点歌人补充一项时在自己的待定点歌上继续。普通是 hoshino_song_cover 的 mode=\"ordinary\"，付费是 hoshino_paid_song_cover 的 mode=\"paid\"；付费必须是点歌人明确作出的选择。模式尚未知时用普通工具暂存，模式字段留空。字段齐全直接受理，缺歌或模式只问所缺项。取消待定点歌时只传 action=\"cancel\"。",
+  "点歌人补充一项时在自己的待定点歌上继续。明确选普通时，用 hoshino_song_cover 并传 mode=\"ordinary\"。明确选付费时，用 hoshino_paid_song_cover 并传 mode=\"paid\"。只说想翻唱或用 /翻唱、没有明说普通还是付费时，用 hoshino_song_cover 暂存已经给出的歌名与选项，省略 mode，接着只问模式。普通工具的名字不代表默认选择。字段齐全直接受理，缺歌或模式只问所缺项。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
-  "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。按名称点歌时把原歌名放在 song，已指定歌手就另填 artist。例如「DJ冷冰冰的《雨爱》」传 {\"song\":\"雨爱\",\"artist\":\"DJ冷冰冰\"}。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本，不要要求重新提供歌名、ID、模式或时长。试听 45 秒传 seconds:45，整曲传 full:true。只有用户明确提了音色才传 voice。参数校验失败时，按 schema 修正本轮调用并读回执。",
+  "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。用户指定其他平台的链接或上传音频作为要翻唱的版本时，只请其给出网易云链接或确认按歌名搜网易云。按名称点歌时传原歌名，已指定歌手就另填 artist。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本。试听 45 秒传 seconds:45，整曲传 full:true。参数超出工具范围时只核对这一项，不截断、不替用户改值或移除。只有用户明确提了音色才传 voice。",
   "按翻唱工具的实际回执回复。只有回执明确说明 QQ 账号无权使用付费额度时，才说用户没有付费权限。收到意图核验服务不可用的回执时，说明核验暂时失败和本次没有受理。收到转写分歧或曲目候选时，只核对对应选项。翻唱只通过翻唱工具提交，别改服务文件、直接调用后台脚本或改用其他方式交付。",
   "收到 submission_pending 时，按回执说明这单已经开始提交，受理结果暂未确认。收到点歌人明确提出的进度查询后再查询，不重复提交。",
   "收到 needs_range 时，只核对回执列出的选段设置。歌名、版本和模式已保留。用户用文字复述或改正选段时，传对应参数继续，不要重搜或再问歌名。",
+  "收到 superseded_draft 时，此前的待定请求已被取消或改掉。本轮文字本身明确开了新单时，可按这条文字实际给出的选项用 action=new，旧歌和旧设置不带入。单独说模式、时长或序号时，按回执说明并等新的点歌请求。",
   "只用本轮翻唱工具回执报告任务号、曲目、队列状态和 Fish 消耗。取消待定点歌的回执只说明本轮草稿的结果。说明本次取消、核验失败或未入队时，不引用历史任务或猜测其状态和扣费。只有点歌人明确要查询时才调用任务或队列查询。回执没有曲目或实扣数时不猜测。",
 ].join("\n");
 
@@ -56,10 +58,10 @@ function recentSource(snapshot) {
 }
 function closeDraft(draft) {
   // Keep the timestamp so late delivery of an older tool call cannot reopen it.
-  save(state.drafts, draft.actor, {closed: true, receivedAt: draft.receivedAt, source: draft.source});
+  save(state.drafts, draft.actor, {closed:true, receivedAt:draft.receivedAt, source:draft.source, sourceId:draft.sourceId});
 }
 function currentDraftSources(draft) {
-  return !draft?.approvedSources || [...draft.approvedSources.values()].every(
+  return [...(draft?.approvedSources?.values() ?? []), ...(draft?.contextSources?.values() ?? [])].every(
     ([snapshot, utterance]) => readQqCoverUtterance(snapshot) === utterance,
   );
 }
@@ -143,7 +145,9 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const latest = read(state.drafts, actor);
   const receivedAt = snapshot.receivedAt ?? Date.now();
   const conflict = {kind:"conflict", text:"已有更新的点歌消息，请沿用最新选择。"};
-  if (latest && receivedAt < latest.receivedAt) return conflict;
+  if (latest && (receivedAt < latest.receivedAt || (latest.closed && latest.sourceId &&
+      receivedAt === latest.receivedAt && newerQqCoverTextInputs({...snapshot,rawSourceId:sourceId})
+        .some(input => input.rawSourceId === latest.sourceId)))) return conflict;
   const prior = latest?.closed || latest?.args?.audio ? undefined : latest;
   const proposedAction = fields.action ?? "order";
   const submissionPending = {kind:"submission_pending", text:"上一条点歌已开始提交，暂时无法确认是否受理。这次没有取消，请查询翻唱进度。"};
@@ -161,15 +165,57 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     ...confirmationOrigin, rawSourceId:verifiedPrior.sourceId,
   }));
   let approvedSources;
+  let contextSources;
   let utterance;
   let recording;
   let lookupAuthorized;
   let needsSpokenTitle;
   let confirmedRangeFields;
+  const checkedIntervening = new Map();
+  let historySignal;
+  const interveningText = () => continuesDraft ? newerQqCoverTextInputs({
+    ...confirmationOrigin, rawSourceId:verifiedPrior.sourceId,
+  }, sourceId) : [];
+  async function verifyInterveningText() {
+    const pendingSubmission = {mode:verifiedPrior.mode, ...reviewableCoverOptions(verifiedPrior.args),
+      ...(verifiedPrior.choices ? {songIds:verifiedPrior.choices} : {})};
+    for (const input of interveningText()) {
+      const previous = checkedIntervening.get(input.rawSourceId)?.[1];
+      if (previous && readQqCoverUtterance(input) === previous) continue;
+      const timeout = historySignal ??= AbortSignal.timeout(20_000);
+      const outcome = await reviewCoverIntent(api, input, {
+        pendingSubmission, proposal:{action:"check_pending_submission"},
+      }, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      signal?.throwIfAborted();
+      assertCurrent?.();
+      if (read(state.drafts, actor) !== latest) return conflict;
+      if (!currentDraftSources(verifiedPrior)) return changedSource;
+      if (outcome?.utterance) {
+        checkedIntervening.set(input.rawSourceId,[input,outcome.utterance]);
+        continue;
+      }
+      const submission = priorSubmission();
+      if (submission) {
+        if (outcome === "reject") submission.withdrawn = true;
+        return submissionPending;
+      }
+      if (outcome !== "reject") return {kind:"unverified_intent",
+        text:"暂时无法核验你在两条点歌消息之间发的文字。本次没有入队。"};
+      const sourceId = input.rawSourceId;
+      closeDraft({actor, source:JSON.stringify([actor,sourceId]), sourceId, receivedAt:input.receivedAt});
+      return {kind:"superseded_draft", text:"此前的翻唱请求已被后续消息取消或更改，这次没有提交。"};
+    }
+  }
   async function authorize(proposal, rangeToReview, resolvedRecording) {
     signal?.throwIfAborted();
     assertCurrent?.();
     if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
+    if (continuesDraft) {
+      const context = await verifyInterveningText();
+      if (context) return context;
+    }
+    const interveningMessages = [...checkedIntervening.values()].slice(-4).map(([, utterance]) => utterance.text);
+    const currentUtterance = readQqCoverUtterance(confirmationOrigin);
     const confirmation = reviewDraft?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const outcome = await reviewCoverIntent(api, snapshot, {
@@ -186,6 +232,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
         } : {})}} : {}),
       ...(resolvedRecording ? {resolvedRecording} : {}),
       ...(needsExplicitContinuation ? {needsExplicitContinuation:true} : {}),
+      ...(interveningMessages.length ? {interveningMessages} : {}),
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
     }, signal, [...(reviewDraft?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
     signal?.throwIfAborted();
@@ -197,6 +244,12 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (proposedAction === "confirm" && followsConfirmationSource &&
         !followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId)) return conflict;
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
+    if (continuesDraft && interveningText().some(input =>
+      checkedIntervening.get(input.rawSourceId)?.[1] !== readQqCoverUtterance(input))) {
+      return conflict;
+    }
+    if (readQqCoverUtterance(confirmationOrigin) !== currentUtterance ||
+        [...checkedIntervening.values()].some(([input, utterance]) => readQqCoverUtterance(input) !== utterance)) return changedSource;
     if (outcome === "transcript_disagreement") return {kind:"transcript_disagreement", text:"这条语音有两份转写，对这次点歌的理解有出入。根据当前会话，只核对可能听错的选项。这次还未提交。"};
     if (outcome === "needs_continuation") return interruptedCover;
     if (outcome === "paid_confirmation_song_needed") return {kind:"awaiting_confirmation",
@@ -223,6 +276,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
         requester:{accountId, channel, senderId, sourceMessageId:sourceId}};
       approvedSources = new Map(proposedAction === "new" ? undefined : verifiedPrior?.approvedSources);
       approvedSources.set(source, [origin, outcome.utterance]);
+      contextSources = new Map(reviewDraft?.contextSources);
+      for (const [id, evidence] of checkedIntervening) contextSources.set(id,evidence);
       if (outcome.replacementSong) args.song = outcome.replacementSong;
       if (outcome.unprovenSpokenTitle) {
         needsSpokenTitle = true;
@@ -246,7 +301,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (rejected) return rejected;
     if (utterance?.kind !== "text") return {kind:"unverified_intent", text:"无法核验这条文字确认，本次未提交。"};
     const draft = {actor, source, sourceId, mode:"paid", args:confirmation.args,
-      receivedAt, approvedSources, confirmedPaidVoice:true};
+      receivedAt, approvedSources, contextSources, confirmedPaidVoice:true};
     save(state.drafts, actor, draft);
     return {kind:"order", ...draft, draft};
   }
@@ -260,7 +315,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       return submissionPending;
     }
     const text = prior ? "这次待定点歌已取消。" : "当前没有待定点歌。";
-    closeDraft({actor, source, receivedAt});
+    closeDraft({actor, source, sourceId, receivedAt});
     save(state.receipts, source, {text});
     return {kind:"cancelled", text};
   }
@@ -334,14 +389,14 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       delete args[key];
       singleVoiceOptions.delete(key);
     }
-    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, approvedSources,
+    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, approvedSources, contextSources,
       singleVoiceOptions, needsPaidVoiceConfirmation});
     return {kind:"song_conflict", text:`这条网易云链接或歌曲 ID ${id} 指向《${title}》。请确认用该歌曲，还是按你说的歌名搜索。其他选项已保留。`};
   }
   if (choices && !choices.includes(args.song) && !replacesSearch) {
     // Keep the existing search and newly supplied range or voice.
     args.song = base.args.song;
-    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, choices, approvedSources,
+    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, choices, approvedSources, contextSources,
       singleVoiceOptions, needsPaidVoiceConfirmation, spokenSong:base.spokenSong,
       spokenCandidates:base.spokenCandidates, lookupOnly:base.lookupOnly});
     const text = base.spokenCandidates ?
@@ -356,7 +411,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     (args.song === base?.args.song ? base.spokenSong : utterance?.kind === "voice"));
   const lookupOnly = Boolean(lookupAuthorized || (!choices && args.song === base?.args.song && base?.lookupOnly));
   const pinned = !lookupOnly && recording && recording.id === args.song ? {id:recording.id} : resolvedRecording;
-  const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions,
+  const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, contextSources, singleVoiceOptions,
     needsPaidVoiceConfirmation, spokenSong, lookupOnly, ...(pinned ? {resolvedRecording:pinned} : {})};
   save(state.drafts, actor, draft);
   if (needsSpokenTitle) return {kind:"needs_song",

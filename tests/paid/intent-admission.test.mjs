@@ -271,7 +271,10 @@ test("a draft supplies the song and range across turns while the later QQ messag
 
 test("a rejection leaves the existing draft available, and the paid tool checks payer authority first", async t => {
   let decision = "accept";
-  const {commands, connect, requests} = setup(t, () => ({text:JSON.stringify({decision}), stopReason:"stop"}));
+  const {commands, connect, requests} = setup(t, request => {
+    const {proposal} = JSON.parse(request.messages[0].content);
+    return {text:JSON.stringify({decision:proposal.action === "check_pending_submission" ? "accept" : decision}), stopReason:"stop"};
+  });
   const {call, receive} = connect("paid-intent-draft-rejection");
   const first = receive("普通或付费都还没选，请先记下《" + title + "》45 秒。");
   assert.equal((await call(first, {song:title, seconds:45}, {plugin:ordinary})).details.state, "missing");
@@ -281,7 +284,7 @@ test("a rejection leaves the existing draft available, and the paid tool checks 
   assert.equal((await call(ownerOnly, paidPreview, {owner:false})).details.state, "denied");
   assert.equal(requests.length, requestCount);
   decision = "reject";
-  const rejection = receive("别换成《午夜钢琴》，也别开始扣费。");
+  const rejection = receive("《午夜钢琴》是哪位歌手的歌？");
   const rejected = await call(rejection, {action:"replace", song:"午夜钢琴", mode:"paid", full:true});
   assert.equal(rejected.details.state, "unconfirmed_intent");
   assert.deepEqual(commands, []);
@@ -289,9 +292,9 @@ test("a rejection leaves the existing draft available, and the paid tool checks 
   decision = "accept";
   const next = receive("还是按之前那首，走付费。");
   assert.equal((await call(next, {mode:"paid"})).details.state, "accepted");
-  const prompt = requests.at(-1).messages.find(message => message.role === "user").content;
-  assert.ok(prompt.includes(title));
-  assert.doesNotMatch(prompt, /午夜钢琴/u);
+  const review = JSON.parse(requests.at(-1).messages.find(message => message.role === "user").content);
+  assert.equal(review.proposal.song,title);
+  assert.equal(review.draft.song,title);
   assert.deepEqual(commands.map(({operation}) => operation), ["lookup-song", "submit"]);
   assert.equal(commands[1].payload.seconds, 45);
 });
@@ -550,7 +553,7 @@ test("one speech transcript waits for typed paid approval and confirms exactly o
   assert.equal(order.start,15);
   assert.equal(order.seconds,45);
   assert.equal(order.route.replyToId,confirmation);
-  assert.equal(requests.length,3);
+  assert.equal(requests.filter(request => JSON.parse(request.messages[0].content).proposal.action !== "check_pending_submission").length,3);
 });
 
 test("multilingual paid approval can refer to the immediately pending NetEase song", async t => {
@@ -576,7 +579,9 @@ test("intervening QQ content cannot silently redirect a paid voice confirmation"
   const {commands, connect} = setup(t, request => {
     const {draft, proposal, utterance} = JSON.parse(request.messages[0].content);
     if (proposal.action === "confirm") assert.equal(draft.followsConfirmationSource, false);
-    return {text:JSON.stringify({decision:utterance.text.includes("いくら") ? "reject" : "accept"})};
+    return {text:JSON.stringify({
+      decision:proposal.action === "confirm" && utterance.text.includes("いくら") ? "reject" : "accept",
+    })};
   });
   const {call, receive} = connect("voice-paid-context-switch");
   const spoken = `『${title}』を有料で45秒カバーして。`;
@@ -891,6 +896,19 @@ test("mentioning a uniquely displayed album selects it and preserves the range",
   assert.equal(commands.at(-1).payload.seconds,45);
 });
 
+test("ordinary QQ searches literal titles with colons before any submission", async t => {
+  const titles = ["Re:Re:", "Re: Stacks", "光:", "Re：Re：", "Alles klar:"];
+  const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation =>
+    operation === "lookup-song" ? {matches:[]} : undefined);
+  const {call,receive} = connect("intent-colon-title");
+  for (const song of titles) {
+    const message = receive(`『${song}』を通常版で52秒カバーしてください。`);
+    const reply = await call(message,{action:"new",mode:"ordinary",song,seconds:52},{plugin:ordinary});
+    assert.equal(reply.details.state,"needs_song");
+  }
+  assert.deepEqual(commands,titles.map(title => ({operation:"lookup-song",payload:{title}})));
+});
+
 for (const [mode, plugin, album, songId, select, compound] of [
   ["ordinary", ordinary, "愛", "3442281401", "アルバム『愛』の版でお願いします。", "アルバム『愛情』の版でお願いします。"],
   ["paid", paid, "𠮷", "3442281403", "Choisis la version de l’album « 𠮷 ».", "Choisis la version de l’album « 新𠮷 »."],
@@ -899,7 +917,9 @@ for (const [mode, plugin, album, songId, select, compound] of [
     const inquiry = `アルバム『${album}』の版は何秒ですか？`;
     const {commands,connect,requests} = setup(t, request => {
       const {utterance,proposal,recording} = JSON.parse(request.messages[0].content);
-      if (utterance.text !== inquiry && utterance.text !== select) return {text:'{"decision":"accept"}'};
+      if (proposal.action === "check_pending_submission" || (utterance.text !== inquiry && utterance.text !== select)) {
+        return {text:'{"decision":"accept"}'};
+      }
       assert.equal(proposal.song, songId);
       assert.equal(recording.album, album);
       return {text:utterance.text === inquiry ? '{"decision":"reject"}' : '{"decision":"accept"}'};
@@ -995,7 +1015,7 @@ test("an ID suggested by the catalog requires the current requester to select it
   assert.deepEqual(commands.map(({operation, payload}) => [operation, payload.song]), [
     ["lookup-song", undefined], ["submit", "11002"],
   ]);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.filter(request => JSON.parse(request.messages[0].content).proposal.action !== "check_pending_submission").length,2);
 });
 
 test("a trusted catalog choice can be selected by its displayed artist", async t => {
@@ -1407,6 +1427,7 @@ test("a QQ title disagreement keeps the agreed options and offers a read-only Ne
   const reject = {text:'{"decision":"reject"}'};
   const {commands,connect,requests} = setup(t, request => {
     const {utterance,proposal,draft} = JSON.parse(request.messages[0].content);
+    if (proposal.action === "check_pending_submission") return accept;
     assert.equal(proposal.mode,"ordinary");
     assert.equal(proposal.start,10);
     assert.equal(proposal.seconds,30);
@@ -2039,6 +2060,71 @@ const track = {id:"11001", title:"Кукушка", label:"《Кукушка》"}
 // The plugin test harness uses in-process QQ ingress and worker doubles. The
 // held promises model cancellation before and after the DB commit is initiated.
 for (const [mode,plugin] of [["ordinary",ordinary],["paid",paid]]) {
+  test(`${mode} cannot revive an old draft after a same-sender text withdrawal`, async t => {
+    const fixedTime = Date.now();
+    t.mock.method(Date,"now",() => fixedTime);
+    const withdrawal = "Actually cancel it. やっぱり作らないでください。";
+    const initial = `请用${mode === "paid" ? "付费" : "普通"}版翻唱《${title}》。`;
+    const {commands,connect,requests} = setup(t, request => {
+      const {utterance,pendingSubmission,proposal,draft} = JSON.parse(request.messages[0].content);
+      if (proposal.action === "check_pending_submission") {
+        assert.equal(utterance.text,withdrawal);
+        assert.equal(pendingSubmission.mode,mode);
+        assert.equal(pendingSubmission.song,title);
+        return {text:'{"decision":"reject"}'};
+      }
+      assert.equal(draft,undefined);
+      assert.equal(utterance.text,initial);
+      return {text:'{"decision":"accept"}'};
+    }, (operation,payload) => operation === "lookup-song" ? {
+      matches:payload.title === title ? [{id:"11001",title},{id:"11002",title}] : [],
+    } : undefined);
+    const {call,receive,payloadReply} = connect("typed-draft-withdrawal-"+mode);
+    const original = receive(initial);
+    const args = {mode,song:title};
+    assert.equal((await call(original,args,{plugin})).details.state,"needs_song");
+    receive(withdrawal);
+    receive("话题换一个：第一和第二套壁纸有何区别？");
+    const selection = receive("第一个。");
+    const result = await call(selection,{choice:1},{plugin});
+    assert.equal(result.details.state,"superseded_draft");
+    assert.equal(payloadReply(plugin,selection,{text:"已开始翻唱。"}).payload.text,result.content[0].text);
+    assert.equal((await call(selection,{choice:1},{plugin})).details.state,"needs_song");
+    assert.equal((await call(original,args,{plugin})).details.state,"conflict");
+    assert.deepEqual(commands.map(row=>row.operation),["lookup-song"]);
+    assert.equal(requests.length,2);
+
+    const fresh = receive(initial);
+    const reopened = await call(fresh,{action:"new",...args},{plugin});
+    assert.equal(reopened.details.state,"needs_song");
+    assert.deepEqual(commands.map(row=>row.operation),["lookup-song","lookup-song"]);
+  });
+
+  test(`${mode} retains its draft across a price inquiry and another QQ sender's message`, async t => {
+    const initial = `请用${mode === "paid" ? "付费" : "普通"}版翻唱《${title}》。`;
+    const price = "Prix de ce cover ?";
+    const {commands,connect,requests} = setup(t, request => {
+      const {utterance,pendingSubmission,interveningMessages,proposal} = JSON.parse(request.messages[0].content);
+      if (pendingSubmission) assert.equal(utterance.text,price);
+      if (proposal.choice) {
+        assert.deepEqual(interveningMessages,[price]);
+        assert.equal(utterance.text,"还是这首翻唱，选第一个。");
+      }
+      return {text:'{"decision":"accept"}'};
+    }, operation => operation === "lookup-song" ?
+      {matches:[{id:"11001",title},{id:"11002",title}]} : undefined);
+    const account="typed-draft-price-question-"+mode;
+    const {call,receive} = connect(account);
+    const other = connect(account,{senderId:"c".repeat(32)});
+    assert.equal((await call(receive(initial),{mode,song:title},{plugin})).details.state,"needs_song");
+    other.receive("Please cancel it.");
+    receive(price);
+    const selected = await call(receive("还是这首翻唱，选第一个。"),{choice:1},{plugin});
+    assert.equal(selected.details.state,mode === "paid" ? "accepted" : "queued");
+    assert.equal(requests.length,3);
+    assert.equal(commands.filter(row=>row.operation==="submit").length,1);
+  });
+
   test(`${mode} checks a newer trusted withdrawal before its tool runs`, {timeout:5000}, async t => {
     const lookupStarted = Promise.withResolvers();
     const lookupReply = Promise.withResolvers();

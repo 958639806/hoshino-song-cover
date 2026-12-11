@@ -466,7 +466,7 @@ export default definePluginEntry({
                   let order = args;
                   let selected;
                   const song = args.song.trim();
-                  if (!/^(?:[a-z][\w+.-]*:|[/\\]|\p{Nd}+$)/iu.test(song)) {
+                  if (!/^(?:[a-z][\w+.-]*:\/\/|[a-z]:[/\\]|[/\\]|\p{Nd}+$)/iu.test(song)) {
                     const found = await jobCommand(api, "lookup-song", {title:song,
                       ...(args.artist ? {artist:args.artist} : {}),
                       ...(prepared.spokenSong ? {spokenCandidates:true} : {})});

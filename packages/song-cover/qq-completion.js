@@ -185,23 +185,29 @@ export function readQqCoverUtterance(snapshot) {
   if (origin && !origin.voiceTranscriptUnavailable) return origin.utterance;
 }
 
-export function newerQqCoverTextInputs(snapshot) {
+export function newerQqCoverTextInputs(snapshot, beforeSourceId) {
   const earlier = coverOrigin(snapshot);
+  const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId});
   const inputs = [];
-  if (!earlier) return inputs;
+  if (!earlier || (beforeSourceId && (!before || before === earlier))) return inputs;
   let pastEarlier = false;
+  let pastBefore = false;
   for (const origin of origins.values()) {
     if (origin === earlier) {
       pastEarlier = true;
+    } else if (origin === before) {
+      pastBefore = true;
     } else if (origin.utterance?.kind === "text" && !origin.conflict &&
         origin.accountId === earlier.accountId && origin.to === earlier.to &&
         sameId(origin.senderId, earlier.senderId) && sameSession(earlier.sessionKey, origin) &&
         recentReceipt(origin.receivedAt) && (origin.receivedAt > earlier.receivedAt ||
-          (pastEarlier && origin.receivedAt === earlier.receivedAt))) {
-      inputs.push({...snapshot, rawSourceId:origin.replyToId});
+          (pastEarlier && origin.receivedAt === earlier.receivedAt)) &&
+        (!before || origin.receivedAt < before.receivedAt ||
+          (!pastBefore && origin.receivedAt === before.receivedAt))) {
+      inputs.push({...snapshot, rawSourceId:origin.replyToId, receivedAt:origin.receivedAt});
     }
   }
-  return inputs;
+  return inputs.sort((left,right) => left.receivedAt - right.receivedAt);
 }
 
 export function followsQqCoverInput(snapshot, earlierId) {
@@ -384,7 +390,7 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
 export function rememberQqCoverReceipt(route, result) {
   const candidateList = result.kind === "needs_song" && result.songIds?.length > 0;
   if ((candidateList ||
-       ["cancelled","submission_pending","unverified_intent","needs_range","needs_continuation"].includes(result.kind)) && validRoute(route) &&
+       ["cancelled","submission_pending","unverified_intent","needs_range","needs_continuation","superseded_draft"].includes(result.kind)) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});

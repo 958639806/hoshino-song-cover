@@ -92,6 +92,19 @@ class PublicWorker(unittest.TestCase):
             with patch.object(song_catalog.requests, "get", return_value=reply):
                 self.assertEqual(song_catalog.catalog_title("123"), "")
 
+    def test_song_title_with_colons_resolves_through_catalog_without_treating_it_as_a_url(self):
+        queries = ("Re:Re:", "Re: Stacks", "光:", "Re：Re：", "Alles klar:")
+        for title in queries:
+            with self.subTest(title=title), patch.object(song_source, "choose_song", return_value="456") as choose:
+                self.assertEqual(song_source.song_id(title, Path("downloads"), "Artist"), "456")
+                choose.assert_called_once_with(Path("downloads"), title, "Artist")
+        for value in ("https://example.com/Re:Re:", "example://Re:Re:", r"C:\Music\song.wav", "/Music/song.wav"):
+            with self.subTest(value=value), patch.object(song_source, "choose_song") as choose:
+                with self.assertRaises(ValueError):
+                    song_source.song_id(value, Path("downloads"))
+                choose.assert_not_called()
+        self.assertEqual(song_catalog.search_title("https://music.163.com/#/search/m/?s=Re%3ARe%3A&type=1"), "Re:Re:")
+
     def test_download_rejects_a_response_for_another_song_before_fetching(self):
         meta = dict(id=456, provider="netease", trial=False, format="mp3",
                     bytes=17, url="https://m1.music.126.net/test")

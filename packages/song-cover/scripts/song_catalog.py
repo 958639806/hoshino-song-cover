@@ -82,8 +82,10 @@ def search_title(text):
             query = parse_qs(route.query)
             if query.get("type", ["1"]) == ["1"] and len(query.get("s", [])) == 1:
                 return query["s"][0]
-    elif not url.scheme and not url.netloc and not text.isdecimal() and not text.startswith(("/", "\\")):
-        return text
+    elif not url.netloc and not text.isdecimal() and not text.startswith(("/", "\\")):
+        # A literal title may resemble a URI scheme, as in Re:Re:.
+        if not re.match(r"^(?:[a-z][a-z\d+.-]*://|[a-z]:[/\\])", text, re.IGNORECASE | re.ASCII):
+            return text
     return None
 
 

@@ -56,7 +56,9 @@ test("a verified private session alias retains the typed catalog draft and requi
   const api = {pluginConfig:{intentModel:"fixture/intent"}, runtime:{llm:{complete: async request => {
     const data = JSON.parse(request.messages[0].content);
     requests.push(data);
-    return {text:JSON.stringify({decision:data.utterance.text.includes("كم") ? "reject" : "accept"})};
+    return {text:JSON.stringify({
+      decision:data.proposal.action !== "check_pending_submission" && data.utterance.text.includes("كم") ? "reject" : "accept",
+    })};
   }}}};
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async url => {
