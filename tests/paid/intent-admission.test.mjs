@@ -269,6 +269,48 @@ test("a draft supplies the song and range across turns while the later QQ messag
   assert.equal(commands.at(-1).payload.seconds, 45);
 });
 
+test("bare cover requests ask for song and mode together and retain the first answer", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}));
+  const {call, receive, payloadReply} = connect("ordinary-bare-cover");
+  const first = receive("翻唱一下");
+  const initial = await call(first, {}, {plugin:ordinary});
+  assert.equal(initial.details.state, "missing");
+  assert.match(initial.content[0].text, /歌名.*普通版还是付费版/u);
+  assert.equal(payloadReply(ordinary, first, {text:"是否要翻唱？"})?.payload.text,
+    initial.content[0].text);
+  const second = receive("普通版。");
+  const modeChosen = await call(second, {mode:"ordinary"}, {plugin:ordinary});
+  assert.equal(modeChosen.details.state, "missing");
+  assert.match(modeChosen.content[0].text, /网易云歌曲链接或|网易云歌曲链接，或/u);
+  assert.doesNotMatch(modeChosen.content[0].text, /普通版还是付费版/u);
+  assert.equal(commands.length, 0);
+  const third = receive(title);
+  assert.equal((await call(third, {song:title}, {plugin:ordinary})).details.state, "queued");
+  assert.deepEqual(commands.filter(({operation}) => operation !== "status").map(({operation}) => operation),
+    ["lookup-song", "submit"]);
+  const reviews = requests.map(({systemPrompt, messages}) => ({systemPrompt, ...JSON.parse(messages[0].content)}))
+    .filter(({proposal}) => proposal.action === "order");
+  assert.match(reviews[0].systemPrompt, /draft for a QQ cover request with no song/u);
+  assert.match(reviews[1].systemPrompt, /draft for a QQ cover request with no song/u);
+  assert.deepEqual(reviews[1].draft, {});
+  assert.match(reviews[2].systemPrompt, /verify a proposed QQ cover action/u);
+  assert.equal(reviews[2].draft.mode, "ordinary");
+});
+
+test("the standalone QQ shortcut can only save an empty draft", async t => {
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"reject"}'}));
+  const {call, receive} = connect("ordinary-standalone-shortcut");
+  const exact = receive("/翻唱");
+  assert.equal((await call(exact, {}, {plugin:ordinary})).details.state, "missing");
+  assert.equal(requests.length, 0);
+  assert.equal((await call(exact, {song:title, mode:"ordinary"}, {plugin:ordinary})).details.state,
+    "unconfirmed_intent");
+  const quoted = receive("有人发了‘/翻唱’，这是什么意思？");
+  assert.equal((await call(quoted, {}, {plugin:ordinary})).details.state, "unconfirmed_intent");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(commands, []);
+});
+
 for (const [mode, plugin] of [["ordinary", ordinary], ["paid", paid]]) {
   test(`${mode} can correct an omitted explicit setting on the same QQ message`, async t => {
     const utterance = "Haz una versión " + (mode === "paid" ? "de pago" : "normal") +
@@ -319,6 +361,30 @@ test("a typed range change keeps displayed candidates and uses the corrected sta
   assert.equal(submissions.length, 1);
   assert.ok([`--song=${second.id}`, "--start=0", "--seconds=45"].every(argument =>
     submissions[0].payload.argv.includes(argument)));
+});
+
+test("a same-message engine handoff keeps the authorized catalog ordinal", async t => {
+  const first = {id:"3442281398", title:"雨爱", label:"《雨爱》"};
+  const second = {id:"3442281400", title:"雨爱", label:"《雨爱》 · 深夜特别版"};
+  const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}),
+    operation => operation === "lookup-song" ? {matches:[first, second]} : undefined);
+  const {call, receive} = connect("typed-ordinal-engine-handoff");
+  const initial = receive("Please make an ordinary cover of Rain Love, 45 seconds.");
+  assert.equal((await call(initial,{mode:"ordinary",song:"雨爱",seconds:45},{plugin:ordinary})).details.state, "needs_song");
+
+  const ordinal = receive("Use the second version, and make it a paid cover instead.");
+  const options = {mode:"paid",choice:2};
+  assert.equal((await call(ordinal,options,{plugin:ordinary})).details.state,"handoff");
+  const reviewCount = requests.length;
+  assert.equal((await call(ordinal,{...options,choice:1},{plugin:paid})).details.state,"handoff");
+  assert.equal((await call(ordinal,options,{plugin:paid,owner:false})).details.state,"denied");
+  assert.equal(commands.filter(({operation})=>operation === "submit").length,0);
+  assert.equal((await call(ordinal,options,{plugin:paid})).details.state,"accepted");
+  assert.equal(requests.length,reviewCount);
+  assert.equal((await call(ordinal,options,{plugin:paid})).details.state,"duplicate");
+  assert.deepEqual(commands.map(({operation})=>operation),["lookup-song","submit"]);
+  assert.equal(commands[1].payload.song,second.id);
+  assert.equal(commands[1].payload.seconds,45);
 });
 
 test("a verified paid request checks payer authority without changing the existing draft", async t => {
@@ -972,6 +1038,64 @@ test("both engines submit the recording already verified from a NetEase short li
   assert.ok(submissions[0].payload.argv.every(argument => !argument.includes(link)));
   assert.equal(submissions[1].payload.song, songId);
 });
+
+for (const [mode, plugin, collection, inquiry] of [
+  ["ordinary", ordinary, "この翻唱の完成品をもう一度送ってください。", "この翻唱は完成しましたか？"],
+  ["paid", paid, "Envíame de nuevo la versión pagada de esta tarea.", "¿Ya terminó esta versión pagada?"],
+]) {
+  test(`${mode} verifies the actual request and exact job before a manual collection`, async t => {
+    const jobId = "ef0123456789abef01234567";
+    const positive = `${collection} ${jobId}`;
+    const status = `${inquiry} ${jobId}`;
+    const quote = `Me dijeron «${positive}». Solo lo cito.`;
+    const withdrawn = `${positive} Mais attends, ne le renvoie pas.`;
+    const unavailable = `Please send the finished cover ${jobId}.`;
+    const {connect, commands, requests} = setup(t, request => {
+      const {utterance, proposal} = JSON.parse(request.messages[0].content);
+      assert.deepEqual(proposal, {action:"collect", jobId, mode});
+      assert.match(request.systemPrompt, /existing QQ song cover/u);
+      assert.match(request.systemPrompt, /status or availability question/u);
+      if (utterance.text === unavailable) throw new Error("fixture unavailable");
+      return {text:JSON.stringify({decision:utterance.text === positive ? "accept" : "reject"})};
+    }, (_operation, payload) => ({state:"running", stage:"tuning", jobId:payload.jobId}));
+    const {call, receive} = connect(`${mode}-collection`);
+    const args = mode === "ordinary" ? {jobId, collect:true} : {action:"collect", jobId};
+    for (const text of [status, quote, withdrawn]) {
+      assert.equal((await call(receive(text), args, {plugin})).details.state, "unconfirmed_intent");
+    }
+    assert.equal((await call(receive(`Send the whole cover again. A${jobId}`), args, {plugin})).details.state, "missing");
+    assert.equal((await call(receive(`Send the whole cover again. ${jobId.slice(0,-1)}8`), args, {plugin})).details.state, "missing");
+    assert.equal((await call(receive(status, null), args, {plugin})).details.state, "unverified_intent");
+    assert.equal((await call(receive(unavailable), args, {plugin})).details.state, "unverified_intent");
+    assert.deepEqual(commands, []);
+    assert.equal(requests.length, 4);
+
+    const statusArgs = mode === "ordinary" ? {jobId} : {action:"status", jobId};
+    await call(receive(status), statusArgs, {plugin});
+    assert.equal(requests.length, 4);
+    assert.deepEqual(commands.map(({operation}) => operation), ["status"]);
+    assert.equal(commands[0].payload.collect, undefined);
+
+    const sourceId = receive(positive);
+    await call(sourceId, args, {plugin});
+    assert.equal(commands[1].payload.collect, true);
+    assert.equal(commands[1].payload.jobId, jobId);
+    assert.equal(commands[1].payload.scope, commands[0].payload.scope);
+    assert.equal(commands[1].payload.route.replyToId, sourceId);
+    assert.equal(requests.length, 5);
+
+    const mismatch = positive.replace(jobId, jobId.slice(0,-1) + "8");
+    const voice = {kind:"voice", source:"asr", text:positive, alternateText:mismatch};
+    assert.equal((await call(receive(positive, voice), args, {plugin})).details.state, "missing");
+    assert.equal(requests.length, 5);
+    assert.equal(commands.length, 2);
+    const voiceSource = receive(positive, {kind:"voice", source:"asr", text:positive});
+    await call(voiceSource, args, {plugin});
+    assert.equal(commands[2].payload.route.replyToId, voiceSource);
+    assert.equal(commands[2].payload.collect, true);
+    assert.equal(requests.length, 6);
+  });
+}
 
 test("a verified draft can carry a confirmed ID forward, while two voice transcripts must agree on new IDs", async t => {
   const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}'}));

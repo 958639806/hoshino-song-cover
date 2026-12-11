@@ -7,7 +7,7 @@ import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-
 import { isDeepStrictEqual } from "node:util";
 import { coverPrompt, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
   markPaidVoiceConfirmation, songSourceHelp } from "./cover-dialog.js";
-import { intentModelSchema, numericSongId, songSourceSchema } from "./intent-review.js";
+import { intentModelSchema, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
   rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
@@ -17,7 +17,7 @@ const id = "hoshino-paid-song-cover";
 const name = "hoshino_paid_song_cover";
 const description = "按当前 QQ 对话的含义填写翻唱请求。沿用点歌人在本会话已说明的曲目、范围和模式，只有明确选择付费时才占用 Fish 额度。查询、领取和列音色单独调用。";
 const schema = {type:"object",additionalProperties:false,properties:{
-  action:{type:"string",enum:["order","new","replace","confirm","cancel","status","queue","collect","voices"],description:"默认 order。另开点歌用 new，保留模式和范围换曲用 replace。对现有待确认的付费点歌表示同意时，只传 confirm。status 可省略任务号查询最近一单。"},
+  action:{type:"string",enum:["order","new","replace","confirm","cancel","status","queue","collect","voices"],description:"默认 order。另开点歌用 new，保留模式和范围换曲用 replace。对现有待确认的付费点歌表示同意时，只传 confirm。status 可省略任务号查询最近一单。明确要求领取或重发成品时才用 collect。"},
   mode:{type:"string",enum:["ordinary","paid"],description:"只传点歌人已明确选择的模式。"},
   song:{type:"string",minLength:1,maxLength:2048,description:"用户指定的歌名、网易云歌曲 ID 或网易云链接。"},
   songSource:songSourceSchema,
@@ -330,10 +330,20 @@ function createPaidCoverTool(api, toolContext) {
     if (["status","queue","collect","voices"].includes(action)) {
       const withId=action==="status" || action==="collect";
       if (Object.keys(args).some(k=>k!=="action" && !(k==="jobId" && withId)) ||
-          (action==="collect" && !args.jobId)) throw new Error("请单独查询或领取任务，领取时需要原任务号。");
+          (action==="collect" && (typeof args.jobId!=="string" || !/^[a-f0-9]{24}$/u.test(args.jobId)))) {
+        throw new Error("请单独查询或领取任务，领取时需要原任务号。");
+      }
       if (action==="voices") {
         const {voices,defaultId}=await command(api,"list-voices",{});
         return textResult("voices",voices.map(v=>v.name+(v.id===defaultId?"（默认）":"")).join("、"));
+      }
+      if (action==="collect") {
+        const refused=await reviewCoverCollection(api,snapshot,args.jobId,"paid",signal);
+        checkCurrent();
+        if (refused) {
+          rememberQqCoverReceipt(route,refused);
+          return textResult(refused.kind,refused.text);
+        }
       }
       const job=action==="queue" ? await command(api,"queue-status",{scope}) :
         await command(api,"status",{scope,...(args.jobId?{jobId:args.jobId}:{latest:true}),...(action==="collect"?{collect:true,route}:{})});

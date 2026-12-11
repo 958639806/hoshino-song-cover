@@ -12,7 +12,7 @@ import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, cap
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 import { coverPrompt, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
   submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
-import { isDecimalSong, numericSongId, songSourceSchema } from "./intent-review.js";
+import { isDecimalSong, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -440,6 +440,15 @@ export default definePluginEntry({
             }
             if (args.jobId !== undefined) {
               if (!/^[a-f0-9]{24}$/.test(args.jobId) || Object.keys(args).some(k => k !== "jobId" && k !== "collect")) throw new Error("查询翻唱时请只传任务号和可选的领取标志。");
+              if (args.collect) {
+                const refused = await reviewCoverCollection(api, snapshot, args.jobId, "ordinary", signal);
+                signal?.throwIfAborted();
+                toolContext.assertInvocationCurrent?.();
+                if (refused) {
+                  rememberQqCoverReceipt(route, refused);
+                  return {content:[{type:"text",text:refused.text}], details:{state:refused.kind}};
+                }
+              }
               job = await jobCommand(api, "status", { scope, jobId: args.jobId,
                 ...(args.collect ? {route, collect:true} : {}) });
               routeBound = job.deliveryRouteBound === true;

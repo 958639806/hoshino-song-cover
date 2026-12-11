@@ -122,8 +122,13 @@ test("QQ text only records an ingress receipt; a model tool call binds exactly t
   receipt("query","刚才那单到了哪一步");
   await call("query",{action:"status"});
   assert.deepEqual(ops.at(-1).payload,{scope:admissions[0].payload.scope,latest:true});
-  await call("query",{action:"collect",jobId:admissions[0].payload.requestKey.slice(0,24)});
-  assert.equal(ops.at(-1).payload.route.replyToId,"query");
+  const jobId=admissions[0].payload.requestKey.slice(0,24);
+  const beforeCollect=ops.length;
+  assert.equal((await call("query",{action:"collect",jobId})).details.state,"missing");
+  assert.equal(ops.length,beforeCollect);
+  receipt("collect","请重新发一下付费翻唱成品 "+jobId);
+  await call("collect",{action:"collect",jobId});
+  assert.equal(ops.at(-1).payload.route.replyToId,"collect");
   await assert.rejects(call("query",{action:"status",song:"7777"}),/单独查询/u);
   await assert.rejects(call("query",{action:"collect"}),/任务号/u);
   const nonOwner={senderIsOwner:false};

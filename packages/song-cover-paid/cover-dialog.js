@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
   newerQqCoverTextInputs, qqCoverDraftIdentity, readQqCoverUtterance } from "./qq-completion.js";
 import { isDecimalSong, numericSongId, reviewCoverIntent, reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
@@ -21,7 +22,7 @@ const guidance = [
   "普通与付费都从网易云选歌，支持网易云歌曲链接或按歌名搜索，可加歌手。QQ 语音及同条语音的候补转写只用来理解点歌人的话。如果点歌人要求翻唱某个上传的音频或其他平台链接，请对方给出网易云歌曲链接或歌名。只有唱歌、朗读歌词或背景音乐时，不视为点歌。保留原语种歌名和音色名。",
   "如果两份转写只在歌名上有出入，而点歌意图、模式、歌手及选项一致，用其中一份原样歌名调用翻唱工具查询网易云候选，将工具查到的版本交给点歌人选择。如果转写在是否点歌、普通或付费、歌手或其他选项上有出入，只核对有疑问的部分。",
   "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清，请对方发网易云歌曲链接，或用文字补充歌名和翻唱要求。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
-  "点歌人补充一项时在自己的待定点歌上继续。明确选普通时，用 hoshino_song_cover 并传 mode=\"ordinary\"。明确选付费时，用 hoshino_paid_song_cover 并传 mode=\"paid\"。只说想翻唱或用 /翻唱、没有明说普通还是付费时，用 hoshino_song_cover 暂存已经给出的歌名与选项，省略 mode，接着只问模式。普通工具的名字不代表默认选择。字段齐全直接受理，缺歌或模式只问所缺项。",
+  "点歌人补充一项时在自己的待定点歌上继续。明确选普通时，用 hoshino_song_cover 并传 mode=\"ordinary\"。明确选付费时，用 hoshino_paid_song_cover 并传 mode=\"paid\"。只说想翻唱或用 /翻唱、没有明说普通还是付费时，用 hoshino_song_cover 暂存已给出的选项，省略 mode。歌曲和模式都没给时用空参数记录这次点歌，在同一条回复里请对方给歌名或网易云链接，并选普通或付费。只缺一项时只问这一项，字段齐全直接受理。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
   "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。用户指定其他平台的链接或上传音频作为要翻唱的版本时，只请其给出网易云链接或确认按歌名搜网易云。按名称点歌时传原歌名，已指定歌手就另填 artist。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本。试听 45 秒传 seconds:45，整曲传 full:true。参数超出工具范围时只核对这一项，不截断、不替用户改值或移除。只有用户明确提了音色才传 voice。",
   "纯数字歌名也按原歌名搜。若 song 是《1989》之类的纯数字歌名，传 song=\"1989\", songSource=\"title\"。若数字是点歌人指定的网易云歌曲 ID，传 songSource=\"id\"。根据整句原话区分歌名、ID、选段数字和候选序号。其他语言用同一规则。",
@@ -30,6 +31,7 @@ const guidance = [
   "无法受理时先对照本轮 QQ 原话和刚才传的参数。如果只是漏了明确的歌名类型、音色、选段或混音参数，按原话补全后更正一次。选项仍不清楚时只核对这一项。如果工具不支持用户明确指定的设置，先说明并问是否接受可用设置。",
   "收到 submission_pending 时，按回执说明这单已经开始提交，受理结果暂未确认。收到点歌人明确提出的进度查询后再查询，不重复提交。",
   "收到 needs_range 时，只核对回执列出的选段设置。歌名、版本和模式已保留。用户用文字复述或改正选段时，传对应参数继续，不要重搜或再问歌名。",
+  "收到 handoff 时，只在本轮用相同参数调用回执指定的工具。歌名、模式和候选选择已经核验，无需询问点歌人。",
   "收到 superseded_draft 时，此前的待定请求已被取消或改掉。本轮文字本身明确开了新单时，可按这条文字实际给出的选项用 action=new，旧歌和旧设置不带入。单独说模式、时长或序号时，按回执说明并等新的点歌请求。",
   "只用本轮翻唱工具回执报告任务号、曲目、队列状态和 Fish 消耗。取消待定点歌的回执只说明本轮草稿的结果。说明本次取消、核验失败或未入队时，不引用历史任务或猜测其状态和扣费。只有点歌人明确要查询时才调用任务或队列查询。回执没有曲目或实扣数时不猜测。",
 ].join("\n");
@@ -76,6 +78,11 @@ function missingAttachment(args, requester) {
   if (args.lyrics && !requester.readAssets?.includes(args.lyrics)) {
     return {kind:"missing", text:"请把 LRC 歌词附件发到这条点歌消息里。"};
   }
+}
+
+function handoffReply(mode) {
+  return {kind:"handoff", mode, text:"已核验歌曲和模式。请在本轮用相同参数调用 " +
+    (mode === "paid" ? "hoshino_paid_song_cover" : "hoshino_song_cover") + " 完成点歌。"};
 }
 
 function pendingRange(draft) {
@@ -160,6 +167,20 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   const priorIsCurrent = currentDraftSources(prior);
   const verifiedPrior = priorIsCurrent ? prior : undefined;
+  const handoff = verifiedPrior?.handoff;
+  if (handoff && verifiedPrior.source === source && handoff.runId === snapshot.runId &&
+      ["order", "new", "replace"].includes(proposedAction)) {
+    signal?.throwIfAborted();
+    assertCurrent?.();
+    if (hasUnreadableVoiceAfter({...snapshot,rawSourceId:sourceId})) return interruptedCover;
+    const {mode, args} = verifiedPrior;
+    if (mode !== engine || !isDeepStrictEqual({...fields, action:proposedAction}, handoff.fields)) return handoffReply(mode);
+    if (mode === "paid" && allowPaid && !allowPaid()) {
+      return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
+    }
+    return missingAttachment(args, snapshot.requester) ||
+      {kind:"order", ...verifiedPrior, draft:verifiedPrior, recording:handoff.recording};
+  }
   const reviewDraft = proposedAction === "new" ? undefined : verifiedPrior;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
   const confirmationOrigin = {...snapshot,rawSourceId:sourceId};
@@ -437,13 +458,19 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const pinned = !lookupOnly && recording && recording.id === args.song ? {id:recording.id} : resolvedRecording;
   const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, contextSources, singleVoiceOptions,
     needsPaidVoiceConfirmation, spokenSong, lookupOnly, ...(pinned ? {resolvedRecording:pinned} : {})};
+  if (args.song && mode && mode !== engine && !needsSpokenTitle && snapshot.runId) {
+    draft.handoff = {runId:snapshot.runId, fields:{...fields, action:proposedAction}, recording};
+  }
   save(state.drafts, actor, draft);
   if (needsSpokenTitle) return {kind:"needs_song",
     text:"这条语音里的歌名暂时无法确认。可以再说一次歌名、打字告诉我歌名，或发网易云歌曲链接。已核对的翻唱设置会保留。"};
-  if (!args.song) return {kind:"missing", text:songSourceHelp};
-  if (!mode) return {kind:"missing", text:"这首用普通翻唱还是付费翻唱？"};
-  if (mode !== engine) return {kind:"handoff", mode, text:"已记录歌曲和模式，请在本轮调用 " +
-    (mode === "paid" ? "hoshino_paid_song_cover" : "hoshino_song_cover") + " 完成点歌。"};
+  if (!args.song || !mode) {
+    const text = !args.song && !mode ?
+      "想翻唱哪首？发网易云链接或歌名，再告诉我用普通版还是付费版。" :
+      !args.song ? songSourceHelp : "这首用普通翻唱还是付费翻唱？";
+    return {kind:"missing", text, pendingFields:true};
+  }
+  if (mode !== engine) return handoffReply(mode);
   return missingAttachment(args, snapshot.requester) || {kind:"order", ...draft, draft, recording};
 }
 
