@@ -561,6 +561,59 @@ test("speech supplying a song before the paid mode is chosen remains guarded", a
   assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
 });
 
+test("a typed song selection does not clear paid confirmation for a single-ASR draft", async t => {
+  const paidApproval = "这首可以用付费版翻唱。";
+  const {commands, connect} = setup(t, request => {
+    const {utterance, proposal} = JSON.parse(request.messages[0].content);
+    return {text:JSON.stringify({
+      decision:proposal.action !== "confirm" || utterance.text === paidApproval ? "accept" : "reject",
+    })};
+  }, operation => operation === "lookup-song" ? {matches:[
+    {title,id:"11001",label:`《${title}》`},
+    {title,id:"11002",label:`《${title}》另一版本`},
+  ]} : undefined);
+  const {call, receive} = connect("paid-typed-choice-after-single-asr");
+  const text = `『${title}』。`;
+  assert.equal((await call(receive("我想用付费版翻唱。"),{mode:"paid"})).details.state,"missing");
+  assert.equal((await call(receive(text,{kind:"voice",source:"local-whisper",text}),{song:title}))
+    .details.state,"needs_song");
+
+  const selected = await call(receive("第一个。"),{choice:1});
+  assert.equal(selected.details.state,"awaiting_confirmation");
+  assert.match(selected.content[0].text,new RegExp(title,"u"));
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+
+  const changed = await call(receive("试听改成 50 秒。"),{seconds:50});
+  assert.equal(changed.details.state,"awaiting_confirmation");
+  assert.match(changed.content[0].text,/试听 50 秒/u);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+
+  const approval = receive(paidApproval);
+  assert.equal((await call(approval,{action:"confirm"})).details.state,"accepted");
+  assert.equal((await call(approval,{action:"confirm"})).details.state,"duplicate");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","submit"]);
+  assert.equal(commands[1].payload.song,"11001");
+  assert.equal(commands[1].payload.seconds,50);
+});
+
+test("identical ASR texts still require paid approval after replacing the draft's only voice-supplied option", async t => {
+  const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  const {call, receive} = connect("paid-identical-asr-option-replacement");
+  const text = "试听45秒。";
+  assert.equal((await call(receive("我想用付费版翻唱。"),{mode:"paid"})).details.state,"missing");
+  assert.equal((await call(receive(text,{kind:"voice",source:"asr",text,alternateText:` ${text} `}),{seconds:45}))
+    .details.state,"missing");
+  const selected = await call(receive(`《${title}》，改成整曲。`),{song:title,full:true});
+  assert.equal(selected.details.state,"awaiting_confirmation");
+  assert.match(selected.content[0].text,/整曲/u);
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song"]);
+
+  const fresh = await call(receive(`另外用付费版整曲翻唱《${title}》。`),
+    {action:"new",mode:"paid",song:title,full:true});
+  assert.equal(fresh.details.state,"accepted");
+  assert.deepEqual(commands.map(row => row.operation),["lookup-song","lookup-song","submit"]);
+});
+
 test("paid voice confirmation pins the original recording when a short link is supplied", async t => {
   const {commands, connect} = setup(t, () => ({text:'{"decision":"accept"}'}));
   const {call, receive} = connect("voice-paid-redirect");

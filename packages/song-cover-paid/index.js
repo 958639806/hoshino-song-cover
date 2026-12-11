@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
 import { coverPrompt, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
-  markPaidVoiceConfirmation, assertPreparedCoverCurrent, songSourceHelp } from "./cover-dialog.js";
+  markPaidVoiceConfirmation, songSourceHelp } from "./cover-dialog.js";
 import { intentModelSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
@@ -369,9 +369,8 @@ function createPaidCoverTool(api, toolContext) {
           if (!selected.id) return {reply:{...selected,text:selected.text+"本次未提交收费任务。"}};
           order.song = selected.id;
         }
-        if (prepared.singleVoiceOptions?.size) {
+        if (prepared.needsPaidVoiceConfirmation) {
           checkCurrent();
-          assertPreparedCoverCurrent(snapshot,prepared);
           const recording = prepared.recording;
           const label = selected?.label || (recording ?
             [`《${recording.title}》`, recording.artists[0], recording.album].filter(Boolean).join(" · ") :

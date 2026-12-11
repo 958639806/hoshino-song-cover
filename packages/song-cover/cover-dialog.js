@@ -304,6 +304,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const speech = utterance ?? readQqCoverUtterance(snapshot);
   const singleVoice = speech?.kind === "voice" &&
     (!speech.alternateText || speech.alternateText.trim() === speech.text.trim());
+  const needsPaidVoiceConfirmation = Boolean(base?.needsPaidVoiceConfirmation || singleVoice);
   for (const key of ["mode", ...optionNames]) {
     const value = key === "mode" ? mode : args[key];
     const previous = key === "mode" ? base?.mode : base?.args[key];
@@ -318,14 +319,16 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       delete args[key];
       singleVoiceOptions.delete(key);
     }
-    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions});
+    save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, approvedSources,
+      singleVoiceOptions, needsPaidVoiceConfirmation});
     return {kind:"song_conflict", text:`这条网易云链接或歌曲 ID ${id} 指向《${title}》。请确认用该歌曲，还是按你说的歌名搜索。其他选项已保留。`};
   }
   if (choices && !choices.includes(args.song) && !replacesSearch) {
     // Keep the existing search and newly supplied range or voice.
     args.song = base.args.song;
     save(state.drafts, actor, {actor, source, sourceId, mode, args, receivedAt, choices, approvedSources,
-      singleVoiceOptions, spokenSong:base.spokenSong, spokenCandidates:base.spokenCandidates, lookupOnly:base.lookupOnly});
+      singleVoiceOptions, needsPaidVoiceConfirmation, spokenSong:base.spokenSong,
+      spokenCandidates:base.spokenCandidates, lookupOnly:base.lookupOnly});
     const text = base.spokenCandidates ?
       "请从刚才的网易云候选中选一项，或发对应的网易云歌曲链接。其他选项已保留。" :
       "已保留这首歌和其他选项。请从刚才的网易云搜索结果里选一个歌手或版本。";
@@ -338,8 +341,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     (args.song === base?.args.song ? base.spokenSong : utterance?.kind === "voice"));
   const lookupOnly = Boolean(lookupAuthorized || (!choices && args.song === base?.args.song && base?.lookupOnly));
   const pinned = !lookupOnly && recording && recording.id === args.song ? {id:recording.id} : resolvedRecording;
-  const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions, spokenSong, lookupOnly,
-    ...(pinned ? {resolvedRecording:pinned} : {})};
+  const draft = {actor, source, sourceId, mode, args, receivedAt, approvedSources, singleVoiceOptions,
+    needsPaidVoiceConfirmation, spokenSong, lookupOnly, ...(pinned ? {resolvedRecording:pinned} : {})};
   save(state.drafts, actor, draft);
   if (needsSpokenTitle) return {kind:"needs_song",
     text:"这条语音里的歌名暂时无法确认。可以再说一次歌名、打字告诉我歌名，或发网易云歌曲链接。已核对的翻唱设置会保留。"};
@@ -351,7 +354,6 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
 }
 
 export function markPaidVoiceConfirmation(snapshot, prepared, args, label, title) {
-  if (!prepared.singleVoiceOptions?.size) return;
   assertPreparedCoverCurrent(snapshot, prepared);
   const range = args.full ? (args.start ? `从第 ${args.start} 秒唱到结尾` : "整曲") :
     `从第 ${args.start ?? 0} 秒起试听 ${args.seconds ?? 45} 秒`;
