@@ -232,14 +232,28 @@ export function readQqCoverGroupContext(snapshot, earlierId) {
     ...(peerReply ? {groupReplyTarget:quoted.utterance?.kind === "text" ? quoted.utterance.text.slice(0, 512) : true} : {})};
 }
 
+function precedingQqCoverOrigin(current, earliest = 0) {
+  const peers = [...origins.values()].filter(origin =>
+    origin.accountId === current.accountId && origin.to === current.to &&
+    sameSession(current.sessionKey,origin) && origin.receivedAt >= earliest);
+  if (peers.at(-1) === current) return peers.at(-2);
+}
+
 export function followsQqCoverInput(snapshot, earlierId) {
   const current = coverOrigin(snapshot);
   const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
-  if (!current || !earlier || current.to !== earlier.to || current.receivedAt < earlier.receivedAt) return false;
-  const peers = [...origins.values()].filter(origin =>
-    origin.accountId === current.accountId && origin.to === current.to &&
-    sameSession(current.sessionKey,origin) && origin.receivedAt >= earlier.receivedAt);
-  return peers.length >= 2 && peers.at(-2) === earlier && peers.at(-1) === current;
+  return Boolean(current && earlier && current.to === earlier.to &&
+    current.receivedAt >= earlier.receivedAt && precedingQqCoverOrigin(current, earlier.receivedAt) === earlier);
+}
+
+export function previousQqCoverText(snapshot) {
+  const current = coverOrigin(snapshot);
+  if (!current) return;
+  const earlier = precedingQqCoverOrigin(current);
+  if (earlier?.utterance?.kind !== "text" || earlier.conflict || earlier.voiceTranscriptUnavailable ||
+      earlier.receivedAt < current.receivedAt - 90_000 || earlier.receivedAt > current.receivedAt ||
+      !sameId(earlier.senderId,current.senderId)) return;
+  return {...snapshot, rawSourceId:earlier.replyToId, receivedAt:earlier.receivedAt};
 }
 
 export function hasUnreadableVoiceAfter(snapshot) {

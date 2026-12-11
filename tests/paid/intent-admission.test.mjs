@@ -24,7 +24,8 @@ function setup(t, complete, handleCommand) {
   process[sourceReader] = event => sources.get(event);
   globalThis.fetch = async url => {
     if (url.hostname === "163cn.tv") {
-      return new Response(null, {status:302, headers:{location:"https://music.163.com/song?id=3442281398"}});
+      const id = url.pathname === "/bmgc471t" ? "1911300549" : "3442281398";
+      return new Response(null, {status:302, headers:{location:`https://music.163.com/song?id=${id}`}});
     }
     assert.equal(url.origin, "https://music.163.com");
     assert.equal(url.pathname, "/api/song/detail/");
@@ -155,7 +156,7 @@ test("multiple active cover requests emit one per-message clarification without 
     assert.match(requests.at(-1).systemPrompt,/multiple_songs/u);
     assert.equal(result.details.state,"multiple_songs");
     const prompt = result.content[0].text;
-    assert.match(prompt,/每条写一首/u);
+    assert.match(prompt,/一条点歌消息可以翻唱一首.*分开发/u);
     assert.equal(payloadReply(plugin,id,{text:"已经给你做了第一首。"}).payload.text,prompt);
   }
   assert.deepEqual(commands,[]);
@@ -300,13 +301,14 @@ test("a draft supplies the song and range across turns while the later QQ messag
   assert.equal(commands.at(-1).payload.seconds, 45);
 });
 
-test("bare cover requests ask for song and mode together and retain the first answer", async t => {
+test("bare cover requests ask for a song and retain an optional mode answer", async t => {
   const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"accept"}', stopReason:"stop"}));
   const {call, receive, payloadReply} = connect("ordinary-bare-cover");
   const first = receive("翻唱一下");
   const initial = await call(first, {}, {plugin:ordinary});
   assert.equal(initial.details.state, "missing");
-  assert.match(initial.content[0].text, /歌名.*普通版还是付费版/u);
+  assert.match(initial.content[0].text, /想翻唱哪首.*网易云链接.*默认普通版/u);
+  assert.doesNotMatch(initial.content[0].text, /普通版还是付费版/u);
   assert.equal(payloadReply(ordinary, first, {text:"是否要翻唱？"})?.payload.text,
     initial.content[0].text);
   const second = receive("普通版。");
@@ -326,6 +328,96 @@ test("bare cover requests ask for song and mode together and retain the first an
   assert.deepEqual(reviews[1].draft, {});
   assert.match(reviews[2].systemPrompt, /Verify a typed answer/u);
   assert.equal(reviews[2].draft.mode, "ordinary");
+});
+
+test("a verified Chinese request with a NetEase link defaults to ordinary in one or two messages", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  const share = `分享DJ冷冰冰的单曲《雨爱》: ${song} (来自@网易云音乐)`;
+  const {commands, connect, requests} = setup(t, request => {
+    const {utterance,draft,proposal,referenceProven,ordinaryLinkDefault,draftAwaitsSongLink} =
+      JSON.parse(request.messages[0].content);
+    if (!proposal.song) {
+      assert.match(request.systemPrompt,/A direct request with no title/u);
+      return {text:'{"decision":"accept"}'};
+    }
+    assert.equal(referenceProven,true);
+    assert.equal(ordinaryLinkDefault,true);
+    assert.equal(draftAwaitsSongLink,draft && !draft.song ? true : undefined);
+    assert.equal(proposal.mode,undefined);
+    const direct = [`翻唱 ${share}`, `星野给俺反唱下呗 ${share}`, `这首整一个你唱的版本 ${share}`];
+    const allowed = direct.includes(utterance.text) || (utterance.text === share && draft && !draft.song);
+    return {text:JSON.stringify({decision:allowed ? "accept" : "reject"})};
+  });
+  const successes = [`翻唱 ${share}`, `星野给俺反唱下呗 ${share}`, `这首整一个你唱的版本 ${share}`, share];
+  const refusals = [share, `怎么翻唱这个？${share}`, `我只是转发「翻唱 ${share}」`,
+    `翻唱 ${share} Actually, don't make it.`, `付费翻唱 ${share}，如果要用积分就别做。`];
+  for (const [index, message] of [...successes, ...refusals].entries()) {
+    const {call,receive,payloadReply} = connect(`ordinary-link-cases-${index}`);
+    if (index === 3) {
+      const opener = receive("翻唱");
+      const draft = await call(opener, {}, {plugin:ordinary});
+      assert.equal(draft.details.state,"missing");
+      assert.match(draft.content[0].text,/发网易云链接就可以/u);
+      assert.equal(payloadReply(ordinary,opener,{text:"你要不要翻唱？"})?.payload.text,draft.content[0].text);
+    }
+    const id = receive(message);
+    assert.equal((await call(id,{song},{plugin:ordinary})).details.state,index < successes.length ? "queued" : "unconfirmed_intent");
+    if (index < successes.length) assert.equal((await call(id,{song},{plugin:ordinary})).details.state,"duplicate");
+  }
+  const submissions = commands.filter(({operation})=>operation === "submit");
+  assert.equal(submissions.length,successes.length);
+  assert.ok(submissions.every(({payload})=>payload.argv.includes("--song=3442281398")));
+  assert.equal(requests.filter(request=>JSON.parse(request.messages[0].content).proposal.song).length,
+    successes.length + refusals.length);
+});
+
+test("ordinary can recover an omitted NetEase link only from an independently verified QQ request", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  const share = `分享DJ冷冰冰的单曲《雨爱》: ${song} (来自@网易云音乐)`;
+  const request = `这个给我翻唱一下 ${share}`;
+  const {commands,connect,requests} = setup(t, review => {
+    const {utterance,proposal,referenceProven,requestText} = JSON.parse(review.messages[0].content);
+    assert.equal(proposal.song,song);
+    assert.equal(proposal.mode,undefined);
+    assert.equal(referenceProven,true);
+    assert.equal(requestText,utterance.text.replace(share,"").trim());
+    return {text:JSON.stringify({decision:utterance.text === request ? "accept" : "reject"})};
+  });
+  for (const [index,[message,expected,args]] of [[request,"queued",{}],[request,"queued",{song:"雨爱"}],
+      [share,"unconfirmed_intent",{}],[`翻唱怎么用？${share}`,"unconfirmed_intent",{}]].entries()) {
+    const {call,receive} = connect(`ordinary-link-recovery-${index}`);
+    assert.equal((await call(receive(message),args,{plugin:ordinary})).details.state,expected);
+  }
+  assert.equal(requests.length,4);
+  const submissions = commands.filter(({operation})=>operation === "submit");
+  assert.equal(submissions.length,2);
+  assert.ok(submissions.every(({payload})=>payload.argv.includes("--song=3442281398")));
+});
+
+test("a copied share can follow an unsaved ordinary opener from the same sender", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  const share = "分享DJ冷冰冰的单曲《雨爱》: " + song + " (来自@网易云音乐)";
+  const {commands,connect} = setup(t, review => {
+    const {utterance,proposal,draftAwaitsSongLink} = JSON.parse(review.messages[0].content);
+    if (proposal.action === "recover_link_opening") {
+      assert.equal(proposal.song,undefined);
+      return {text:JSON.stringify({decision:utterance.text === "普通翻唱" ? "accept" : "reject"})};
+    }
+    assert.equal(utterance.text,share);
+    assert.equal(proposal.song,song);
+    return {text:JSON.stringify({decision:draftAwaitsSongLink ? "accept" : "reject"})};
+  });
+  for (const [index,previous] of ["普通翻唱","有偿的话先问我","普通翻唱怎么弄？"].entries()) {
+    const {call,receive} = connect("unsaved-linked-opening-" + index);
+    receive(previous);
+    const linked = receive(share);
+    const result = await call(linked,{song},{plugin:ordinary});
+    assert.equal(result.details.state,index ? "unconfirmed_intent" : "queued");
+    if (!index) assert.equal((await call(linked,{song},{plugin:ordinary})).details.state,"duplicate");
+  }
+  const submissions = commands.filter(({operation})=>operation === "submit");
+  assert.equal(submissions.length,1);
+  assert.ok(submissions[0].payload.argv.includes("--song=3442281398"));
 });
 
 test("the standalone QQ shortcut can only save an empty draft", async t => {
@@ -376,7 +468,7 @@ test("a mode follow-up only recovers a skipped title or exact NetEase reference 
   const link = "https://music.163.com/song?id=1911300549";
   const selection = "La versión normal, por favor.";
   const {commands, connect} = setup(t, request => {
-    const {utterance, proposal, draft, referenceProven} = JSON.parse(request.messages[0].content);
+    const {utterance, proposal, draft, referenceProven, draftAwaitsSongLink} = JSON.parse(request.messages[0].content);
     let accept;
     if (proposal.action === "check_pending_submission") {
       assert.match(request.systemPrompt, /providing|supplying the missing title/u);
@@ -389,7 +481,7 @@ test("a mode follow-up only recovers a skipped title or exact NetEase reference 
       accept = draft.song === proposal.song && referenceProven;
     } else {
       accept = !proposal.mode && proposal.song === utterance.text;
-      if (accept) assert.match(request.systemPrompt, /reply with only the requested title or NetEase link/u);
+      if (accept && proposal.song === link) assert.equal(draftAwaitsSongLink,true);
     }
     return {text:JSON.stringify({decision:accept ? "accept" : "reject"})};
   });
@@ -1229,10 +1321,15 @@ test("both engines verify halfwidth and fullwidth NetEase links without acceptin
   const foreign = "ｈｔｔｐｓ：／／ｅｘａｍｐｌｅ．ｉｎｖａｌｉｄ／ｓｏｎｇ？ｉｄ＝３４４２２８１３９８";
   const compatibilityHost = "https://ⓜusic.163.com/song?id=3442281398";
   const {commands, connect, requests} = setup(t, request => {
-    const {proposal, recording, referenceProven} = JSON.parse(request.messages[0].content);
+    const {proposal, recording, referenceProven, ordinaryLinkDefault} = JSON.parse(request.messages[0].content);
+    if (!proposal.song) {
+      assert.equal(proposal.mode,"paid");
+      return {text:'{"decision":"accept"}'};
+    }
     assert.ok([short, direct].includes(proposal.song));
     assert.equal(recording.id, songId);
     assert.equal(referenceProven, true);
+    if (proposal.mode === "paid") assert.equal(ordinaryLinkDefault,undefined);
     return {text:'{"decision":"accept"}'};
   });
   for (const [mode, plugin] of [["ordinary",ordinary], ["paid",paid]]) {
@@ -1248,14 +1345,17 @@ test("both engines verify halfwidth and fullwidth NetEase links without acceptin
     const lookalike = receive(`请翻唱这个链接：${compatibilityHost}`);
     assert.equal((await call(lookalike,{mode,song:compatibilityHost},{plugin})).details.state,"unsupported_song_link");
   }
-  const draft = connect("intent-width-link-draft");
-  assert.equal((await draft.call(draft.receive(`Cover ${fullwidthShort}？Gracias.`),
-    {song:fullwidthShort},{plugin:ordinary})).details.state,"missing");
-  assert.equal((await draft.call(draft.receive("通常版でお願いします。"),{mode:"ordinary"},{plugin:ordinary})).details.state,
-    "queued");
-  assert.equal(requests.length, 6);
+  const standalone = connect("intent-width-link-default");
+  assert.equal((await standalone.call(standalone.receive(`Cover ${fullwidthShort}？Gracias.`),
+    {song:fullwidthShort},{plugin:ordinary})).details.state,"queued");
+  const draft = connect("intent-width-link-paid-draft");
+  const opener = draft.receive("付费翻唱");
+  assert.equal((await draft.call(opener,{mode:"paid"},{plugin:paid})).details.state,"missing");
+  assert.equal((await draft.call(draft.receive(fullwidthShort),{song:fullwidthShort},{plugin:paid})).details.state,
+    "accepted");
+  assert.equal(requests.length, 7);
   assert.equal(commands.filter(({operation})=>operation === "lookup-song").length, 0);
-  assert.equal(commands.filter(({operation})=>operation === "submit").length, 5);
+  assert.equal(commands.filter(({operation})=>operation === "submit").length, 6);
 });
 
 for (const [mode, plugin, collection, inquiry] of [
@@ -2460,6 +2560,47 @@ test("an explicit NetEase share link still identifies the song without a search 
   assert.equal(result.details.state,"accepted");
   assert.deepEqual(commands.map(item => item.operation), ["submit"]);
   assert.equal(commands[0].payload.song, "3442281398");
+});
+
+test("a copied NetEase song share supplies one verified link while retaining full QQ text", async t => {
+  const link = "https://163cn.tv/bmgc471t";
+  const wrapper = `分享カンザキイオリ的单曲《命に嫌われている (被生命所厌恶)》：${link}（来自＠网易云音乐）`;
+  const shortWrapper = `${link}(@网易云音乐)`;
+  const appInstructions = "复制这段文字打开网易云音乐，立即收听";
+  const appCopy = `分享カンザキイオリ的单曲《命に嫌われている》：${link} (@网易云音乐)\n${appInstructions}`;
+  const longLink = "https://music.163.com/#/song?id=1911300549&userid=11001";
+  const longWrapper = `分享カンザキイオリ的单曲《命に嫌われている》: ${longLink} (来自@网易云音乐)`;
+  const withdraw = `用付费版翻唱这首，试听45秒。${wrapper}。先别做。`;
+  const {commands, connect, requests} = setup(t, request => {
+    const {utterance, proposal, recording, referenceProven} = JSON.parse(request.messages[0].content);
+    if (!proposal.song || proposal.action === "check_pending_submission") return {text:'{"decision":"accept"}'};
+    assert.ok([link, longLink].includes(proposal.song));
+    assert.equal(recording.id, "1911300549");
+    assert.equal(referenceProven, true);
+    return {text:JSON.stringify({decision:utterance.text === withdraw ? "reject" : "accept"})};
+  });
+  const {call, receive} = connect("intent-copied-netease-share");
+  assert.equal((await call(receive(`普通版翻唱这首，整曲。\n${longWrapper}`),
+    {mode:"ordinary", song:longWrapper, full:true},{plugin:ordinary})).details.state, "queued");
+  assert.equal((await call(receive("用付费版翻唱，试听45秒。"), {mode:"paid", seconds:45})).details.state, "missing");
+  assert.equal((await call(receive(appCopy), {song:appCopy})).details.state, "accepted");
+  assert.equal((await call(receive(`普通版翻唱这首。${shortWrapper}`),
+    {mode:"ordinary", song:shortWrapper},{plugin:ordinary})).details.state, "queued");
+  for (const copied of [`${link}．`, `${link}，`, `${link}\n${appInstructions}`]) {
+    assert.equal((await call(receive(`普通版翻唱这首：${copied} 谢谢。`),
+      {mode:"ordinary", song:copied},{plugin:ordinary})).details.state, "queued");
+  }
+  assert.equal((await call(receive(withdraw), {mode:"paid", song:wrapper, seconds:45})).details.state, "unconfirmed_intent");
+  for (const unavailable of [appCopy.replace(link, "https://foreign.invalid/song?id=1911300549"),
+      appCopy.replace(link, `${link} ${longLink}`), `${appCopy} 别发了`]) {
+    const priorRequests = requests.length;
+    assert.equal((await call(receive(`付费翻唱这首。${unavailable}`),
+      {mode:"paid", song:unavailable, seconds:45})).details.state, "unsupported_song_link");
+    assert.equal(requests.length, priorRequests);
+  }
+  assert.ok(requests.some(request => JSON.parse(request.messages[0].content).utterance.text === withdraw));
+  assert.equal(commands.filter(({operation}) => operation === "lookup-song").length, 0);
+  assert.equal(commands.filter(({operation}) => operation === "submit").length, 6);
 });
 
 test("multilingual punctuation ends a NetEase link without consuming its query or fragment", async t => {

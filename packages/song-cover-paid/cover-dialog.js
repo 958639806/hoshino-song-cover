@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
+import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript, previousQqCoverText,
   newerQqCoverInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
-import { isDecimalSong, normalizeNeteaseSongReference, numericSongId, reviewCoverIntent,
+import { isDecimalSong, normalizeNeteaseSongReference, numericSongId, reviewCoverIntent, singleNeteaseSongLink,
   reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -25,7 +25,7 @@ const guidance = [
   "普通与付费都从网易云选歌，支持网易云歌曲链接或按歌名搜索，可加歌手。QQ 语音及同条语音的候补转写只用来理解点歌人的话。如果点歌人要求翻唱某个上传的音频或其他平台链接，请对方给出网易云歌曲链接或歌名。只有唱歌、朗读歌词或背景音乐时，不视为点歌。保留原语种歌名和音色名。",
   "如果两份转写只在歌名上有出入，而点歌意图、模式、歌手及选项一致，用其中一份原样歌名调用翻唱工具查询网易云候选，将工具查到的版本交给点歌人选择。如果转写在是否点歌、普通或付费、歌手或其他选项上有出入，只核对有疑问的部分。",
   "如果本轮 QQ 原生语音由连接器标明转写失败或不可用，直接说明没听清，请对方发网易云歌曲链接，或用文字补充歌名和翻唱要求。即使没有足够信息调用工具，也要回应。不要依据旧消息猜测本次语音内容或替对方提交翻唱。",
-  "点歌人补充一项时在自己的待定点歌上继续。明确选普通时，用 hoshino_song_cover 并传 mode=\"ordinary\"。明确选付费时，用 hoshino_paid_song_cover 并传 mode=\"paid\"。只说想翻唱或用 /翻唱、没有明说普通还是付费时，用 hoshino_song_cover 暂存已给出的选项，省略 mode。歌曲和模式都没给时用空参数记录这次点歌，在同一条回复里请对方给歌名或网易云链接，并选普通或付费。只缺一项时只问这一项，字段齐全直接受理。",
+  "理解中文口语、省略、语病和明显错字。结合整条 QQ 原文（包括换行后的分享）判断『翻唱』『帮整一下这个你唱的』『反唱下呗』是否在要求机器人制作。『分享某人的单曲』『来自网易云音乐』是链接附带文字。询问如何翻唱、说先别翻唱、引用点歌示例、单纯发链接都不算点歌。明确选普通用 hoshino_song_cover(mode=\"ordinary\")，即使没说歌也先记录模式。明确选付费用 hoshino_paid_song_cover(mode=\"paid\")。没选模式时调用 hoshino_song_cover 并省略 mode，有网易云歌曲链接会默认普通。仅在整条消息都没有歌和选项时才空参数调用，等工具回执再问歌名或链接。第一行是『翻唱』、后面贴链接时仍要传 song。上一轮明确要翻唱，下一条贴这首链接时传 song，等工具回执。只有点歌人明确同意这次付费才可用付费版。",
   "点歌状态必须以工具回执为准。机器人上一条在问翻唱模式时，即使本轮只回『普通版』或其他语种的模式选项，也须在回话之前用对应的翻唱工具提交该选项；歌名还没给依然要调用。机器人上一条在问歌名时，本轮仅给歌名或链接也须先调用工具。直接写『记下了』没有保存任何选项。",
   "若付费工具回执为 awaiting_confirmation，将回执里的曲目和范围告诉点歌人，只请他们用文字确认一次。对方下一条文字明确同意时，只向付费工具传 action=\"confirm\"，不用重问或重复传曲目、模式及范围。单独的全新点歌用 action=\"new\"。",
   "如果使用工具目录，先用 tool_describe 读取对应翻唱工具的 schema，再用 dispatch_action 调用。网易云链接原样放在 song。用户指定其他平台的链接或上传音频作为要翻唱的版本时，只请其给出网易云链接或确认按歌名搜网易云。按名称点歌时传原歌名，已指定歌手就另填 artist。只说歌名时直接搜，别猜 ID。已展示多个网易云搜索结果时，只问要哪个歌手或版本。试听 45 秒传 seconds:45，整曲传 full:true。参数超出工具范围时只核对这一项，不截断、不替用户改值或移除。只有用户明确提了音色才传 voice。",
@@ -121,7 +121,7 @@ export function coverPrompt(ctx) {
   const openFields = !draft.args.song || !draft.mode ?
     "\n这位点歌人有一条已核验、正在等补充的翻唱草稿。若本轮回答待选项，先调用翻唱工具记录，仅传新给出的选项。即使仍缺其他项也要调用。等工具回执再回复。" +
     (!draft.mode ? " 如果只回复普通版，用 hoshino_song_cover(mode=ordinary)。只回复付费版，用 hoshino_paid_song_cover(mode=paid)。" : "") +
-    (!draft.args.song ? " 如果只回复歌名或网易云链接，就传 song。已有模式时用对应工具，否则用普通工具保存歌曲，省略 mode。" : "") : "";
+    (!draft.args.song ? " 如果只回复歌名或网易云链接，就传 song。已有模式时用对应工具，未选模式时用普通工具并省略 mode。网易云链接通过核验后可直接受理。" : "") : "";
   if (known.lyrics) known.lyrics = "点歌人上传的 LRC 歌词";
   const pending = draft.choices?.length ?
     "\n当前在等待点歌人从已展示的网易云结果中选歌。选序号时用 choice（从 1 开始），同时确认或更改范围时再传对应范围参数。" +
@@ -202,6 +202,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   let contextSources;
   let utterance;
   let recording;
+  let defaultOrdinary;
   let lookupAuthorized;
   let needsSpokenTitle;
   let confirmedRangeFields;
@@ -325,7 +326,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
             modeChoice.modeEvidence !== proposal.mode) return unconfirmedIntent;
       }
     }
-    const outcome = await reviewCoverIntent(api, snapshot, {
+    const review = {
       ...(reviewDraft ? {draft:{...reviewedOptions,
         ...(rangeToReview && Object.keys(rangeToReview).length ? {pendingRange:rangeToReview} : {}),
         ...(reviewDraft.choices ? {songIds:reviewDraft.choices,
@@ -343,7 +344,26 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       ...(interveningMessages.length ? {interveningMessages} : {}),
       ...groupReplyContext,
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
-    }, signal, earlierApprovals);
+    };
+    let outcome = await reviewCoverIntent(api, snapshot, review, signal, earlierApprovals);
+    let skippedOpening;
+    const originalLink = currentUtterance?.kind === "text" && singleNeteaseSongLink(currentUtterance.text);
+    if (outcome === "reject" && !prior && proposedAction === "order" && originalLink &&
+        originalLink === proposal.song && (proposal.mode == null || proposal.mode === "ordinary")) {
+      const earlier = previousQqCoverText(confirmationOrigin);
+      if (earlier && earlier.rawSourceId !== latest?.sourceId) {
+        const openingContext = readQqCoverGroupContext(earlier, earlier.rawSourceId);
+        const opening = await reviewCoverIntent(api, earlier, {
+          ...openingContext, proposal:{action:"recover_link_opening"},
+        }, signal);
+        if (opening?.utterance) {
+          const followUpContext = readQqCoverGroupContext(confirmationOrigin, earlier.rawSourceId);
+          outcome = await reviewCoverIntent(api, snapshot, {...review, ...followUpContext, draft:{}},
+            signal, [opening.utterance]);
+          skippedOpening = {earlier, openingContext, followUpContext, utterance:opening.utterance};
+        }
+      }
+    }
     signal?.throwIfAborted();
     assertCurrent?.();
     const newerReceipt = read(state.receipts, source);
@@ -355,6 +375,13 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
     if (currentUtterance?.kind === "text" && reviewDraft &&
         !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, reviewDraft.sourceId), groupReplyContext)) return conflict;
+    if (skippedOpening) {
+      const {earlier, openingContext, followUpContext, utterance} = skippedOpening;
+      if (previousQqCoverText(confirmationOrigin)?.rawSourceId !== earlier.rawSourceId ||
+          readQqCoverUtterance(earlier) !== utterance ||
+          !isDeepStrictEqual(readQqCoverGroupContext(earlier, earlier.rawSourceId), openingContext) ||
+          !isDeepStrictEqual(readQqCoverGroupContext(confirmationOrigin, earlier.rawSourceId), followUpContext)) return conflict;
+    }
     if (recoveredContext &&
         !isDeepStrictEqual(readQqCoverGroupContext(preceding[0], reviewDraft.sourceId), recoveredContext)) return conflict;
     if (continuesDraft && interveningInputs().some(input =>
@@ -371,7 +398,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       text:`确认付费翻唱时，请在文字里带上《${confirmation.title}》或对应网易云链接。选段和音色已经保留。`};
     if (outcome === "unsupported_song_link") return {kind:outcome, text:songSourceHelp};
     if (outcome === "multiple_songs") return {kind:outcome,
-      text:"一条点歌消息可以翻唱一首。请把要翻唱的歌分开发，每条写一首和对应的普通或付费模式。这次还没有提交。"};
+      text:"一条点歌消息可以翻唱一首。请把要翻唱的歌分开发。这次还没有提交。"};
     if (outcome === "unproven_song_id") return {kind:"unproven_song_id", text:"当前点歌消息没有核验到这个歌曲 ID 或链接。歌名清楚时请用原歌名重新调用，其他选项照旧。歌名也不清楚时，只核对歌曲。"};
     if (outcome === "reject") return unconfirmedIntent;
     if (outcome === "catalog_unavailable") return {kind:"catalog_unavailable", text:"暂时查不到这个网易云 ID 或链接对应的歌曲，本次未提交。"};
@@ -388,12 +415,17 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     if (outcome.utterance) {
       utterance = outcome.utterance;
       recording = outcome.recording;
+      defaultOrdinary = outcome.defaultOrdinary === true;
       confirmedRangeFields = outcome.confirmedRangeFields;
       lookupAuthorized = outcome.lookupOnly === true;
       const {accountId, channel, senderId} = snapshot.requester;
       const origin = {rawSourceId:sourceId, sessionKey:snapshot.sessionKey,
         requester:{accountId, channel, senderId, sourceMessageId:sourceId}};
       approvedSources = new Map(proposedAction === "new" ? undefined : verifiedPrior?.approvedSources);
+      if (skippedOpening) {
+        const {earlier, utterance} = skippedOpening;
+        approvedSources.set(earlier.rawSourceId, [earlier, utterance]);
+      }
       approvedSources.set(source, [origin, outcome.utterance]);
       contextSources = new Map(reviewDraft?.contextSources);
       for (const [id, evidence] of checkedIntervening) contextSources.set(id,evidence);
@@ -452,7 +484,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   if (!priorIsCurrent && proposedAction !== "new" &&
       (proposedAction === "replace" || !fields.mode || !fields.song)) return changedSource;
   const base = fields.action === "new" ? undefined : verifiedPrior;
-  const mode = fields.mode ?? base?.mode;
+  let mode = fields.mode ?? base?.mode;
   const args = {...base?.args};
   const replacing = fields.action === "replace";
   if (replacing) {
@@ -463,7 +495,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   if (fields.full === true && fields.seconds != null) throw new Error("请选择整曲或试听时长。");
   if (fields.backingDb != null && fields.backingTrimDb != null) throw new Error("请选择固定伴奏增益或自动微调。");
-  const song = normalizeNeteaseSongReference(fields.song);
+  const currentText = readQqCoverUtterance(confirmationOrigin);
+  const originalLink = fields.choice === undefined && fields.songSource === undefined &&
+    (!base?.args.song || fields.song != null) && currentText?.kind === "text" ?
+    singleNeteaseSongLink(currentText.text, fields.song) : undefined;
+  const song = originalLink ?? normalizeNeteaseSongReference(fields.song);
   const changedSong = song && args.song && (song !== args.song ||
     (fields.songSource !== undefined && (fields.songSource === "title") !== (args.songSource === "title")));
   if (changedSong) {
@@ -505,6 +541,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     (song == null || song === base?.resolvedRecording?.id) ? base?.resolvedRecording : undefined;
   const rejected = await authorize({mode, ...reviewableCoverOptions(args)}, rangeToReview, resolvedRecording);
   if (rejected && !rejected.songConflict) return rejected;
+  if (!rejected && mode === undefined && defaultOrdinary) mode = "ordinary";
   if (mode === "paid" && engine === "paid" && args.song && allowPaid && !allowPaid()) {
     return {kind:"denied", text:"此 QQ 账号没有使用付费翻唱额度的授权。"};
   }
@@ -561,7 +598,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     text:"这条语音里的歌名暂时无法确认。可以再说一次歌名、打字告诉我歌名，或发网易云歌曲链接。已核对的翻唱设置会保留。"};
   if (!args.song || !mode) {
     const text = !args.song && !mode ?
-      "想翻唱哪首？发网易云链接或歌名，再告诉我用普通版还是付费版。" :
+      "想翻唱哪首？发网易云链接就可以，默认普通版。也可以告诉我歌名或指定付费版。" :
       !args.song ? songSourceHelp : "这首用普通翻唱还是付费翻唱？";
     return {kind:"missing", text, pendingFields:true};
   }

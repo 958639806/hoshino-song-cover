@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { coverPrompt, markCoverChoices, prepareCover } from "../../packages/song-cover/cover-dialog.js";
 import {
-  bindQqCoverPrompt, captureQqCompletionRoute, qqCoverDraftIdentity, registerQqCoverOrigins, resolveQqCoverRequester,
+  bindQqCoverPrompt, captureQqCompletionRoute, previousQqCoverText, qqCoverDraftIdentity, readQqCoverUtterance,
+  registerQqCoverOrigins, resolveQqCoverRequester,
 } from "../../packages/song-cover/qq-completion.js";
 
 const main = "agent:main:main";
@@ -29,10 +30,11 @@ function setup(t) {
   return (text, {
     accountId = "draft-alias-test", senderId = sender, sessionId = "generation-1",
     ingressSession = main, sessionKey = ingressSession, to = "qqbot:c2c:" + senderId,
+    timestamp = Date.now(), kind = "text",
   } = {}) => {
     const messageId = "draft-alias-message-" + ++sequence;
-    const event = {messageId, senderId, content:text, timestamp:Date.now(), metadata:{originatingTo:to}};
-    incomingText.set(event, {kind:"text", text});
+    const event = {messageId, senderId, content:text, timestamp, metadata:{originatingTo:to}};
+    if (kind) incomingText.set(event, {kind, text});
     receive(event, {channelId:"qqbot", accountId, sessionKey:ingressSession, conversationId:to});
     const canonicalId = "channel-user:v1:" + createHash("sha256")
       .update(JSON.stringify(["qqbot", accountId.toLowerCase(), to, messageId])).digest("hex");
@@ -105,4 +107,32 @@ test("draft identity stays separate by account, peer, QQ group, and host session
   assert.notEqual(group("group1"), group("group2"));
   assert.equal(qqCoverDraftIdentity({sessionKey:main, requester:{channel:"qqbot", accountId:"draft-alias-test",
     senderId:sender, sourceMessageId:"unbound"}}), undefined);
+});
+
+test("adjacent typed history keeps exact QQ origin and excludes other routes, peers, voices and stale input", t => {
+  const receive = setup(t);
+  const text = "帮我反唱下呗";
+  const link = "https://music.163.com/song?id=123";
+  const accountId = "adjacent-test";
+  const timestamp = Date.now() - 100;
+  const direct = "agent:main:qqbot:direct:" + sender;
+  const older = receive(text, {accountId, timestamp:timestamp - 90_000}).snapshot;
+  receive(text, {accountId:"other-adjacent-test"});
+  receive(text, {accountId, senderId:"c".repeat(32)});
+  const current = receive(link, {accountId, timestamp, ingressSession:direct, sessionKey:main}).snapshot;
+  assert.deepEqual(previousQqCoverText(current),
+    {...current, rawSourceId:older.rawSourceId, receivedAt:timestamp - 90_000});
+  assert.deepEqual(readQqCoverUtterance(previousQqCoverText(current)), {kind:"text",text});
+  receive("算了", {accountId, timestamp:timestamp - 90_001});
+  assert.equal(previousQqCoverText(current), undefined);
+
+  const group = {ingressSession:"agent:main:qqbot:group:group1", to:"qqbot:group:group1"};
+  receive(text, {...group, accountId});
+  receive("单纯聊歌", {...group, accountId, senderId:"c".repeat(32)});
+  assert.equal(previousQqCoverText(receive(link, {...group, accountId}).snapshot), undefined);
+  for (const [index, options] of [{timestamp:timestamp - 90_001}, {kind:"voice"}, {kind:null}].entries()) {
+    const accountId = "adjacent-excluded-" + index;
+    receive(text, {accountId, timestamp, ...options});
+    assert.equal(previousQqCoverText(receive(link, {accountId, timestamp}).snapshot), undefined);
+  }
 });
