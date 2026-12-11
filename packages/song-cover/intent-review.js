@@ -50,8 +50,9 @@ const decisionField = String.raw`"decision"\s*:\s*"(?:accept|reject|song_conflic
 const artistField = String.raw`"artist"\s*:\s*"(?:[^"\\]|\\.)*"`;
 const rangeField = String.raw`"(?:start|seconds|full)"`;
 const rangeEvidenceField = String.raw`"confirmedRangeFields"\s*:\s*\[\s*(?:${rangeField}(?:\s*,\s*${rangeField}){0,2}\s*)?\]`;
-const reviewMember = `(?:${decisionField}|${artistField}|${rangeEvidenceField})`;
-const decisionObject = new RegExp(String.raw`^\{\s*${reviewMember}(?:\s*,\s*${reviewMember}){0,2}\s*\}$`, "u");
+const continuationField = String.raw`"resumesCover"\s*:\s*true`;
+const reviewMember = `(?:${decisionField}|${artistField}|${rangeEvidenceField}|${continuationField})`;
+const decisionObject = new RegExp(String.raw`^\{\s*${reviewMember}(?:\s*,\s*${reviewMember}){0,3}\s*\}$`, "u");
 const reviewMembers = new RegExp(reviewMember, "gu");
 const accepted = decision => decision?.decision === "accept";
 const rangeOptions = ["start", "seconds", "full"];
@@ -284,7 +285,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
   const fallback = modelFor(api, "intentFallbackModel");
   if (model === undefined && fallback === undefined) {
     if (utterance?.kind === "voice") return "voice_review_required";
-    return data.draft?.spokenCandidates ? "unavailable" : "accept";
+    return data.draft?.spokenCandidates || data.needsExplicitContinuation ? "unavailable" : "accept";
   }
   if (!utterance || model === null || fallback === null || typeof api.runtime?.llm?.complete !== "function") return "unavailable";
   const {kind} = utterance;
@@ -369,7 +370,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
     const focusedRange = rangeFields.length > 0 && referenceProven &&
       isPinnedRangeContinuation(data, proposal, recording, approvedDraftUtterances);
     const basePrompt = proposal.unresolvedTitle ? coverTitleLookupPrompt : coverIntentPrompt;
-    const prompt = focusedRange ? rangeContinuationPrompt(rangeFields) : [
+    const normalPrompt = focusedRange ? rangeContinuationPrompt(rangeFields) : [
       basePrompt,
       !canAddArtist && "Do not include the artist field for this proposal.",
       rangeFields.length && [
@@ -380,6 +381,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       ].join("\n"),
       !canAddArtist && !rangeFields.length && "Return only the decision field.",
     ].filter(Boolean).join("\n");
+    const prompt = data.needsExplicitContinuation ? normalPrompt + "\n" +
+      "An intervening voice message was unreadable. For this case, add \"resumesCover\":true to an accept verdict only if the current message explicitly asks to proceed with this pending cover. Understand this in any language. An ordinal, track or range selection alone, a bare yes, or unrelated consent is insufficient. A sender can authorize proceeding and give an exact choice or correction together, without repeating known settings. If there is no explicit authorization to resume the pending cover, reject. This field is permitted in addition to any other allowed evidence fields." : normalPrompt;
     try {
       const result = await completeReview(api.runtime.llm, {
         model: currentModel,
@@ -407,6 +410,8 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
         return parsed ? "unavailable" : "invalid_format";
       }
       if (parsed.decision !== "accept") return parsed.decision;
+      if (data.needsExplicitContinuation && parsed.resumesCover !== true) return "reject";
+      if (!data.needsExplicitContinuation && Object.hasOwn(parsed, "resumesCover")) return "invalid_format";
       const verified = {decision:"accept"};
       if (focusedRange && !parsed.confirmedRangeFields?.length) return "reject";
       if (Object.hasOwn(parsed, "confirmedRangeFields")) {
@@ -483,6 +488,7 @@ export async function reviewCoverIntent(api, snapshot, data, signal, approvedDra
       ...(artist ? {artist} : {})};
   }
   if (decisions.every(decision => decision === "song_conflict")) return {utterance, songConflict:recording};
+  if (data.needsExplicitContinuation && decisions.every(decision => decision === "reject")) return "needs_continuation";
   // An unfamiliar literal title can still be used for read-only discovery.
   if (canLookUpSpokenTitle && hasTitle.every(Boolean) && decisions.every(decision => decision === "reject")) {
     const lookupProposal = {...data.proposal, lookupOnly:true};

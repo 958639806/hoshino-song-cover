@@ -411,6 +411,69 @@ test("verified speech recognition failure guides the reply before a cover tool i
   assert.deepEqual(commands, []);
 });
 
+for (const [mode, plugin, continuation] of [
+  ["ordinary", ordinary, "前のカバーを続けて、最初の曲でお願いします。"],
+  ["paid", paid, "Continue with the paid cover, using the first recording."],
+]) {
+  test(`${mode} retains its settings but needs active consent after unreadable speech`, async t => {
+    const {commands, connect} = setup(t, request => {
+      const {utterance, proposal, draft, needsExplicitContinuation} = JSON.parse(request.messages[0].content);
+      if (proposal.choice === 1) {
+        assert.equal(needsExplicitContinuation, true);
+        assert.deepEqual(draft.songIds, ["11001","11002"]);
+        assert.match(request.systemPrompt, /An intervening voice message was unreadable/u);
+      }
+      return {text:JSON.stringify({decision:"accept",
+        ...(utterance.text === continuation ? {resumesCover:true} : {})})};
+    }, operation => operation === "lookup-song" ? {matches:[
+      {id:"11001",title,label:`《${title}》 / 1`}, {id:"11002",title,label:`《${title}》 / 2`},
+    ]} : undefined);
+    const {call,receive,prompts} = connect(`restart-${mode}-after-unreadable`);
+    const order = receive(`翻唱《${title}》，用${mode === "paid" ? "付费" : "普通"}版从第15秒起试听45秒。`);
+    assert.equal((await call(order,{mode,song:title,start:15,seconds:45},{plugin})).details.state,"needs_song");
+    const id = `unreadable-while-choosing-${mode}`;
+    receive("native audio",{kind:"voice_unavailable"},id,[{messageId:id,contentType:"audio/silk",nativeVoice:true}]);
+
+    const selection = receive("第一项。");
+    assert.match(prompts.get(`${plugin.id}:${selection}`),/单独的序号或选项不足以继续/u);
+    const held = await call(selection,{choice:1},{plugin});
+    assert.equal(held.details.state,"needs_continuation");
+    assert.deepEqual(commands.map(item => item.operation),["lookup-song"]);
+
+    const resumed = await call(receive(continuation),{choice:1},{plugin});
+    assert.ok(["queued","running","accepted"].includes(resumed.details.state),JSON.stringify(resumed));
+    const [submitted] = commands.filter(item => item.operation === "submit");
+    assert.equal(commands.filter(item => item.operation === "submit").length,1);
+    if (mode === "paid") {
+      assert.equal(submitted.payload.song,"11001");
+      assert.equal(submitted.payload.start,15);
+      assert.equal(submitted.payload.seconds,45);
+    } else {
+      assert.ok(submitted.payload.argv.includes("--song=11001"));
+      assert.ok(submitted.payload.argv.includes("--start=15"));
+      assert.ok(submitted.payload.argv.includes("--seconds=45"));
+    }
+  });
+
+  test(`${mode} does not submit when an unreadable voice arrives during search`, {timeout:2500}, async t => {
+    const lookupStarted = Promise.withResolvers(), lookupFinished = Promise.withResolvers();
+    const {commands,connect} = setup(t, () => ({text:'{"decision":"accept"}'}), operation => {
+      if (operation !== "lookup-song") return;
+      lookupStarted.resolve();
+      return lookupFinished.promise;
+    });
+    const {call,receive} = connect(`lookup-unreadable-${mode}`);
+    const started = call(receive(`翻唱《${title}》，用${mode === "paid" ? "付费" : "普通"}版。`),
+      {mode,song:title},{plugin});
+    await lookupStarted.promise;
+    const id = `unreadable-during-lookup-${mode}`;
+    receive("native audio",{kind:"voice_unavailable"},id,[{messageId:id,contentType:"audio/silk",nativeVoice:true}]);
+    lookupFinished.resolve({matches:[{id:"11001",title}]});
+    assert.equal((await started).details.state,"needs_continuation");
+    assert.deepEqual(commands.map(item => item.operation),["lookup-song"]);
+  });
+}
+
 test("same-message native voice metadata without a trusted transcript cannot submit", async t => {
   const {commands,connect}=setup(t, () => assert.fail("a missing native transcript reached the reviewer"));
   const {call,receive,prompts}=connect("native-voice-without-trust-frame",{configured:[]});

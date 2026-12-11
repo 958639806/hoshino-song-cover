@@ -381,7 +381,10 @@ function createPaidCoverTool(api, toolContext) {
         return {payload:{...order,scope,requestKey:hash(sourceSession,r.accountId,r.senderId,route.replyToId),route}};
       },
     });
-    if (job.state==="needs_song" || job.state==="awaiting_confirmation") return textResult(job.state,job.text);
+    if (["needs_song","awaiting_confirmation","needs_continuation","submission_pending"].includes(job.state)) {
+      rememberQqCoverReceipt(route,{kind:job.state,text:job.text});
+      return textResult(job.state,job.text);
+    }
     if (job.state==="succeeded") void process[stateKey]?.({scope,jobId:job.jobId,route});
     return result(job,true);
   }};

@@ -479,7 +479,7 @@ export default definePluginEntry({
                   return {payload:{scope, requestKey, argv:workerArguments(order), route}};
                 },
               });
-              if (job.state === "needs_song" || job.state === "needs_range") {
+              if (["needs_song","needs_range","needs_continuation","submission_pending"].includes(job.state)) {
                 const {text, songIds} = job;
                 rememberQqCoverReceipt(route,{kind:job.state,text});
                 return {content:[{type:"text",text}],details:{state:job.state, ...(songIds ? {songIds} : {})}};

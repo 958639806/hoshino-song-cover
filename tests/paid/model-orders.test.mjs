@@ -188,12 +188,9 @@ test("a native QQ voice with unavailable transcription cannot advance an order",
       assert.equal(ops.at(-1).op,"status");
     }
     assert.equal(ops.filter(x=>x.op==="submit").length,before);
-    receipt("permitted-follow-up","选 "+mode,undefined,false);
-    await call("permitted-follow-up",{mode});
-    const accepted=ops.find(x=>x.op==="submit" && x.payload.route.replyToId==="permitted-follow-up" &&
-      x.payload.route.accountId===accountId);
-    assert.ok(accepted);
-    assert.equal(accepted.payload.song ?? accepted.payload.argv.find(arg=>arg.startsWith("--song=")).slice(7),"11003");
+    receipt("mode-only-follow-up","选 "+mode,undefined,false);
+    assert.equal((await call("mode-only-follow-up",{mode})).details.state,"unverified_intent");
+    assert.equal(ops.filter(x=>x.op==="submit").length,before);
     for (const [id,content,mediaSource,includeAudio] of [
       ["positive-voice",envelope+"[Voice message] Sing song 11002, please."],
       ["text-and-audio","普通翻唱 11002\n"+marker],

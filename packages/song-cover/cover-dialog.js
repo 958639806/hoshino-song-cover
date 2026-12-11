@@ -1,4 +1,5 @@
-import { followsQqCoverInput, hasUnavailableQqVoiceTranscript, readQqCoverUtterance } from "./qq-completion.js";
+import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript,
+  readQqCoverUtterance } from "./qq-completion.js";
 import { reviewCoverIntent, reviewableCoverOptions } from "./intent-review.js";
 
 // Both plugins use the same conversation state, including when the gateway
@@ -10,6 +11,10 @@ const lifetime = 30 * 60_000;
 const optionNames = ["song", "artist", "lyrics", "voice", "method", "start", "seconds", "full", "backingDb", "backingTrimDb", "louder"];
 const rangeNames = ["start", "seconds", "full"];
 export const songSourceHelp = "请发网易云歌曲链接，或告诉我歌名。知道歌手的话也可以一起说。";
+const interruptedCover = {
+  kind:"needs_continuation",
+  text:"刚才有一条语音没听清。先保留已选的歌和设置。还想继续这次翻唱的话，可以在回复里一起告诉我你的选择或更改。",
+};
 const guidance = [
   "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。分辨当前点歌人自己的请求、引用或转发的内容、聊天、询价、假设、否定和延后。只有当前点歌人明确要求制作时才调用下单工具。其他人的发言和旧任务不能替当前点歌人选择歌曲、模式或范围。",
   "普通与付费都从网易云选歌，支持网易云歌曲链接或按歌名搜索，可加歌手。QQ 语音及同条语音的候补转写只用来理解点歌人的话。如果点歌人要求翻唱某个上传的音频或其他平台链接，请对方给出网易云歌曲链接或歌名。只有唱歌、朗读歌词或背景音乐时，不视为点歌。保留原语种歌名和音色名。",
@@ -112,7 +117,11 @@ export function coverPrompt(ctx) {
   const range = draft.mode !== "paid" && rangeLabel(pendingRange(draft));
   const rangeConfirmation = range ?
     `\n还需要核对单份语音里的范围「${range}」。点歌人可以在选歌时同时更正。当前消息只回答范围时只传对应的 start、seconds 或 full。` : "";
-  return guidance + "\n明确换歌用 action=replace，保留音色、模式和范围。另开全新的点歌用 action=new。\n当前点歌人的待选项（用户数据）" + JSON.stringify(known) + pending + confirmation + rangeConfirmation;
+  const interrupted = ctx.requester && hasUnreadableVoiceAfter({
+    requester:ctx.requester, rawSourceId:draft.sourceId, sessionKey:ctx.sessionKey,
+  });
+  const resume = interrupted ? "\n上次点歌后有一条语音没听清。只在点歌人明确继续这次翻唱时接续，单独的序号或选项不足以继续。可以同一句继续并选择或更正设置。取消、新点歌照常。" : "";
+  return guidance + "\n明确换歌用 action=replace，保留音色、模式和范围。另开全新的点歌用 action=new。\n当前点歌人的待选项（用户数据）" + JSON.stringify(known) + pending + confirmation + rangeConfirmation + resume;
 }
 
 export async function prepareCover(api, snapshot, fields, engine, { signal, assertCurrent, allowPaid }) {
@@ -151,6 +160,10 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   const verifiedPrior = priorIsCurrent ? prior : undefined;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
   const confirmationOrigin = {...snapshot,rawSourceId:sourceId};
+  const continuesDraft = verifiedPrior && !["new","cancel"].includes(proposedAction);
+  const needsExplicitContinuation = Boolean(continuesDraft && hasUnreadableVoiceAfter({
+    ...confirmationOrigin, rawSourceId:verifiedPrior.sourceId,
+  }));
   let approvedSources;
   let utterance;
   let recording;
@@ -160,6 +173,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   async function authorize(proposal, rangeToReview, resolvedRecording) {
     signal?.throwIfAborted();
     assertCurrent?.();
+    if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
     const confirmation = verifiedPrior?.paidVoiceConfirmation;
     const followsConfirmationSource = confirmation && followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId);
     const outcome = await reviewCoverIntent(api, snapshot, {
@@ -175,6 +189,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
           confirmedReference:verifiedPrior.args.song,
         } : {})}} : {}),
       ...(resolvedRecording ? {resolvedRecording} : {}),
+      ...(needsExplicitContinuation ? {needsExplicitContinuation:true} : {}),
       proposal: {action:proposedAction, ...proposal, ...(fields.choice !== undefined ? {choice:fields.choice} : {})},
     }, signal, [...(verifiedPrior?.approvedSources?.values() ?? [])].map(([, utterance]) => utterance));
     signal?.throwIfAborted();
@@ -182,10 +197,12 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const newerReceipt = read(state.receipts, source);
     if (newerReceipt) return duplicate(newerReceipt);
     if (read(state.drafts, actor) !== latest) return conflict;
+    if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
     if (proposedAction === "confirm" && followsConfirmationSource &&
         !followsQqCoverInput(confirmationOrigin,verifiedPrior.sourceId)) return conflict;
     if (proposedAction !== "new" && !currentDraftSources(verifiedPrior)) return changedSource;
     if (outcome === "transcript_disagreement") return {kind:"transcript_disagreement", text:"这条语音有两份转写，对这次点歌的理解有出入。根据当前会话，只核对可能听错的选项。这次还未提交。"};
+    if (outcome === "needs_continuation") return interruptedCover;
     if (outcome === "paid_confirmation_song_needed") return {kind:"awaiting_confirmation",
       text:`确认付费翻唱时，请在文字里带上《${confirmation.title}》或对应网易云链接。选段和音色已经保留。`};
     if (outcome === "unsupported_song_link") return {kind:outcome, text:songSourceHelp};
@@ -443,12 +460,17 @@ export async function submitCoverOnce(snapshot, prepared, {plan, assertCurrent, 
   if (!previous) assertPreparedCoverCurrent(snapshot,prepared);
   const entry = previous ?? {order:prepared};
   entry.running = Promise.resolve().then(async () => {
+    let planned;
     if (!entry.payload) {
-      const planned = await plan();
-      if (planned.reply) return planned.reply;
-      entry.payload = planned.payload;
+      planned = await plan();
     }
     assertCurrent();
+    if (hasUnreadableVoiceAfter({...snapshot, rawSourceId:prepared.sourceId})) {
+      if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
+      return {state:interruptedCover.kind, text:interruptedCover.text};
+    }
+    if (planned?.reply) return planned.reply;
+    if (planned) entry.payload = planned.payload;
     assertPreparedCoverCurrent(snapshot, prepared);
     entry.submitting = true;
     return submit(entry.payload);
@@ -460,7 +482,7 @@ export async function submitCoverOnce(snapshot, prepared, {plan, assertCurrent, 
       entry.jobId = response.jobId;
       entry.result = response;
       if (read(state.drafts, actor) === prepared.draft) closeDraft(prepared);
-    } else {
+    } else if (!entry.uncertain) {
       state.receipts.delete(prepared.source);
     }
     return response;

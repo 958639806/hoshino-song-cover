@@ -184,6 +184,24 @@ export function followsQqCoverInput(snapshot, earlierId) {
   return peers.length >= 2 && peers.at(-2) === earlier && peers.at(-1) === current;
 }
 
+export function hasUnreadableVoiceAfter(snapshot) {
+  const earlier = coverOrigin(snapshot);
+  if (!earlier) return false;
+  let pastEarlier = false;
+  for (const origin of origins.values()) {
+    if (origin === earlier) {
+      pastEarlier = true;
+    } else if (origin.voiceTranscriptUnavailable && !origin.conflict &&
+        origin.accountId === earlier.accountId && origin.to === earlier.to &&
+        sameId(origin.senderId, earlier.senderId) && sameSession(earlier.sessionKey, origin) &&
+        (origin.receivedAt > earlier.receivedAt ||
+          (pastEarlier && origin.receivedAt === earlier.receivedAt))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function coverUtterance(accepted) {
   if (!["text", "voice"].includes(accepted?.kind) || !validUtteranceText(accepted.text)) return;
   const {kind, text, source, alternateText} = accepted;
@@ -334,7 +352,7 @@ export function captureQqCompletionRoute(toolContext, snapshot) {
 }
 
 export function rememberQqCoverReceipt(route, result) {
-  if (["cancelled","submission_pending","unverified_intent","needs_range"].includes(result.kind) && validRoute(route) &&
+  if (["cancelled","submission_pending","unverified_intent","needs_range","needs_continuation"].includes(result.kind) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});
