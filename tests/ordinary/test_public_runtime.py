@@ -30,6 +30,24 @@ import worker
 
 
 class PublicWorker(unittest.TestCase):
+    def test_full_lyric_timing_rejects_displaced_lines_before_synthesis(self):
+        rate = 1000
+        vocal = np.zeros(40*rate)
+        for begin, end in ((1, 8), (20, 38)):
+            vocal[begin*rate:end*rate] = .1
+        starts = [1, 3, 5, 7, 10, 12, 14, 16]
+        mismatched = [(a, b, "测试") for a, b in zip(starts, starts[1:] + [40])]
+        starts = [1, 3, 5, 7, 20, 23, 26, 29, 32, 35]
+        matched = [(a, b, "测试") for a, b in zip(starts, starts[1:] + [38])]
+        with tempfile.TemporaryDirectory() as temp:
+            guide = Path(temp) / "guide.wav"
+            sf.write(guide, vocal, rate)
+            with self.assertRaisesRegex(ValueError, "歌词时间轴与这版录音不匹配"):
+                sung_japanese.check_full_lyric_timing(guide, 0., mismatched, 40.)
+            sung_japanese.check_full_lyric_timing(guide, 0., matched, 40.)
+            sf.write(guide, np.r_[vocal[:20*rate], np.zeros(20*rate)], rate)
+            sung_japanese.check_full_lyric_timing(guide, 0., mismatched, 40.)
+
     def test_phrase_boundary_rejects_a_late_pair_alignment(self):
         class Source:
             samplerate = 1000

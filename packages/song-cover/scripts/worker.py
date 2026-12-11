@@ -336,9 +336,11 @@ def make_cover(args):
                     (work / "back.pending.wav").replace(backing)
                 if not dry.is_file():
                     if use_dynamic:
+                        from sung_japanese import check_full_lyric_timing, sing
+                        if args.full and start == 0.:
+                            check_full_lyric_timing(vocals, origin, selected, stop)
                         reserve_model()
                         report_progress("tuning", 0, len(selected))
-                        from sung_japanese import sing
                         print("正在合成 Fish 念词并逐音素调音", file=sys.stderr, flush=True)
                         pending = work / "sung.pending.wav"
                         audit = sing(BASE, vocals, origin, selected, start, seconds, pending,

@@ -16,6 +16,46 @@ from phrase_cover import render_phrase
 RATE = 44100
 
 
+def check_full_lyric_timing(vocals, origin, lines, stop):
+    """Detect a displaced lyric block with both a silent gap and an uncovered vocal tail."""
+    if len(lines) < 6:
+        return
+    starts = np.array([begin for begin, _, _ in lines])
+    typical_line = float(np.median(np.diff(starts)))
+    tail_start = starts[-1] + max(8., 3*typical_line)
+    if stop - tail_start < 5.:
+        return
+    with sf.SoundFile(vocals) as guide:
+        hop = round(guide.samplerate / 10)
+        samples = min(len(guide), round((stop-origin)*guide.samplerate))
+        levels = []
+        for offset in range(0, samples-hop+1, 100*hop):
+            n = min(100, (samples-offset)//hop)
+            frames = guide.read(n*hop, dtype="float32", always_2d=True).reshape(n, hop, -1)
+            levels.extend(np.mean(frames**2, axis=(1, 2)))
+        timeline = origin + (np.arange(len(levels)) + .5)*hop/guide.samplerate
+    power = np.asarray(levels)
+    reference = np.quantile(power, .85)
+    if reference < 1e-5:
+        return
+    late = (timeline >= tail_start) & (power >= reference*.025)
+    if late.sum() < 50:
+        return
+    silent = power < max(1e-7, reference*.001)
+    boundaries = np.flatnonzero(np.diff(np.r_[False, silent, False])).reshape(-1, 2)
+    for first, end in boundaries:
+        if end-first < 45:
+            continue
+        left = timeline[first] + .4
+        right = timeline[end-1] - .4
+        if np.count_nonzero((starts >= left) & (starts <= right)) < 3:
+            continue
+        raise ValueError(
+            f"歌词时间轴与这版录音不匹配。{left:.1f} 至 {right:.1f} 秒的伴奏段标有多句歌词，"
+            f"最后一条歌词时间戳 {starts[-1]:.2f} 秒之后仍有未对齐的人声。请提供与此版本匹配的 LRC。"
+        )
+
+
 class PhoneAligner:
     def __init__(self, folder):
         import onnxruntime as ort
