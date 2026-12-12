@@ -9,7 +9,28 @@ from parselmouth.praat import call
 import soundfile as sf
 
 
-def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0.):
+def speech_pitch_floor(signal, rate):
+    """Select a Praat pitch floor for the spoken take, independent of the melody."""
+    if len(signal) < rate * .085:
+        return 125
+    probe = pm.Sound(signal, rate).to_pitch_ac(time_step=.005, pitch_floor=70, pitch_ceiling=750)
+    hz = probe.selected_array["frequency"]
+    strong = (hz > 0) & (probe.selected_array["strength"] >= .65)
+    low = strong & (hz < 122)
+    low_count = np.count_nonzero(low)
+    if low_count < 12:
+        return 125
+    center = np.median(hz[strong])
+    if center < 135 and low_count >= .35 * strong.sum():
+        return 70
+    # A higher phrase can still have a low syllable. Require 120 ms of
+    # reliable low pitch within 150 ms, ignoring isolated octave errors.
+    if center < 200 and low_count >= 24 and np.convolve(low, np.ones(30), mode="valid").max() >= 24:
+        return 70
+    return 125
+
+
+def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor=None):
     signal, rate = sf.read(path, always_2d=True)
     signal = signal.mean(axis=1)
     source, target = np.asarray(anchors, dtype=float).T
@@ -18,10 +39,11 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0.):
     start, stop = np.rint(source[[0, -1]] * rate).astype(int)
     if start < 0 or stop > len(signal) or start >= stop:
         raise ValueError(f"Alignment lies outside {path.name}")
+    floor = speech_pitch_floor(signal[start:stop], rate) if speech_floor is None else speech_floor
     if intonation_mix:
         # Retain part of the Fish take's pitch movement around the guide's
         # musical register while keeping the same alignment.
-        natural = pm.Sound(signal, rate).to_pitch_ac(time_step=.005, pitch_floor=125, pitch_ceiling=750)
+        natural = pm.Sound(signal, rate).to_pitch_ac(time_step=.005, pitch_floor=floor, pitch_ceiling=750)
         f0 = natural.selected_array["frequency"]
         valid = f0 > 0
         if np.count_nonzero(valid) >= 8:
@@ -35,7 +57,7 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0.):
     sound = pm.Sound(signal[start:stop], rate)
     source = source - source[0]
     source[-1] = sound.duration
-    manip = call(sound, "To Manipulation", .005, 125, 750)
+    manip = call(sound, "To Manipulation", .005, floor, 750)
     duration = call(manip, "Extract duration tier")
     # Apply one duration ratio per interval. Keep sharp changes on phoneme
     # boundaries so a held vowel does not stretch the preceding consonant.
@@ -47,7 +69,7 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0.):
     call([duration, manip], "Replace duration tier")
     tier = call(manip, "Extract pitch tier")
     call(tier, "Remove points between", 0, sound.duration)
-    source_pitch = sound.to_pitch_ac(time_step=.005, pitch_floor=125, pitch_ceiling=750)
+    source_pitch = sound.to_pitch_ac(time_step=.005, pitch_floor=floor, pitch_ceiling=750)
     time = source_pitch.xs()
     voice = source_pitch.selected_array["frequency"]
     voiced = voice > 0

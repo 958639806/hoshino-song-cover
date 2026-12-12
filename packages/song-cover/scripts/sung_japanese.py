@@ -10,7 +10,7 @@ import soundfile as sf
 from cover import file_key
 from cover_voices import DEFAULT_VOICE
 from fish_lines import get_take, separate_phrase, MANDARIN_LOW_REGISTER_DIRECTION
-from phrase_cover import render_phrase
+from phrase_cover import render_phrase, speech_pitch_floor
 
 
 RATE = 44100
@@ -195,75 +195,99 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
     x = np.r_[a, spoken[timing, 0], b]
     weights = np.r_[1., timing_q[timing], 1.]
     y = fit(x, np.r_[left, guide[timing, 0], right], weights)
-    best = None
-    if hasattr(rec, "verify_singing"):
-        # Compare Mandarin takes with reproducible unvoiced PSOLA excitation.
-        # Otherwise exactly the same cached WAV can cross the ASR gate on retry.
-        from parselmouth.praat import run
-        run("random_initializeWithSeedUnsafelyButPredictably (1)")
-    for _ in range(2):
-        anchors = np.column_stack((x, y))
-        if stable_noise:
-            # Praat randomizes unvoiced overlap-add pulses. Use reproducible
-            # pulses when comparing candidates on the recovered high contour.
+    floor = speech_pitch_floor(speech[round(a*sr):round(b*sr)], sr)
+
+    def trial(limit, y=y):
+        best = None
+        if hasattr(rec, "verify_singing"):
+            # Compare Mandarin takes with reproducible unvoiced PSOLA excitation.
+            # Otherwise exactly the same cached WAV can cross the ASR gate on retry.
             from parselmouth.praat import run
             run("random_initializeWithSeedUnsafelyButPredictably (1)")
-        if intonation_mix:
-            wave, rate = render_phrase(take, anchors, pitch, intonation_mix=intonation_mix)
-        else:
-            wave, rate = render_phrase(take, anchors, pitch)
-        post = rec.posterior(wave, rate)
-        observed = rec.align(post, phones, left)
-        decoded = phone_errors(phones, rec.decoded(post))
-        good = keep & (observed[:, 1] > .24)
-        if not good.any():
-            break
-        error = np.abs(observed[good, 0]-guide[good, 0])
-        mae = float(np.average(error, weights=q[good]))
-        coverage = float(good.mean())
-        edits = decoded["edits"]/len(phones)
-        speech_edits = spoken_errors["edits"]/len(phones)
-        score = edits + .30*speech_edits + .45*(1-coverage) + 2*mae
-        metrics = dict(phones=len(phones), matched=int(good.sum()), mean_error_ms=round(mae*1000),
-                       p90_ms=round(float(np.quantile(error,.9))*1000),
-                       speech_phone_edits=spoken_errors["edits"], speech_phone_exact=spoken_errors["exact"],
-                       sung_phone_edits=decoded["edits"], sung_phone_exact=decoded["exact"],
-                       speech_per=round(speech_edits,4), sung_per=round(edits,4), score=round(score,5))
-        if hasattr(rec, "verify_singing"):
-            blind = rec.verify_singing(wave, rate, phones)
-            metrics.update(blind_edits=blind["edits"], blind_exact=blind["exact"])
-            if "verifier" in blind:
-                metrics.update(blind_verifier=blind["verifier"], whisper_edits=blind["whisper_edits"])
-            score = blind["edits"]/len(phones) + .28*edits + .2*(1-coverage) + 2*mae
-            metrics["score"] = round(score, 5)
-        if (best is None or
-                (not acceptable(metrics, guide_per), score) <
-                (not acceptable(best[2], guide_per), best[0])):
-            best = (score, wave, metrics)
-        shift = np.where(good, np.clip(.75*(guide[:,0]-observed[:,0]),-.08,.08), 0.)
-        y = fit(x, y + np.r_[0., shift[timing], 0.], weights)
-    if best is None:
-        raise ValueError("重合成人声与原唱没有可靠的共同音素。")
-    score, wave, metrics = best
-    high_verifier = getattr(rec, "verify_high_register", None)
-    # A short Mandarin line can lose one syllable in ASR at the guide's register.
-    # The two additional blind recognizers must agree on every syllable.
-    if (high_verifier and not acceptable(metrics, guide_per) and 2 <= len(phones) <= 4
-            and metrics.get("blind_edits") == 1 and metrics["blind_exact"] == len(phones)-1
-            and metrics["speech_per"] <= .55 and metrics["mean_error_ms"] <= 100):
-        high_pitch = pitch[1][(pitch[0] >= left) & (pitch[0] <= right)]
-        if len(high_pitch) >= 20 and np.median(high_pitch) >= 330 and high_verifier(wave, rate, phones):
-            score -= 1/len(phones)
-            metrics.update(blind_edits=0, blind_exact=len(phones), blind_verifier="pitch_normalized_consensus",
-                           native_blind_edits=1, score=round(score, 5))
-            return score, wave, metrics
-    if not hasattr(rec, "verify_singing") and not acceptable(best[2], guide_per):
-        from high_sung import verify_high_sung
-        _, wave, metrics = best
-        checked = verify_high_sung(rec, wave, rate, phones, left, guide, keep, q, metrics, guide_per)
-        if checked is not None:
-            return checked["score"], wave, checked
-    return best
+        for _ in range(2):
+            anchors = np.column_stack((x, y))
+            if stable_noise:
+                # Praat randomizes unvoiced overlap-add pulses. Use reproducible
+                # pulses when comparing candidates on the recovered high contour.
+                from parselmouth.praat import run
+                run("random_initializeWithSeedUnsafelyButPredictably (1)")
+            wave, rate = render_phrase(take, anchors, pitch, intonation_mix=intonation_mix, speech_floor=limit)
+            post = rec.posterior(wave, rate)
+            observed = rec.align(post, phones, left)
+            decoded = phone_errors(phones, rec.decoded(post))
+            good = keep & (observed[:, 1] > .24)
+            if not good.any():
+                break
+            error = np.abs(observed[good, 0]-guide[good, 0])
+            mae = float(np.average(error, weights=q[good]))
+            coverage = float(good.mean())
+            edits = decoded["edits"]/len(phones)
+            speech_edits = spoken_errors["edits"]/len(phones)
+            score = edits + .30*speech_edits + .45*(1-coverage) + 2*mae
+            metrics = dict(speech_pitch_floor_hz=limit, phones=len(phones), matched=int(good.sum()), mean_error_ms=round(mae*1000),
+                           p90_ms=round(float(np.quantile(error,.9))*1000),
+                           speech_phone_edits=spoken_errors["edits"], speech_phone_exact=spoken_errors["exact"],
+                           sung_phone_edits=decoded["edits"], sung_phone_exact=decoded["exact"],
+                           speech_per=round(speech_edits,4), sung_per=round(edits,4), score=round(score,5))
+            if hasattr(rec, "verify_singing"):
+                blind = rec.verify_singing(wave, rate, phones)
+                metrics.update(blind_edits=blind["edits"], blind_exact=blind["exact"])
+                if "verifier" in blind:
+                    metrics.update(blind_verifier=blind["verifier"], whisper_edits=blind["whisper_edits"])
+                score = blind["edits"]/len(phones) + .28*edits + .2*(1-coverage) + 2*mae
+                metrics["score"] = round(score, 5)
+            if (best is None or
+                    (not acceptable(metrics, guide_per), score) <
+                    (not acceptable(best[2], guide_per), best[0])):
+                best = (score, wave, metrics)
+            shift = np.where(good, np.clip(.75*(guide[:,0]-observed[:,0]),-.08,.08), 0.)
+            y = fit(x, y + np.r_[0., shift[timing], 0.], weights)
+        if best is None:
+            raise ValueError("重合成人声与原唱没有可靠的共同音素。")
+        score, wave, metrics = best
+        high_verifier = getattr(rec, "verify_high_register", None)
+        # A short Mandarin line can lose one syllable in ASR at the guide's register.
+        # The two additional blind recognizers must agree on every syllable.
+        if (high_verifier and not acceptable(metrics, guide_per) and 2 <= len(phones) <= 4
+                and metrics.get("blind_edits") == 1 and metrics["blind_exact"] == len(phones)-1
+                and metrics["speech_per"] <= .55 and metrics["mean_error_ms"] <= 100):
+            high_pitch = pitch[1][(pitch[0] >= left) & (pitch[0] <= right)]
+            if len(high_pitch) >= 20 and np.median(high_pitch) >= 330 and high_verifier(wave, rate, phones):
+                score -= 1/len(phones)
+                metrics.update(blind_edits=0, blind_exact=len(phones), blind_verifier="pitch_normalized_consensus",
+                               native_blind_edits=1, score=round(score, 5))
+                return score, wave, metrics
+        if not hasattr(rec, "verify_singing") and not acceptable(best[2], guide_per):
+            from high_sung import verify_high_sung
+            _, wave, metrics = best
+            checked = verify_high_sung(rec, wave, rate, phones, left, guide, keep, q, metrics, guide_per)
+            if checked is not None:
+                return checked["score"], wave, checked
+        return best
+
+    return _verified_pitch_trial(trial, floor, guide_per)
+
+
+def _verified_pitch_trial(trial, floor, guide_per):
+    """Keep the old rendering available when low-register tracking obscures diction."""
+    if floor == 125:
+        return trial(floor)
+    try:
+        primary = trial(floor)
+    except (ValueError, pm.PraatError):
+        primary = None
+    if primary is not None and acceptable(primary[2], guide_per):
+        return primary
+    try:
+        alternate = trial(125)
+    except (ValueError, pm.PraatError):
+        if primary is not None:
+            return primary
+        raise
+    if primary is None or acceptable(alternate[2], guide_per):
+        alternate[2]["speech_pitch_fallback"] = True
+        return alternate
+    return primary
 
 
 def line_readings(words, preferred):

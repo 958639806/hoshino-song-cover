@@ -266,6 +266,10 @@ def make_cover(args):
         voice_key = digest(voice_key, voice_id, MODEL)
     else:
         voice_key = file_key(ref)
+    # Reuse the source, stems and raw takes. A vocal tuned with the old
+    # fixed pitch floor must not masquerade as an adaptive render.
+    if use_dynamic or (use_score and "rendered_vocal" not in preset):
+        voice_key = digest(voice_key, "adaptive-speech-pitch-v1")
     auto = args.backing_db is None
     validate_output(Path("cover.mp3"), 0, args.backing_trim_db if auto else args.backing_db)
     key = digest("cover-v1", source_key, start, seconds, voice_key)
