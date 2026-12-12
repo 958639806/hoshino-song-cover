@@ -1,6 +1,8 @@
 """Content-verified, human-readable shared cover library for both renderers."""
+import contextlib
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +12,30 @@ import unicodedata
 
 KINDS = {"ordinary": "普通翻唱", "paid": "付费翻唱"}
 ROLES = {"ordinary": {"mix"}, "paid": {"mix", "original_vocal", "backing", "vocal"}}
+
+
+@contextlib.contextmanager
+def delivery_media_lock(target):
+    """Serialize an ordinary MP3's final publication and restoration."""
+    directory = target.parent
+    if directory.resolve() != directory:
+        raise ValueError("任务的成品目录无效。")
+    if os.name == "nt":
+        from cover import lock_directory
+        with contextlib.ExitStack() as lock:
+            try:
+                lock.enter_context(lock_directory(directory))
+            except RuntimeError as exc:
+                raise BlockingIOError(str(exc)) from exc
+            yield
+        return
+    import fcntl
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def ordinary_recipe(cache_id):

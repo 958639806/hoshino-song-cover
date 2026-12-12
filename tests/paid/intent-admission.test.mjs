@@ -70,8 +70,8 @@ function setup(t, complete, handleCommand) {
 
   let sequence = 0;
   function connect(accountId, {senderId = "a".repeat(32), configured = [ordinary, paid], conflicting = false,
-    intentFallbackModel, groupId} = {}) {
-    const prompts = new Map();
+    intentFallbackModel, groupId, deferPromptCommit = false, musicReviewEnabled, clock = Date.now} = {}) {
+    const prompts = new Map(), systemPrompts = new Map(), promptCommits = new Map();
     const sessionKey = groupId ? "agent:main:qqbot:group:" + groupId : "agent:main:main";
     const to = groupId ? "qqbot:group:" + groupId : "qqbot:c2c:" + senderId;
     const intentModel = "review-provider/intent-model";
@@ -79,6 +79,7 @@ function setup(t, complete, handleCommand) {
       config:{intentModel:conflicting && plugin === paid ? "other-provider/other-model" : intentModel,
         ...(intentFallbackModel ? {intentFallbackModel} : {})},
     }]));
+    if (musicReviewEnabled !== undefined) entries["hoshino-music-review"] = {enabled:musicReviewEnabled};
     const hosts = new Map();
     for (const plugin of [ordinary, paid]) {
       const hooks = {};
@@ -101,17 +102,28 @@ function setup(t, complete, handleCommand) {
     }
 
     function receive(text, source = {kind:"text", text}, id = "intent-test-" + ++sequence, media = [], metadata = {}) {
-      const event = {messageId:id, senderId, content:text, timestamp:Date.now(), metadata:{...metadata,originatingTo:to}, media};
+      const event = {messageId:id, senderId, content:text, timestamp:clock(), metadata:{...metadata,originatingTo:to}, media};
       const context = {accountId, sessionKey, channelId:"qqbot", conversationId:to};
       if (source) sources.set(event, source);
       for (const {hooks} of hosts.values()) hooks.message_received(event, context);
+      const canonicalId = "channel-user:v1:" + createHash("sha256")
+        .update(JSON.stringify(["qqbot",accountId,to,id])).digest("hex");
+      const callbacks = [];
+      if (deferPromptCommit) promptCommits.set(id,{canonicalId,callbacks});
       for (const [plugin,{hooks}] of hosts) {
-        const prompt = hooks.before_prompt_build?.({currentUserMessageId:"channel-user:v1:" + createHash("sha256")
-          .update(JSON.stringify(["qqbot",accountId,to,id])).digest("hex")},
-        {accountId,sessionKey,runId:"intent-run-" + accountId + "-" + id,channel:"qqbot",senderId,trigger:"user"});
+        const prompt = hooks.before_prompt_build?.(deferPromptCommit ? {} : {currentUserMessageId:canonicalId},
+          {accountId,sessionKey,runId:"intent-run-" + accountId + "-" + id,channel:"qqbot",senderId,trigger:"user",
+            ...(deferPromptCommit ? {siteObserveQQCoverCommit:callback => callbacks.push(callback)} : {})});
         prompts.set(`${plugin.id}:${id}`, prompt?.appendContext);
+        systemPrompts.set(`${plugin.id}:${id}`, prompt?.prependSystemContext);
       }
       return id;
+    }
+
+    function commitPrompt(id, current = () => true) {
+      const {canonicalId,callbacks} = promptCommits.get(id);
+      promptCommits.delete(id);
+      for (const callback of callbacks) callback(canonicalId,id,current);
     }
 
     async function call(id, args, {plugin = paid, owner = true, signal} = {}) {
@@ -143,11 +155,92 @@ function setup(t, complete, handleCommand) {
     }
 
     const schema = plugin => hosts.get(plugin).api.createTool({agentId:"main"}).parameters;
-    return {call, intentModel, receive, prompts, schema, payloadReply, toolReply};
+    function acknowledge(id, messageId, content) {
+      hosts.get(ordinary).hooks.message_sent({to,success:true,messageId,content},replyContext(id));
+    }
+    return {call, intentModel, receive, commitPrompt, prompts, systemPrompts, schema, payloadReply, toolReply, acknowledge};
   }
 
   return {commands, connect, requests};
 }
+
+test("ordinary QQ replies use the worker's actual selection even when the model says whole song", async t => {
+  let range;
+  const {connect} = setup(t, () => ({text:'{"decision":"accept"}'}), (operation, payload) => {
+    assert.equal(operation, "submit");
+    return {jobId:payload.requestKey.slice(0,24), state:"succeeded", sha256:"a".repeat(64),
+      fileName:"雨爱.mp3", range, deliveryParts:{voice:"sent", file:"pending"}};
+  });
+  const cases = [
+    [{full:false, seconds:45}, {}, "试听 45 秒"],
+    [{full:false, start:3.04, seconds:44.8, measured:true}, {seconds:45}, "从第 3.04 秒起试听 44.8 秒"],
+    [{full:true, start:0, seconds:104.262, measured:true}, {full:true}, "整曲"],
+    [{full:true, start:15}, {full:true, start:15}, "从第 15 秒唱到结尾"],
+  ];
+  for (const [index, testCase] of cases.entries()) {
+    const [selection, options, label] = testCase;
+    range = selection;
+    const {receive, call, payloadReply, toolReply} = connect("ordinary-result-" + index);
+    const song = "https://music.163.com/song?id=3442281398";
+    const source = receive(`普通翻唱 ${song} ${label}`);
+    const result = await call(source,{mode:"ordinary", song, ...options},{plugin:ordinary});
+    assert.deepEqual(result.details.range,selection);
+    const text = result.content[0].text;
+    assert.ok(text.includes(label));
+    assert.match(text,/《雨爱》普通版已完成/u);
+    assert.match(text,/语音已送达，MP3 文件待发送/u);
+    if (!selection.full) assert.doesNotMatch(text,/整曲|整首/u);
+    const stale = "这首整首都做好了，已经全部送达。";
+    assert.equal(payloadReply(ordinary,source,{text:stale}).payload.text,text);
+    const outgoing = {action:"send",final:true,message:stale,replyTo:source};
+    assert.equal(toolReply(ordinary,source,outgoing).params.message,text);
+    assert.equal(payloadReply(ordinary,source,{text:stale},{messageId:"unrelated"}),undefined);
+  }
+});
+
+test("a cached result never freezes pending delivery into the final QQ message", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  let parts;
+  const {connect} = setup(t, () => ({text:'{"decision":"accept"}'}), (op, payload) => {
+    if (op === "delivery-status") return {state:"not_found"};
+    return {jobId:payload.jobId ?? payload.requestKey.slice(0,24),state:"succeeded",sha256:"a".repeat(64),
+      fileName:"雨爱.mp3",range:{full:false,start:4.71,seconds:45},deliveryRouteBound:op === "submit",deliveryParts:parts};
+  });
+  t.mock.timers.enable({apis:["setTimeout"]});
+  for (const [index,[voice,file,pattern]] of [
+    ["pending","pending",/语音和 MP3 文件由后台自动发送/u],
+    ["sent","sending",/语音已送达，MP3 文件由后台自动发送/u],
+    ["sent","sent",/语音已送达，MP3 文件已送达/u],
+    ["uncertain","rejected",/语音送达待确认，MP3 文件QQ 拒收.*领取翻唱/u],
+  ].entries()) {
+    parts={voice,file};
+    const {call,receive,payloadReply} = connect("cached-ordinary-"+index);
+    const id = receive("普通翻唱 "+song);
+    const result = await call(id,{mode:"ordinary",song},{plugin:ordinary});
+    const text = payloadReply(ordinary,id,{text:"任务已完成"}).payload.text;
+    assert.match(text,pattern);
+    assert.doesNotMatch(text,/待发送|发送中/u);
+    assert.deepEqual(result.details.deliveryParts,parts);
+    if (!index) {
+      const status = await call(receive("查一下翻唱进度"),{jobId:result.details.jobId},{plugin:ordinary});
+      assert.match(status.content[0].text,/截至 .*语音待发送，MP3 文件待发送/u);
+    }
+  }
+});
+
+test("a running status lookup or an unbound order cannot promise a new QQ delivery", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  const jobId = "4".repeat(24);
+  const {connect} = setup(t, () => ({text:'{"decision":"accept"}'}), () => ({
+    jobId,state:"running",progress:{stage:"mixing"},deliveryRouteBound:false,
+  }));
+  const {receive,call} = connect("ordinary-queue-and-route");
+  const status = await call(receive("翻唱进度 "+jobId),{jobId},{plugin:ordinary});
+  assert.doesNotMatch(status.content[0].text,/发到这里|没有绑定自动回传/u);
+  const order = await call(receive("普通翻唱 "+song),{mode:"ordinary",song},{plugin:ordinary});
+  assert.doesNotMatch(order.content[0].text,/发到这里/u);
+  assert.match(order.content[0].text,/没有绑定自动回传/u);
+});
 
 test("multiple active cover requests emit one per-message clarification without submitting a partial order", async t => {
   const {commands, connect, requests} = setup(t, () => ({text:'{"decision":"multiple_songs"}'}));
@@ -420,6 +513,139 @@ test("a copied share can follow an unsaved ordinary opener from the same sender"
   const submissions = commands.filter(({operation})=>operation === "submit");
   assert.equal(submissions.length,1);
   assert.ok(submissions[0].payload.argv.includes("--song=3442281398"));
+});
+
+test("a bare QQ share after a completed cover does not repeat stale status or hide a fresh opener", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  const share = `分享DJ冷冰冰的单曲《雨爱》: ${song} (来自@网易云音乐)`;
+  const completeOrder = `翻唱 ${share}`;
+  const opener = "给我反唱下呗";
+  const oldJobId = "b".repeat(24);
+  const stale = `普通版整首还在逐句合成，任务号 ${oldJobId}。`;
+  const {commands,connect,requests} = setup(t, request => {
+    const {utterance,proposal,draftAwaitsSongLink} = JSON.parse(request.messages[0].content);
+    const accept = proposal.action === "recover_link_opening" ? utterance.text === opener :
+      utterance.text === completeOrder || (utterance.text === share && draftAwaitsSongLink === true);
+    return {text:JSON.stringify({decision:accept ? "accept" : "reject"})};
+  }, (operation, payload) => {
+    if (operation === "submit") return {state:"succeeded",
+      jobId:payload.route.replyToId === "completed-qq-cover" ? oldJobId : "c".repeat(24),
+      sha256:"a".repeat(64), deliveryParts:{voice:"sent",file:"sent"}};
+  });
+  const {call,receive,systemPrompts,payloadReply,toolReply} = connect("bare-share-after-delivery");
+  const completed = receive(completeOrder, undefined, "completed-qq-cover");
+  assert.equal((await call(completed,{song},{plugin:ordinary})).details.state,"succeeded");
+  assert.equal(commands.length,1);
+  const shared = receive(share);
+  assert.match(systemPrompts.get(`${ordinary.id}:${shared}`),/收到分享。/u);
+  assert.deepEqual(payloadReply(ordinary,shared,{text:stale,replyToId:shared}),
+    {payload:{text:"收到分享。",replyToId:shared}});
+  assert.equal(payloadReply(ordinary,shared,{text:stale},{messageId:completed}),undefined);
+  const outgoing = {action:"send",final:true,message:stale,replyTo:shared};
+  assert.deepEqual(toolReply(ordinary,shared,outgoing),{params:{...outgoing,message:"收到分享。"}});
+
+  assert.equal((await call(shared,{song},{plugin:ordinary})).details.state,"unconfirmed_intent");
+  assert.deepEqual(payloadReply(ordinary,shared,{text:stale}),{payload:{text:"收到分享。"}});
+  assert.equal(commands.length,1);
+
+  receive(opener);
+  const next = receive(share);
+  assert.doesNotMatch(systemPrompts.get(`${ordinary.id}:${next}`),/收到分享。/u);
+  assert.equal(payloadReply(ordinary,next,{text:"我来看看。"}),undefined);
+  assert.equal((await call(next,{song},{plugin:ordinary})).details.state,"succeeded");
+  assert.equal(commands.length,2);
+  assert.ok(requests.map(request => JSON.parse(request.messages[0].content)).some(({utterance,proposal}) =>
+    utterance.text === opener && proposal.action === "recover_link_opening"));
+  assert.equal(commands.at(-1).payload.route.replyToId,next);
+
+  const delayed = connect("bare-share-after-deferred-commit", {deferPromptCommit:true});
+  const original = delayed.receive(completeOrder);
+  delayed.commitPrompt(original);
+  assert.equal((await delayed.call(original,{song},{plugin:ordinary})).details.state,"succeeded");
+  const delayedShare = delayed.receive(share);
+  assert.doesNotMatch(delayed.systemPrompts.get(`${ordinary.id}:${delayedShare}`),/收到分享。/u);
+  assert.equal(delayed.payloadReply(ordinary,delayedShare,{text:stale}),undefined);
+  let current = true;
+  delayed.commitPrompt(delayedShare,() => current);
+  assert.deepEqual(delayed.payloadReply(ordinary,delayedShare,{text:stale}),{payload:{text:"收到分享。"}});
+  assert.equal(delayed.payloadReply(ordinary,delayedShare,{text:stale},{messageId:original}),undefined);
+  current = false;
+  assert.equal(delayed.payloadReply(ordinary,delayedShare,{text:stale}),undefined);
+
+  const quoted = connect("bare-share-quoted-other-dialogue");
+  assert.equal((await quoted.call(quoted.receive(completeOrder),{song},{plugin:ordinary})).details.state,"succeeded");
+  const quotedShare = quoted.receive(share,undefined,undefined,[],{replyToId:"different-bot-question"});
+  assert.doesNotMatch(quoted.systemPrompts.get(`${ordinary.id}:${quotedShare}`),/收到分享。/u);
+  assert.equal(quoted.payloadReply(ordinary,quotedShare,{text:"这是我刚才问你的版本。"}),undefined);
+  assert.equal(commands.length,4);
+});
+
+test("QQ music review owns standalone shares while a verified cover opener retains its song", async t => {
+  const song = "https://music.163.com/song?id=3442281398";
+  const share = `分享DJ冷冰冰的单曲《雨爱》: ${song} (来自@网易云音乐)`;
+  const cover = `翻唱 ${share}`;
+  const {commands,connect} = setup(t, request => {
+    const {utterance,draftAwaitsSongLink} = JSON.parse(request.messages[0].content);
+    const accept = [cover,"翻唱"].includes(utterance.text) || (utterance.text === share && draftAwaitsSongLink === true);
+    return {text:JSON.stringify({decision:accept ? "accept" : "reject"})};
+  }, operation => {
+    if (operation === "submit") return {state:"succeeded", jobId:"b".repeat(24),
+      sha256:"a".repeat(64), deliveryParts:{voice:"sent",file:"sent"}};
+  });
+  const enabled = connect("bare-share-music-enabled", {musicReviewEnabled:true});
+  const guidance = (connection, plugin, message) => [connection.systemPrompts.get(`${plugin.id}:${message}`),
+    connection.prompts.get(`${plugin.id}:${message}`)].join("\n");
+  for (const id of [enabled.receive(share),
+    enabled.receive("", null, "shared-music-file", [{path:"/unused/recording.mp3",contentType:"audio/mpeg",messageId:"shared-music-file"}])]) {
+    for (const plugin of [ordinary,paid]) {
+      const prompt = guidance(enabled,plugin,id);
+      assert.match(prompt,/hoshino_music_review/u);
+      assert.doesNotMatch(prompt,/收到分享。/u);
+    }
+  }
+  assert.equal(commands.length,0);
+
+  assert.equal((await enabled.call(enabled.receive(cover),{song},{plugin:ordinary})).details.state,"succeeded");
+  assert.equal(commands.length,1);
+  const immediateRepeat = enabled.receive(share);
+  const musicReceipt = {text:"已提交后台音乐点评，任务号 music-receipt。"};
+  for (const plugin of [ordinary,paid]) {
+    assert.doesNotMatch(guidance(enabled,plugin,immediateRepeat),/收到分享。/u);
+    assert.equal(enabled.payloadReply(plugin,immediateRepeat,musicReceipt),undefined);
+  }
+
+  enabled.receive("对了，今天周几？");
+  const shareAfterCover = enabled.receive(share);
+  for (const plugin of [ordinary,paid]) {
+    assert.match(guidance(enabled,plugin,shareAfterCover),/hoshino_music_review/u);
+    assert.equal(enabled.payloadReply(plugin,shareAfterCover,musicReceipt),undefined);
+    const send = {action:"send", final:true, message:musicReceipt.text, replyTo:shareAfterCover};
+    assert.equal(enabled.toolReply(plugin,shareAfterCover,send),undefined);
+  }
+  assert.equal((await enabled.call(shareAfterCover,{song},{plugin:ordinary})).details.state,"unconfirmed_intent");
+  assert.equal(commands.length,1);
+
+  assert.equal((await enabled.call(enabled.receive("翻唱"),{},{plugin:ordinary})).details.state,"missing");
+  const continuation = enabled.receive(share);
+  assert.match(guidance(enabled,ordinary,continuation),/只回复歌名或网易云链接，就传 song/u);
+  assert.equal((await enabled.call(continuation,{song},{plugin:ordinary})).details.state,"succeeded");
+  assert.equal(commands.at(-1).payload.route.replyToId,continuation);
+
+  let observedAt = Date.now() - 91_000;
+  const aged = connect("bare-share-aged-cover", {musicReviewEnabled:true,clock:() => observedAt});
+  assert.equal((await aged.call(aged.receive(cover),{song},{plugin:ordinary})).details.state,"succeeded");
+  observedAt = Date.now();
+  const agedShare = aged.receive(share);
+  assert.match(guidance(aged,ordinary,agedShare),/hoshino_music_review/u);
+  assert.equal(aged.payloadReply(ordinary,agedShare,musicReceipt),undefined);
+
+  const disabled = connect("bare-share-music-disabled", {musicReviewEnabled:false});
+  assert.equal((await disabled.call(disabled.receive(cover),{song},{plugin:ordinary})).details.state,"succeeded");
+  const shareWithoutReviewer = disabled.receive(share);
+  assert.doesNotMatch(guidance(disabled,ordinary,shareWithoutReviewer),/hoshino_music_review/u);
+  assert.deepEqual(disabled.payloadReply(ordinary,shareWithoutReviewer,{text:"这是旧任务的进度。"}),
+    {payload:{text:"收到分享。"}});
+  assert.equal(commands.length,4);
 });
 
 test("an ordinary request can refer to the sender's immediately preceding NetEase share", async t => {
@@ -3047,6 +3273,317 @@ test("a stalled primary releases the deadline to the fallback and ignores its la
 });
 
 const track = {id:"11001", title:"Кукушка", label:"《Кукушка》"};
+
+test("a withdrawn draft cannot be revived by the last of two merged private QQ messages", async t => {
+  const now = Date.now();
+  const clock = t.mock.method(Date,"now",() => now-1000);
+  const open = "普通翻唱一下。";
+  const link = "https://music.163.com/song?id=1911300549";
+  const share = "分享カンザキイオリ的单曲《命に嫌われている》：" + link + " (来自@网易云音乐)";
+  const withdraw = "先别翻唱了。";
+  const {commands,connect,requests} = setup(t, review => {
+    const {utterance,pendingSubmission,proposal} = JSON.parse(review.messages[0].content);
+    if (utterance.text === withdraw) {
+      assert.equal(proposal.action,"check_pending_submission");
+      assert.equal(pendingSubmission.mode,"ordinary");
+      assert.equal(pendingSubmission.song,undefined);
+      return {text:'{"decision":"reject"}'};
+    }
+    return {text:'{"decision":"accept"}'};
+  });
+  const {call,receive} = connect("merged-private-draft-veto");
+  assert.equal((await call(receive(open),{mode:"ordinary"},{plugin:ordinary})).details.state,"missing");
+  clock.mock.mockImplementation(() => now);
+  const merged = receive(share,{kind:"text",text:share,
+    previous:{messageId:"withdrawal-absorbed-by-connector",text:withdraw,timestamp:now-500}});
+  const result = await call(merged,{song:link},{plugin:ordinary});
+  assert.equal(result.details.state,"superseded_draft");
+  assert.deepEqual(requests.map(review=>JSON.parse(review.messages[0].content).utterance.text),[open,withdraw]);
+  assert.deepEqual(commands,[]);
+});
+
+test("a merged private share preserves only an independently reviewed whole-track opening", async t => {
+  const now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const fullOpening = "普通翻唱整首。";
+  const plainOpening = "翻唱。";
+  const link = "https://music.163.com/song?id=1911300549";
+  const share = "分享カンザキイオリ的单曲《命に嫌われている》：" + link + " (来自@网易云音乐)";
+  const steps = [];
+  const {commands,connect} = setup(t, review => {
+    const {utterance,proposal,draft,draftAwaitsSongLink} = JSON.parse(review.messages[0].content);
+    let accepted = false;
+    if (proposal.action === "recover_link_opening") {
+      assert.equal(proposal.song,undefined);
+      assert.equal(draft,undefined);
+      assert.match(review.systemPrompt,/若 proposal\.full=true/u);
+      assert.match(review.systemPrompt,/不要把整曲变成试听/u);
+      steps.push(proposal.full === true ? "whole-track opening" : "plain opening");
+      accepted = utterance.text === (proposal.full === true ? fullOpening : plainOpening);
+    } else {
+      assert.equal(utterance.text,share);
+      assert.equal(proposal.song,link);
+      steps.push(draftAwaitsSongLink ? "verified share" : "bare share");
+      accepted = draftAwaitsSongLink === true && draft.full === true && proposal.full === true;
+    }
+    return {text:JSON.stringify({decision:accepted ? "accept" : "reject"})};
+  });
+  const cases = [
+    {previous:fullOpening,full:true,state:"queued",reviews:["bare share","whole-track opening","verified share"]},
+    {previous:fullOpening,reviews:["bare share","plain opening"]},
+    {previous:"先别翻唱整首了。",full:true,reviews:["bare share","whole-track opening"]},
+    {previous:"付费翻唱整首。",full:true,reviews:["bare share","whole-track opening"]},
+    {previous:plainOpening,full:true,reviews:["bare share","whole-track opening"]},
+  ];
+  for (const [index,{previous,full,state="unconfirmed_intent",reviews}] of cases.entries()) {
+    const {call,receive} = connect("merged-private-whole-track-" + index);
+    const merged = receive(share,{kind:"text",text:share,
+      previous:{messageId:"merged-whole-track-opener-" + index,text:previous,timestamp:now-500}});
+    const before = commands.length;
+    const args = {song:link,...(full ? {full} : {})};
+    assert.equal((await call(merged,args,{plugin:ordinary})).details.state,state,previous);
+    assert.deepEqual(steps.splice(0),reviews,previous);
+    if (state === "queued") {
+      const submitted = commands.slice(before).filter(({operation})=>operation === "submit");
+      assert.equal(submitted.length,1);
+      assert.ok(submitted[0].payload.argv.includes("--full"));
+      assert.ok(submitted[0].payload.argv.includes("--song=1911300549"));
+      assert.equal(submitted[0].payload.route.replyToId,merged);
+      assert.equal((await call(merged,args,{plugin:ordinary})).details.state,"duplicate");
+      assert.deepEqual(steps,[]);
+    } else {
+      assert.equal(commands.length,before,previous);
+    }
+  }
+  assert.equal(commands.filter(({operation})=>operation === "submit").length,1);
+});
+
+test("a paid request cannot ignore the first message of a two-message QQ batch", async t => {
+  const now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const link = "https://music.163.com/song?id=1911300549";
+  const order = `帮我用付费版翻唱这首，试听开头 45 秒。 ${link}`;
+  const veto = "下一条是演示，不要实际下单。";
+  const {commands,connect} = setup(t, review => {
+    const {utterance,mergedLeadIn} = JSON.parse(review.messages[0].content);
+    assert.equal(utterance.text,order);
+    assert.match(review.systemPrompt,/mergedLeadIn.*不能补授权/u);
+    return {text:JSON.stringify({decision:mergedLeadIn?.includes(veto) ? "reject" : "accept"})};
+  });
+  for (const [label,previous] of [["veto",veto],["greeting","星野"]]) {
+    const {receive,call} = connect("two-message-veto-" + label);
+    const id = receive(order,{kind:"text",text:order,
+      previous:{messageId:"two-message-"+label,text:previous,timestamp:now-500}});
+    const result = await call(id,{mode:"paid",song:link,start:0,seconds:45},{plugin:paid});
+    assert.equal(result.details.state,label === "veto" ? "unconfirmed_intent" : "accepted");
+  }
+  assert.equal(commands.filter(({operation}) => operation === "submit").length,1);
+});
+
+test("a fresh songless draft reviews identical choices for new and order without inheriting old settings", async t => {
+  const opener = "帮我用普通版翻唱一首，试听 45 秒。";
+  const {connect,commands,requests} = setup(t, req => {
+    const {utterance,proposal} = JSON.parse(req.messages[0].content);
+    const accept = utterance.text === "普通翻唱整首" ||
+      (utterance.text === opener && proposal.action === "order" && proposal.seconds === 45 && !("start" in proposal));
+    return {text:JSON.stringify({decision:accept ? "accept" : "reject"})};
+  });
+  const opts = {mode:"ordinary",seconds:45};
+  const a = connect("preview-default"), b = connect("preview-new");
+  assert.equal((await a.call(a.receive(opener),opts,{plugin:ordinary})).details.state,"missing");
+  const expected = requests.at(-1);
+  assert.equal((await b.call(b.receive("普通翻唱整首"),{mode:"ordinary",full:true},{plugin:ordinary})).details.state,"missing");
+  assert.equal((await b.call(b.receive(opener),{action:"new",...opts},{plugin:ordinary})).details.state,"missing");
+  assert.deepEqual(requests.at(-1).messages,expected.messages);
+  assert.equal(requests.at(-1).systemPrompt,expected.systemPrompt);
+  assert.deepEqual(JSON.parse(expected.messages[0].content).proposal,{action:"order",...opts});
+  for (const [text,params] of [[opener,{...opts,start:0}],[opener,{mode:"ordinary"}],["别翻唱",opts]]) {
+    const result = await b.call(b.receive(text),{action:"new",...params},{plugin:ordinary});
+    assert.equal(result.details.state,"unconfirmed_intent");
+  }
+  assert.equal(commands.length,0);
+});
+
+test("an adjacent ordinary preview draft keeps the requested duration when QQ sends only the song link", async t => {
+  const link = "https://music.163.com/song?id=1911300549";
+  const opener = "帮我用普通版翻唱一首，试听 45 秒。";
+  const explicitStart = "帮我用普通版翻唱一首，试听开头 45 秒。";
+  const {commands,connect} = setup(t, review => {
+    const {proposal,utterance,draft,draftAwaitsSongLink} = JSON.parse(review.messages[0].content);
+    let accepted = false;
+    if (utterance.text === link) {
+      accepted = draftAwaitsSongLink === true && draft.seconds === 45 && proposal.seconds === draft.seconds &&
+        proposal.start === draft.start;
+    } else {
+      assert.ok([opener,explicitStart].includes(utterance.text),utterance.text);
+      assert.match(review.systemPrompt,/起点|start/u);
+      accepted = proposal.seconds === 45 && proposal.start === (utterance.text === explicitStart ? 0 : undefined);
+    }
+    return {text:JSON.stringify({decision:accepted ? "accept" : "reject"})};
+  }, operation => operation === "submit" ? {state:"succeeded",jobId:"a".repeat(24),sha256:"f".repeat(64)} : undefined);
+
+  for (const {label,prior,settings,newAction,save,expected} of [
+    {label:"saved",prior:opener,settings:{},save:true,expected:"succeeded"},
+    {label:"saved-new-tool-action",prior:opener,settings:{},save:true,newAction:"new",expected:"succeeded"},
+    {label:"skipped",prior:opener,settings:{seconds:45},expected:"succeeded"},
+    {label:"skipped-extra-start",prior:opener,settings:{seconds:45,start:0},expected:"unconfirmed_intent"},
+    {label:"skipped-lost-duration",prior:opener,settings:{},expected:"unconfirmed_intent"},
+    {label:"skipped-incorrect-duration",prior:opener,settings:{seconds:50},expected:"unconfirmed_intent"},
+    {label:"skipped-explicit-start",prior:explicitStart,settings:{seconds:45,start:0},expected:"succeeded"},
+  ]) {
+    const {receive,call} = connect("preview-link-"+label);
+    const first = receive(prior);
+    if (save) assert.equal((await call(first,{mode:"ordinary",seconds:45},{plugin:ordinary})).details.state,"missing");
+    const id = receive(link);
+    const params = {song:link,...settings,...(newAction ? {action:newAction} : {})};
+    const before = commands.length;
+    const result = await call(id,params,{plugin:ordinary});
+    assert.equal(result.details.state,expected,label);
+    const submits = commands.slice(before).filter(({operation}) => operation === "submit");
+    assert.equal(submits.length,expected === "succeeded" ? 1 : 0,label);
+    if (submits.length) {
+      assert.ok(submits[0].payload.argv.includes("--seconds=45"),label);
+      assert.equal(submits[0].payload.argv.includes("--start=0"),prior === explicitStart,label);
+    }
+  }
+});
+
+test("a group link reply must resolve to the draft question before it can complete a paid cover", async t => {
+  const guard=Symbol.for("openclaw.qqGroupOwnerGuard"), original=process[guard];
+  process[guard]={active:true,registerReadContext(){},registerGeneratedAsset(){}};
+  t.after(() => {if (original) process[guard]=original; else delete process[guard];});
+  const link = "https://music.163.com/song?id=1911300549";
+  const opener = "我想用付费版翻唱一首，试听 45 秒。";
+  const {commands,connect,requests} = setup(t, () => ({text:'{"decision":"accept"}'}));
+  for (const [label,quote] of [["unavailable","evicted-peer-message"],["verified-bot","verified-bot-message"],["unquoted",undefined]]) {
+    const {receive,call,acknowledge} = connect("group-reply-"+label,{groupId:"fixture-group"});
+    const first = receive(opener);
+    const result = await call(first,{mode:"paid",seconds:45},{plugin:paid});
+    assert.equal(result.details.state,"missing");
+    if (label === "verified-bot") acknowledge(first,quote,result.content[0].text);
+    const message = receive(link,undefined,undefined,[],{replyToIdFull:quote,replyToBody:"可以 paste 该曲的链接"});
+    const before = requests.length;
+    const followUp = await call(message,{song:link},{plugin:paid});
+    assert.equal(followUp.details.state,label === "unavailable" ? "unconfirmed_intent" : "accepted");
+    assert.equal(requests.length-before,label === "unavailable" ? 0 : 1);
+  }
+  assert.equal(commands.filter(({operation}) => operation === "submit").length,2);
+});
+
+test("a merged private batch supplies older verified text only as a veto", async t => {
+  const now = Date.now();
+  let clock = now;
+  t.mock.method(Date,"now",() => clock);
+  const link = "https://music.163.com/song?id=1911300549";
+  const share = `分享カンザキイオリ的单曲《命に嫌われている》: ${link} (来自@网易云音乐)`;
+  const greeting = "星野";
+  const demonstration = "我下面是在演示指令，别真的下单。";
+  const withdrawal = "算了，先别翻唱。";
+  const openDraft = "普通翻唱一下。";
+  const opener = "翻唱";
+  const {commands,connect,requests} = setup(t, review => {
+    const {utterance,proposal,mergedLeadIn,draftAwaitsSongLink,pendingSubmission} =
+      JSON.parse(review.messages[0].content);
+    let accepted = false;
+    if (utterance.text === openDraft) {
+      assert.equal(mergedLeadIn,undefined);
+      accepted = true;
+    } else if (utterance.text === withdrawal) {
+      assert.equal(proposal.action,"check_pending_submission");
+      assert.equal(pendingSubmission.mode,"ordinary");
+      assert.equal(mergedLeadIn,undefined);
+    } else {
+      assert.match(review.systemPrompt,/mergedLeadIn.*不能补授权/u);
+      assert.ok([greeting,demonstration].includes(mergedLeadIn?.[0]));
+      if (proposal.action === "recover_link_opening") {
+        assert.equal(utterance.text,opener);
+        assert.equal(mergedLeadIn.length,1);
+        accepted = mergedLeadIn[0] === greeting;
+      } else {
+        assert.equal(utterance.text,share);
+        assert.equal(proposal.song,link);
+        assert.deepEqual(mergedLeadIn,draftAwaitsSongLink ? [greeting] : [mergedLeadIn[0],opener]);
+        accepted = mergedLeadIn[0] === greeting && draftAwaitsSongLink === true;
+      }
+    }
+    return {text:JSON.stringify({decision:accepted ? "accept" : "reject"})};
+  });
+  const cases = [
+    {prefix:greeting, state:"queued", reviewed:[share,opener,share]},
+    {prefix:demonstration, state:"unconfirmed_intent", reviewed:[share,opener]},
+    {prefix:greeting, conflicting:true, state:"unverified_intent", reviewed:[]},
+    {incomplete:true, state:"unverified_intent", reviewed:[]},
+    {prefix:withdrawal, pending:true, state:"superseded_draft", reviewed:[openDraft,withdrawal]},
+  ];
+  for (const [index,testCase] of cases.entries()) {
+    const {call,receive} = connect(`private-batch-veto-${index}`);
+    const fromReview = requests.length;
+    const fromCommand = commands.length;
+    if (testCase.pending) {
+      clock = now - 1500;
+      assert.equal((await call(receive(openDraft),{mode:"ordinary"},{plugin:ordinary})).details.state,"missing");
+    }
+    const first = {messageId:`prefix-${index}`,text:testCase.prefix,timestamp:now-1000};
+    if (testCase.conflicting) {
+      clock = first.timestamp;
+      const text = "请别真的提交。";
+      receive(text,{kind:"text",text},first.messageId);
+    }
+    clock = now;
+    const batch = testCase.incomplete ? {mergedHistoryIncomplete:true} : {
+      earlier:[first], previous:{messageId:`opening-${index}`,text:opener,timestamp:now-500},
+    };
+    const latest = receive(share,{kind:"text",text:share,...batch});
+    const result = await call(latest,{song:link},{plugin:ordinary});
+    assert.equal(result.details.state,testCase.state,JSON.stringify({testCase,result,
+      reviewed:requests.slice(fromReview).map(review=>JSON.parse(review.messages[0].content))}));
+    assert.deepEqual(requests.slice(fromReview).map(review=>JSON.parse(review.messages[0].content).utterance.text),
+      testCase.reviewed);
+    const actions = commands.slice(fromCommand);
+    if (testCase.state === "queued") {
+      const submitted = actions.filter(({operation})=>operation === "submit");
+      assert.equal(submitted.length,1);
+      assert.deepEqual(submitted[0].payload.argv,["--song=1911300549"]);
+      assert.equal(submitted[0].payload.route.sourceMessageId,latest);
+      assert.equal(submitted[0].payload.route.replyToId,latest);
+      assert.equal((await call(latest,{song:link},{plugin:ordinary})).details.state,"duplicate");
+    } else assert.deepEqual(actions,[]);
+  }
+  assert.equal(commands.filter(({operation})=>operation === "submit").length,1);
+});
+
+test("an absorbed merged message cannot fill the paid mode of a pending QQ draft", async t => {
+  const now = Date.now();
+  const clock = t.mock.method(Date,"now",() => now-1000);
+  const open = "帮我翻唱一下。";
+  const link = "https://music.163.com/song?id=1911300549";
+  const share = "分享カンザキイオリ的单曲《命に嫌われている》：" + link + " (来自@网易云音乐)";
+  const priorChoice = "我想要付费版。";
+  const {commands,connect,requests} = setup(t, review => {
+    const {utterance,pendingSubmission,proposal,draft,interveningMessages} =
+      JSON.parse(review.messages[0].content);
+    if (utterance.text === open) return {text:'{"decision":"accept"}'};
+    if (utterance.text === priorChoice) {
+      assert.equal(proposal.action,"check_pending_submission");
+      assert.equal(pendingSubmission.mode,undefined);
+      return {text:'{"decision":"accept"}'};
+    }
+    assert.equal(utterance.text,share);
+    assert.equal(draft.mode,undefined);
+    assert.equal(interveningMessages,undefined);
+    assert.equal(proposal.mode,"paid");
+    return {text:'{"decision":"reject"}'};
+  });
+  const {call,receive} = connect("merged-private-draft-no-paid-mode");
+  assert.equal((await call(receive(open),{},{plugin:ordinary})).details.state,"missing");
+  clock.mock.mockImplementation(() => now);
+  const merged = receive(share,{kind:"text",text:share,
+    previous:{messageId:"payment-absorbed-by-connector",text:priorChoice,timestamp:now-500}});
+  const result = await call(merged,{song:link,mode:"paid"},{plugin:paid});
+  assert.equal(result.details.state,"unconfirmed_intent");
+  assert.deepEqual(requests.map(review=>JSON.parse(review.messages[0].content).utterance.text),[open,priorChoice,share]);
+  assert.deepEqual(commands,[]);
+});
 
 // The plugin test harness uses in-process QQ ingress and worker doubles. The
 // held promises model cancellation before and after the DB commit is initiated.

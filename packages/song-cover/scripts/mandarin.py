@@ -315,8 +315,8 @@ def partial_syllable_landmarks(phones, original, views, duration, ctc_peaks):
 def estimated_landmarks(wave, rate, phones, begin, end, signal_start, template=None):
     """Place syllables inside an LRC line when acoustic word recognition fails.
 
-    Repeated lyrics reuse the normalized rhythm of an earlier verified line.
-    New lyrics combine the LRC span with local energy onsets. The third column
+    Each occurrence combines the LRC span with local energy onsets. A previous
+    occurrence can guide interior syllables within these bounds. The third column
     marks these as timing-only estimates so callers can tune them while keeping
     the evidence distinction visible in their reports.
     """
@@ -331,15 +331,6 @@ def estimated_landmarks(wave, rate, phones, begin, end, signal_start, template=N
         right = min(duration, left+minimum)
     if right-left < .12:
         return None
-
-    if template is not None and len(template) == count:
-        source = np.asarray(template, dtype=float)
-        span = source[-1] - source[0]
-        if np.isfinite(source).all() and span > .05:
-            normalized = (source-source[0])/span
-            times = left + normalized*(right-left)
-            times[0], times[-1] = left+.025, right-.025
-            return np.column_stack((times, np.full(count, .18), np.ones(count)))
 
     hop = max(1, round(.005*rate))
     frames = wave[:len(wave)//hop*hop].reshape(-1, hop)
@@ -378,6 +369,18 @@ def estimated_landmarks(wave, rate, phones, begin, end, signal_start, template=N
     estimated[0] = max(left+.025, estimated[0])
     if np.any(np.diff(estimated) <= 0):
         return None
+    # A syllable landmark is inside a vowel. Stretching the first and last
+    # landmarks to the LRC boundaries would erase the pickup and release.
+    if template is not None and count > 2:
+        source = np.asarray(template, dtype=float)
+        if (source.shape == (count,) and np.isfinite(source).all()
+                and np.all(np.diff(source) > 0) and source[-1]-source[0] > .05):
+            rhythm = (source-source[0])/(source[-1]-source[0])
+            mapped = estimated[0] + rhythm*(estimated[-1]-estimated[0])
+            # Reject a folded or crowded rhythm, and respect a local change of phrasing.
+            if (np.all(np.diff(mapped) >= minimum_gap)
+                    and np.max(np.abs(mapped-estimated)) <= min(.14, interval*.45)):
+                estimated[1:-1] = mapped[1:-1]
     return np.column_stack((estimated, np.full(count, .18), np.ones(count)))
 
 

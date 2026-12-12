@@ -74,6 +74,9 @@ class PublicWorker(unittest.TestCase):
                 result = cover_job.handle("status", {"scope": scope, "jobId": finished,
                                                      "route": collect, "collect": True})
                 self.assertTrue(result["deliveryRouteBound"])
+                restore.assert_called_once()
+                collect_key = cover_job.hash_parts(account, route["to"], collect["replyToId"])
+                cover_job.handle("delivery-status", {"scope": scope, "jobId": finished, "routeKey": collect_key})
                 self.assertEqual(restore.call_count, 2)
                 self.assertEqual(start.call_count, 1)
 
@@ -311,9 +314,16 @@ class PublicWorker(unittest.TestCase):
             template=np.array([5.0, 5.25, 5.6]),
         )
         self.assertIsNotNone(repeated)
-        self.assertAlmostEqual(repeated[0,0], 1.025, places=3)
-        self.assertAlmostEqual(repeated[-1,0], 2.475, places=3)
+        np.testing.assert_allclose(repeated[[0,-1],0], marks[[0,-1],0])
+        self.assertAlmostEqual((repeated[1,0]-repeated[0,0])/(repeated[-1,0]-repeated[0,0]), .25/.6)
         self.assertTrue(np.all(np.diff(repeated[:,0]) > 0))
+        for bad in [[1,1.001,2], [2,1,3], [0,float("nan"),1], [0,1], [0,.85,1]]:
+            local = estimated_landmarks(wave,rate,phones,1.,2.5,0.,template=bad)
+            np.testing.assert_allclose(local,marks)
+        for short in (phones[:1], phones[:2]):
+            earlier = np.arange(len(short), dtype=float)
+            local = estimated_landmarks(wave,rate,short,1.,2.5,0.)
+            np.testing.assert_allclose(estimated_landmarks(wave,rate,short,1.,2.5,0.,earlier),local)
 
     def set_legacy_source(self, base, requested, *, embedded_id=None):
         folder = base / "downloads" / requested
@@ -572,10 +582,18 @@ class PublicWorker(unittest.TestCase):
                     patch.object(separation, "separate", side_effect=split) as split_mock, \
                     patch.object(freevc, "convert_on_cpu", side_effect=convert) as convert_mock, \
                     redirect_stdout(StringIO()) as reports:
-                worker.make_cover(args)
-                worker.make_cover(args)
+                with patch.object(worker, "delivery_media_lock", wraps=worker.delivery_media_lock) as publication:
+                    worker.make_cover(args)
+                    worker.make_cover(args)
+                    publication.assert_called_once()
+                    target = publication.call_args.args[0]
+                    expected = target.read_bytes()
+                    target.write_bytes(b"damaged")
+                    worker.make_cover(args)
+                    self.assertEqual(publication.call_count, 2)
+                    self.assertEqual(target.read_bytes(), expected)
                 results = [json.loads(line) for line in reports.getvalue().splitlines() if line.startswith("{")]
-                self.assertEqual([r["finished_cache_hit"] for r in results], [False, True])
+                self.assertEqual([r["finished_cache_hit"] for r in results], [False, True, True])
                 split_mock.assert_called_once()
                 convert_mock.assert_called_once()
             mp3, = (media / "outbound/song-cover").glob("*.mp3")

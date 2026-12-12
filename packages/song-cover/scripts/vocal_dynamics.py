@@ -10,6 +10,7 @@ import soundfile as sf
 
 HOP_S = .010
 WINDOW_S = .045
+MAX_GAIN_CHANGE_DB = .5  # Per 10 ms analysis hop.
 
 
 def _weighted_levels(path):
@@ -69,6 +70,20 @@ def _activity(level):
     audible = level[level > -80.]
     ceiling = np.percentile(audible, 86) if len(audible) else -80.
     return np.clip((level - max(-68., ceiling - 36.)) / 12., 0., 1.)
+
+
+def _limit_gain_rate(gain_db):
+    def follow(curve):
+        limited = np.empty_like(curve)
+        limited[0] = curve[0]
+        for index in range(1, len(curve)):
+            previous = limited[index - 1]
+            change = curve[index] - previous
+            limited[index] = previous + max(-MAX_GAIN_CHANGE_DB, min(change, MAX_GAIN_CHANGE_DB))
+        return limited
+
+    # Use both directions so a large correction cannot make the gain lag the lyric.
+    return (follow(gain_db) + follow(gain_db[::-1])[::-1]) / 2.
 
 
 def _write_gain(dry, output, times, gain_db):
@@ -138,8 +153,11 @@ def apply_vocal_dynamics(dry: Path, guide: Path, markers: list, output: Path) ->
             stress = np.interp(times, sung, np.clip(anchor_db, -10., 10.))
             local = (1.-weight)*local + weight*stress
         gain = _smooth(np.clip(.82*local, -7., 6.), 1.5) * activity
-        # Hold quiet frames at unity; never raise a breath/noise into a word.
-        gain = np.minimum(gain, 6. * np.clip((spoken_db+56.) / 15., 0., 1.))
+        # Keep the quiet-frame ceiling after smoothing as well, since nearby
+        # voiced frames can otherwise raise the noise or breath between words.
+        quiet_ceiling = 6. * np.clip((spoken_db+56.) / 15., 0., 1.)
+        gain = np.minimum(_limit_gain_rate(np.minimum(gain, quiet_ceiling)), quiet_ceiling)
+        gain[activity == 0.] = 0.
         report.update(relative_mae_before_db=round(float(np.mean(abs(difference[comparable]))), 2),
                       estimated_relative_mae_after_db=round(float(np.mean(
                           abs((difference-gain)[comparable]))), 2))

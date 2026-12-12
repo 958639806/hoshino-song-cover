@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildJsonPluginConfigSchema, definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { isDeepStrictEqual } from "node:util";
 import { coverPrompt, coverReplyRules, prepareCover, submitCoverOnce, selectCoverSong, offerSpokenChoices,
-  markPaidVoiceConfirmation, songSourceHelp } from "./cover-dialog.js";
+  markPaidVoiceConfirmation, stageRepeatShareReply, songSourceHelp } from "./cover-dialog.js";
 import { intentModelSchema, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
 import { bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute, registerQqCoverOrigins,
   deliverQqCover, deliverQqCoverFailure as deliverQqCoverText, sendQqCoverUpdate,
@@ -89,10 +89,17 @@ function hooks(api) {
   };
   registerQqCoverOrigins(api);
   api.on("before_prompt_build",(event,ctx)=>{
-    const requester=bindQqCoverPrompt(event,ctx);
-    if (api.config?.plugins?.entries?.["hoshino-song-cover"]?.enabled === true) return;
+    const ordinaryEnabled = api.config?.plugins?.entries?.["hoshino-song-cover"]?.enabled === true;
+    const musicReviewEnabled = api.config?.plugins?.entries?.["hoshino-music-review"]?.enabled === true;
+    let shareReply;
+    const requester=bindQqCoverPrompt(event,ctx, ordinaryEnabled ? undefined : actor => {
+      shareReply = stageRepeatShareReply({...ctx, requester:actor}, musicReviewEnabled);
+    });
+    if (ordinaryEnabled) return;
     if ([ctx.requester?.channel,ctx.channel,ctx.messageProvider,ctx.channelId].includes("qqbot")) {
-      return {prependSystemContext:coverReplyRules, appendContext:coverPrompt(requester ? {...ctx,requester} : ctx)};
+      const rules = coverReplyRules(musicReviewEnabled);
+      const prependSystemContext = shareReply ? `当前 QQ 消息只分享了刚刚翻唱的同一首歌曲。直接回复「${shareReply}」。\n${rules}` : rules;
+      return {prependSystemContext, appendContext:coverPrompt(requester ? {...ctx,requester} : ctx)};
     }
   });
   api.on("before_tool_call",(event,ctx)=>{

@@ -205,6 +205,78 @@ test("ordinary recovery uses a route-bound worker operation for delivery polling
   ]);
 });
 
+test("a fast ordinary failure is sent once by the durable delivery watcher", {timeout:5000}, async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const sessionKey = "agent:main:main", accountId = "failure-recovery", senderId = "a".repeat(32);
+  const to = "qqbot:c2c:" + senderId, messageId = "ordinary-fast-failure", runId = "fast-failure";
+  const platformId = "qq-confirmed-failure", error = "测试渲染失败";
+  const jobId = "a".repeat(24), sends = [];
+  let state = "pending", request;
+  const finalized = Promise.withResolvers();
+  const {ops} = mockWorker(t, (op, payload) => {
+    const job = {jobId,state:"failed",error,deliveryParts:{failure:state}};
+    if (op === "submit") {
+      request = payload;
+      return {reply:{...job,deliveryRouteBound:true}};
+    }
+    if (op === "list-deliveries") {
+      const deliveries = request && state === "pending" ? [{scope:request.scope,jobId,route:request.route}] : [];
+      return {reply:{deliveries}};
+    }
+    if (op === "delivery-status") return {reply:{...job,deliveryReadyParts:state === "pending" ? ["failure"] : []}};
+    if (op === "begin-delivery") {
+      assert.equal(state,"pending");
+      state = "sending";
+      return {reply:{claimed:true}};
+    }
+    if (op === "finish-delivery") {
+      assert.equal(state,"sending");
+      assert.equal(payload.outcome,"sent");
+      assert.equal(payload.messageId,platformId);
+      state = "sent";
+      finalized.resolve();
+      return {reply:{updated:true}};
+    }
+    assert.notEqual(op,"claim-failure");
+  });
+  const p = host(ordinary);
+  p.api.runtime.channel.outbound.loadAdapter = async () => ({bindSongCoverDelivery(route) {
+    assert.equal(route.replyToId,messageId);
+    return {current:()=>true, async sendText(text, reply) {
+      assert.equal(reply,true);
+      sends.push(text);
+      return {id:platformId};
+    }};
+  }});
+  t.after(() => p.api.service.stop());
+  p.api.service.start();
+  const text = "用普通版整曲翻唱网易云 11001。";
+  const ingress = {channelId:"qqbot",accountId,sessionKey,conversationId:to};
+  receive(p,{senderId,messageId,timestamp:Date.now(),content:text,metadata:{originatingTo:to}},ingress);
+  const sourceId = "channel-user:v1:" + createHash("sha256").update(JSON.stringify(["qqbot",accountId,to,messageId])).digest("hex");
+  const requester = {channel:"qqbot",accountId,senderId,sourceMessageId:messageId,trigger:"user"};
+  const ctx = {sessionKey,runId,accountId,senderId,channel:"qqbot",requester};
+  p.hooks.before_prompt_build({currentUserMessageId:sourceId},ctx);
+  const args = {mode:"ordinary",song:"11001",full:true};
+  const callId = "ordinary-failure-call";
+  const hook = p.hooks.before_tool_call({toolName:"hoshino_song_cover",params:args,toolCallId:callId},ctx);
+  assert.notEqual(hook?.block,true);
+  const tool = p.api.createTool({agentId:"main",sessionKey,runId,requesterSenderId:senderId,
+    agentAccountId:accountId,deliveryContext:{channel:"qqbot",accountId,to}});
+  const foreground = await tool.execute(callId,args);
+  assert.equal(foreground.details.state,"failed");
+  assert.match(foreground.content[0].text,/翻唱失败/u);
+  assert.ok(!foreground.content[0].text.includes(error));
+  assert.deepEqual(sends,[]);
+  t.mock.timers.tick(100);
+  await finalized.promise;
+  t.mock.timers.tick(30_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sends.length,1);
+  assert.ok(sends[0].includes(error));
+  assert.equal(ops.filter(({op})=>op === "begin-delivery").length,1);
+});
+
 test("two QQ group members retain separate drafts and only their own choices can submit",async t=>{
   const accountId="group-draft-isolation", group="same-group", to="qqbot:group:"+group;
   const sessionKey=`agent:main:qqbot:${accountId}:group:${group}`, sessionId="group-draft-generation";

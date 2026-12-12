@@ -17,11 +17,12 @@ registerHooks({resolve(s,c,next){
   if(s==="./qq-completion.js")return shim(`export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;
     export const hasUnavailableQqVoiceTranscript=()=>false,followsQqCoverInput=()=>false;
     export const previousQqCoverText=()=>undefined;
+    export const readQqCoverMergedLeadIn=()=>[];
     export const readQqCoverUtterance=s=>globalThis.fishTestUtterances.get(s.rawSourceId || s.requester.sourceMessageId);
     export const newerQqCoverInputs=()=>[];
     export const hasUnreadableVoiceAfter=()=>false,readQqCoverGroupContext=()=>({});
     export const qqCoverDraftIdentity=s=>JSON.stringify([s.sessionKey,s.requester.accountId,s.requester.senderId,s.sessionId]);
-    export const rememberQqCoverReceipt=()=>{},qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
+    export const rememberQqCoverReceipt=()=>{},rememberQqCoverShareReply=()=>false,qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
     export const registerQqCoverOrigins=(a,f)=>{a.received=f};
     export function captureQqCompletionRoute(t,s){return {sessionKey:s.sessionKey,accountId:s.requester.accountId,senderId:s.requester.senderId,replyToId:s.requester.sourceMessageId,to:'qqbot:group:abc123'}}
     export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value);

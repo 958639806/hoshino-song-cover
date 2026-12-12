@@ -84,6 +84,7 @@ const bridge=process[Symbol.for("openclaw.hoshino-song-cover.qq-source-turns.v2"
 };
 const directRuns=process[Symbol.for("openclaw.hoshino-song-cover.qq-direct-runs.v1")] ??= new Map();
 const coverReceipts=process[Symbol.for("openclaw.hoshino-song-cover.qq-reply-receipts.v1")] ??= new Map();
+const groupCoverPrompts=process[Symbol.for("openclaw.hoshino-song-cover.qq-group-prompt-receipts.v1")] ??= new Map();
 const directRunKey=(account,sender,runId)=>JSON.stringify([account,sender.toLowerCase(),runId]);
 function remember(map,key,value) {
   map.delete(key);
@@ -105,7 +106,7 @@ function promptActor(ctx,origin) {
     [ctx.channel,ctx.messageProvider].every(c=>!c || c==="qqbot") &&
     (!ctx.trigger || ctx.trigger==="user");
 }
-export function bindQqCoverPrompt(event,ctx) {
+export function bindQqCoverPrompt(event,ctx,onBound) {
   if (!isId(ctx.runId) || !isId(ctx.sessionKey)) return;
   function bind(id, rawMessageId, current) {
     const receiptKey=bridge.admissions.get(id), origin=verifiedOrigin(receiptKey);
@@ -118,8 +119,10 @@ export function bindQqCoverPrompt(event,ctx) {
       rememberRun(directRunKey(origin.accountId,origin.senderId,ctx.runId),receiptKey,directRuns,proof);
       if (rawMessageId) rememberRun(directRunKey(origin.accountId,origin.senderId,rawMessageId),receiptKey,directRuns,proof);
     }
-    return {channel:"qqbot",trigger:"user",accountId:origin.accountId,senderId:origin.senderId,
+    const requester = {channel:"qqbot",trigger:"user",accountId:origin.accountId,senderId:origin.senderId,
       sourceMessageId:origin.replyToId,sourceSessionKey:origin.sessionKey,sourceSessionId:ctx.sessionId};
+    onBound?.(requester);
+    return requester;
   }
   if (!ctx.siteObserveQQCoverCommit) return bind(event.currentUserMessageId);
   // The embedded harness can build the prompt before the transcript append.
@@ -164,10 +167,44 @@ export function hasUnavailableQqVoiceTranscript({requester,rawSourceId,sessionKe
   return Boolean(coverOrigin({requester,rawSourceId,sessionKey})?.voiceTranscriptUnavailable);
 }
 
-function coverOrigin({requester,rawSourceId,sessionKey}) {
+function coverOrigin({requester,rawSourceId,sessionKey,previousOf}) {
   if (requester?.channel !== "qqbot" || !rawSourceId) return;
+  if (previousOf) {
+    const parent = coverOrigin({requester,rawSourceId:previousOf,sessionKey});
+    if (parent?.mergedHistoryIncomplete) return;
+    const previous = mergedCoverSources(parent).find(source => source.replyToId === rawSourceId);
+    if (!previous) return;
+    const received = origins.get(keyFor(requester.accountId,rawSourceId));
+    if (!received) return previous;
+    if (!received.conflict && received.to === previous.to && sameSession(received.sessionKey,previous) &&
+        sameId(received.senderId,previous.senderId) && received.receivedAt === previous.receivedAt &&
+        isDeepStrictEqual(received.utterance,previous.utterance)) return previous;
+    return;
+  }
   const origin = verifiedOrigin(keyFor(requester.accountId,rawSourceId));
   if (origin && sameSession(sessionKey,origin) && sameId(requester.senderId,origin.senderId)) return origin;
+}
+
+function mergedCoverSources(origin) {
+  return origin?.previous ? [...(origin.earlier ?? []), origin.previous] : [];
+}
+
+export function readQqCoverMergedLeadIn(snapshot) {
+  const parentId = snapshot.previousOf ?? snapshot.rawSourceId;
+  const parent = coverOrigin({...snapshot, rawSourceId:parentId, previousOf:undefined});
+  if (!parent || parent.mergedHistoryIncomplete) return null;
+  const sources = mergedCoverSources(parent);
+  if (!sources.length) return [];
+  const boundary = snapshot.previousOf ? sources.findIndex(source => source.replyToId === snapshot.rawSourceId) : sources.length;
+  if (boundary < 0) return null;
+  const leadIn = [];
+  for (const source of sources.slice(0,boundary)) {
+    const input = {...snapshot, rawSourceId:source.replyToId, previousOf:parentId, receivedAt:source.receivedAt};
+    const utterance = readQqCoverUtterance(input);
+    if (!utterance) return null;
+    leadIn.push([input,utterance]);
+  }
+  return leadIn;
 }
 
 export function qqCoverDraftIdentity(snapshot) {
@@ -210,11 +247,34 @@ function qqOriginsBetween(earlier, before, includeOrigin) {
 
 export function newerQqCoverInputs(snapshot, beforeSourceId) {
   const earlier = coverOrigin(snapshot);
-  const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId});
+  const before = beforeSourceId && coverOrigin({...snapshot,rawSourceId:beforeSourceId,previousOf:undefined});
   if (!earlier || (beforeSourceId && !before)) return [];
-  return qqOriginsBetween(earlier, before, origin => sameId(origin.senderId, earlier.senderId) &&
-    (origin.utterance || origin.textUnavailable))
-    .map(origin => ({...snapshot, rawSourceId:origin.replyToId, receivedAt:origin.receivedAt}));
+  const direct = qqOriginsBetween(earlier, before, origin => sameId(origin.senderId, earlier.senderId) &&
+    (origin.utterance || origin.textUnavailable));
+  const known = new Set(direct.map(origin => origin.replyToId));
+  const linkedInputs = new Map();
+  const parents = before ? [...direct,before] : direct;
+  for (const parent of parents) {
+    for (const previous of mergedCoverSources(parent)) {
+      if (previous.replyToId === earlier.replyToId || before?.replyToId === previous.replyToId ||
+          previous.receivedAt < earlier.receivedAt || !sameId(parent.senderId,earlier.senderId)) continue;
+      const scoped = {...snapshot, rawSourceId:previous.replyToId, previousOf:parent.replyToId,
+        receivedAt:previous.receivedAt};
+      if (parent.earlier || !known.has(previous.replyToId) || !coverOrigin(scoped)) {
+        linkedInputs.set(previous.replyToId,scoped);
+      }
+    }
+  }
+  const inputs = [];
+  for (const parent of parents) {
+    for (const previous of mergedCoverSources(parent)) {
+      const linked = linkedInputs.get(previous.replyToId);
+      if (linked?.previousOf === parent.replyToId) inputs.push(linked);
+    }
+    if (parent !== before && !linkedInputs.has(parent.replyToId)) inputs.push({...snapshot, rawSourceId:parent.replyToId,
+      receivedAt:parent.receivedAt, previousOf:undefined});
+  }
+  return inputs.sort((left,right) => left.receivedAt - right.receivedAt);
 }
 
 export function readQqCoverGroupContext(snapshot, earlierId) {
@@ -225,36 +285,56 @@ export function readQqCoverGroupContext(snapshot, earlierId) {
   const groupReplyContext = qqOriginsBetween(earlier, current, origin => !origin.conflict &&
     origin.utterance?.kind === "text" && !sameId(origin.senderId, current.senderId))
     .slice(-4).map(origin => origin.utterance.text.slice(0, 512));
-  const quoted = current.quotedSourceId && verifiedOrigin(keyFor(current.accountId, current.quotedSourceId));
-  const peerReply = quoted && quoted.to === current.to && quoted.sessionKey === current.sessionKey &&
-    quoted.receivedAt <= current.receivedAt && !sameId(quoted.senderId, current.senderId);
-  return {...(groupReplyContext.length ? {groupReplyContext} : {}),
-    ...(peerReply ? {groupReplyTarget:quoted.utterance?.kind === "text" ? quoted.utterance.text.slice(0, 512) : true} : {})};
+  const context = groupReplyContext.length ? {groupReplyContext} : {};
+  if (!current.quotedSourceId) return context;
+  const key = keyFor(current.accountId, current.quotedSourceId);
+  const quoted = verifiedOrigin(key);
+  if (quoted?.to === current.to && quoted.sessionKey === current.sessionKey && quoted.receivedAt <= current.receivedAt) {
+    if (sameId(quoted.senderId, current.senderId)) return context;
+    if (quoted.utterance?.kind !== "text") return {...context, groupReplyUnresolved:true};
+    return {...context, groupReplyTarget:quoted.utterance.text.slice(0, 512)};
+  }
+  const prompt = groupCoverPrompts.get(key);
+  if (prompt?.sourceId === earlierId && prompt.to === current.to && prompt.sessionKey === current.sessionKey &&
+      sameId(prompt.senderId, current.senderId) && prompt.at <= current.receivedAt && recentReceipt(prompt.at)) return context;
+  return {...context, groupReplyUnresolved:true};
 }
 
-function precedingQqCoverOrigin(current, earliest = 0) {
-  const peers = [...origins.values()].filter(origin =>
+function recentQqCoverPeers(current, earliest = 0) {
+  return [...origins.values()].filter(origin =>
     origin.accountId === current.accountId && origin.to === current.to &&
     sameSession(current.sessionKey,origin) && origin.receivedAt >= earliest);
-  if (peers.at(-1) === current) return peers.at(-2);
 }
 
 export function followsQqCoverInput(snapshot, earlierId) {
   const current = coverOrigin(snapshot);
   const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
-  return Boolean(current && earlier && current.to === earlier.to &&
-    current.receivedAt >= earlier.receivedAt && precedingQqCoverOrigin(current, earlier.receivedAt) === earlier);
+  if (!current || !earlier || current.to !== earlier.to || current.receivedAt < earlier.receivedAt) return false;
+  if (current.mergedHistoryIncomplete || (current.previous && current.previous.replyToId !== earlierId)) return false;
+  const peers = recentQqCoverPeers(current, earlier.receivedAt);
+  return peers.at(-1) === current && peers.at(-2) === earlier;
 }
 
 export function previousQqCoverText(snapshot, {matchReply = false} = {}) {
   const current = coverOrigin(snapshot);
-  if (!current) return;
-  const earlier = precedingQqCoverOrigin(current);
+  if (!current || current.mergedHistoryIncomplete) return;
+  const peers = recentQqCoverPeers(current);
+  if (peers.at(-1) !== current) return;
+  const preceding = peers.at(-2);
+  const linked = current.previous;
+  // The connector knows the order inside its merge even when QQ reports
+  // identical timestamps. An incompatible independently captured event vetoes
+  // the link instead of letting us select a different historical song.
+  if (linked && preceding && preceding.replyToId !== linked.replyToId &&
+      preceding.receivedAt > linked.receivedAt) return;
+  if (linked && !coverOrigin({...snapshot, rawSourceId:linked.replyToId, previousOf:current.replyToId})) return;
+  const earlier = linked ?? preceding;
   if (earlier?.utterance?.kind !== "text" || earlier.conflict || earlier.voiceTranscriptUnavailable ||
       earlier.receivedAt < current.receivedAt - 90_000 || earlier.receivedAt > current.receivedAt ||
       (matchReply && current.quotedSourceId && current.quotedSourceId !== earlier.replyToId) ||
       !sameId(earlier.senderId,current.senderId)) return;
-  return {...snapshot, rawSourceId:earlier.replyToId, receivedAt:earlier.receivedAt};
+  return {...snapshot, rawSourceId:earlier.replyToId, receivedAt:earlier.receivedAt,
+    ...(earlier === linked ? {previousOf:current.replyToId} : {})};
 }
 
 export function hasUnreadableVoiceAfter(snapshot) {
@@ -327,6 +407,21 @@ function indexAdmission(record,key,event) {
 }
 
 export function registerQqCoverOrigins(api) {
+  api.on("message_sent", (event, ctx) => {
+    if (ctx.channelId !== "qqbot" || event.success !== true || !isId(ctx.accountId) || !isId(event.messageId)) return;
+    const sessionKey = event.sessionKey || ctx.sessionKey, runId = event.runId || ctx.runId;
+    if (!isId(sessionKey) || !isId(runId)) return;
+    const proof = bridge.runs.get(keyFor(sessionKey, runId));
+    if (typeof proof === "object" && proof && !proof.current()) return;
+    const origin = verifiedOrigin(typeof proof === "object" && proof ? proof.receiptKey : proof);
+    if (!origin?.to.startsWith("qqbot:group:") || origin.sessionKey !== sessionKey ||
+        origin.accountId !== ctx.accountId || !sameTarget(event.to, origin.to)) return;
+    const receipt = currentCoverReceipt(origin.accountId, sessionKey, runId);
+    if (!receipt || receipt.route.replyToId !== origin.replyToId || receipt.text !== event.content ||
+        !["missing", "needs_song", "needs_range", "awaiting_confirmation"].includes(receipt.kind)) return;
+    remember(groupCoverPrompts, keyFor(origin.accountId, event.messageId),
+      {to:origin.to, sessionKey, senderId:origin.senderId, sourceId:origin.replyToId, at:origin.receivedAt});
+  });
   api.on("message_received", (e, ctx) => {
     if (ctx.channelId !== "qqbot" || !recentReceipt(e.timestamp)) return;
     const record = {
@@ -339,6 +434,32 @@ export function registerQqCoverOrigins(api) {
     if (isId(reply) && reply !== record.replyToId) record.quotedSourceId = reply;
     const accepted = process[utteranceReader]?.(e, ctx);
     record.utterance = coverUtterance(accepted);
+    if (record.utterance?.kind === "text" && record.to.startsWith("qqbot:c2c:")) {
+      const previous = accepted.previous;
+      const earlier = accepted.earlier;
+      if (accepted.mergedHistoryIncomplete === true || (earlier !== undefined &&
+          (!Array.isArray(earlier) || earlier.length < 1 || earlier.length > 3))) {
+        record.mergedHistoryIncomplete = true;
+      } else if (previous || earlier) {
+        const sources = [...(earlier ?? []),previous];
+        const seen = new Set([record.replyToId]);
+        let last = record.receivedAt - 90_000;
+        const valid = sources.every(source => {
+          if (!isId(source?.messageId) || seen.has(source.messageId) || !Number.isFinite(source.timestamp) ||
+              source.timestamp < last || source.timestamp > record.receivedAt ||
+              !validUtteranceText(source.text) || source.text !== source.text.trim()) return false;
+          seen.add(source.messageId);
+          last = source.timestamp;
+          return true;
+        });
+        if (valid) {
+          const merged = sources.map(source => ({...record, replyToId:source.messageId, receivedAt:source.timestamp,
+            utterance:Object.freeze({kind:"text",text:source.text})}));
+          record.previous = merged.pop();
+          if (merged.length) record.earlier = merged;
+        } else if (earlier) record.mergedHistoryIncomplete = true;
+      }
+    }
     record.voiceTranscriptUnavailable = unavailableVoiceTranscript(e, e.messageId, accepted, record.utterance);
     record.textUnavailable = !record.utterance && !record.voiceTranscriptUnavailable &&
       unavailableText(e, e.messageId, accepted);
@@ -354,8 +475,16 @@ export function registerQqCoverOrigins(api) {
       if ((prior.voiceTranscriptUnavailable && record.utterance) ||
           (record.voiceTranscriptUnavailable && prior.utterance)) prior.conflict = true;
       if (prior.quotedSourceId && record.quotedSourceId && prior.quotedSourceId !== record.quotedSourceId) prior.conflict = true;
+      if (prior.previous && record.previous && !isDeepStrictEqual(prior.previous,record.previous)) prior.conflict = true;
+      if (prior.utterance && record.utterance && (prior.earlier || record.earlier ||
+          prior.mergedHistoryIncomplete || record.mergedHistoryIncomplete) &&
+          (!isDeepStrictEqual(prior.earlier,record.earlier) ||
+            prior.mergedHistoryIncomplete !== record.mergedHistoryIncomplete)) prior.conflict = true;
+      if (prior.mergedHistoryIncomplete || record.mergedHistoryIncomplete) prior.mergedHistoryIncomplete = true;
       prior.utterance ??= record.utterance;
       prior.quotedSourceId ??= record.quotedSourceId;
+      prior.previous ??= record.previous;
+      prior.earlier ??= record.earlier;
       prior.voiceTranscriptUnavailable ||= record.voiceTranscriptUnavailable;
       prior.textUnavailable = !prior.utterance && (prior.textUnavailable || record.textUnavailable);
       if (!prior.conflict) indexAdmission(prior,key,e);
@@ -445,11 +574,24 @@ export function rememberQqCoverReceipt(route, result) {
   const candidateList = result.kind === "needs_song" && result.songIds?.length > 0;
   const missingOptions = result.kind === "missing" && result.pendingFields === true;
   if ((candidateList || missingOptions ||
-       ["cancelled","collection_cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft","multiple_songs","started","failed"].includes(result.kind)) && validRoute(route) &&
+       ["cancelled","collection_cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft","multiple_songs","awaiting_confirmation","started","failed","succeeded"].includes(result.kind)) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});
   }
+}
+
+export function rememberQqCoverShareReply(snapshot, orderedSourceId, text) {
+  const origin = coverOrigin(snapshot);
+  if (!origin?.to.startsWith("qqbot:c2c:") || origin.quotedSourceId || origin.previous ||
+      origin.mergedHistoryIncomplete || !isId(snapshot.runId)) return false;
+  const peers = recentQqCoverPeers(origin,origin.receivedAt - 90_000);
+  const previous = peers.at(-2);
+  if (peers.at(-1) !== origin || (previous && (previous.replyToId !== orderedSourceId || previous.conflict))) return false;
+  const route = {...origin, sourceMessageId:origin.replyToId, runId:snapshot.runId};
+  const key = keyFor(route.accountId,route.runId);
+  if (!coverReceipts.has(key)) remember(coverReceipts,key,{route,kind:"share_only",text,at:Date.now()});
+  return true;
 }
 
 function currentCoverReceipt(accountId, sessionKey, runId) {
@@ -462,7 +604,13 @@ function currentCoverReceipt(accountId, sessionKey, runId) {
     return;
   }
   const {route}=reply;
-  const origin=verifiedOrigin(keyFor(accountId,route.replyToId));
+  const receiptKey = keyFor(accountId,route.replyToId);
+  if (reply.kind === "share_only") {
+    const exact = bridge.runs.get(keyFor(sessionKey,runId));
+    const binding = exact === undefined ? directRuns.get(directRunKey(accountId,route.senderId,runId)) : exact;
+    if (binding !== receiptKey && (binding?.receiptKey !== receiptKey || !binding.current())) return;
+  }
+  const origin=verifiedOrigin(receiptKey);
   if (origin && sameSession(sessionKey,origin) && origin.to===route.to &&
       sameId(origin.senderId,route.senderId)) return reply;
 }
@@ -478,7 +626,8 @@ export function qqCoverToolReply(event,ctx) {
   const r=resolveQqCoverRequester(ctx,runId), {route,text}=reply;
   if (!r || !sameId(r.senderId,route.senderId) || r.sourceMessageId!==route.sourceMessageId) return;
   if (coverTool) {
-    if (args?.action!=="cancel" || !["cancelled","submission_pending"].includes(reply.kind)) {
+    if (reply.kind!=="share_only" &&
+        (args?.action!=="cancel" || !["cancelled","submission_pending"].includes(reply.kind))) {
       coverReceipts.delete(keyFor(route.accountId,runId));
     }
     return;

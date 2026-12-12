@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { followsQqCoverInput, hasUnreadableVoiceAfter, hasUnavailableQqVoiceTranscript, previousQqCoverText,
-  newerQqCoverInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverUtterance } from "./qq-completion.js";
+  newerQqCoverInputs, qqCoverDraftIdentity, readQqCoverGroupContext, readQqCoverMergedLeadIn,
+  readQqCoverUtterance, rememberQqCoverShareReply } from "./qq-completion.js";
 import { containsCoverUrl, isDecimalSong, normalizeNeteaseSongReference, numericSongId, reviewCoverIntent, singleNeteaseSongLink,
   reviewableCoverOptions, songSourceSchema } from "./intent-review.js";
 
@@ -18,7 +19,15 @@ const interruptedCover = {
   kind:"needs_continuation",
   text:"刚才有一条语音没听清。先保留已选的歌和设置。还想继续这次翻唱的话，可以在回复里一起告诉我你的选择或更改。",
 };
-export const coverReplyRules = "QQ 翻唱的歌名、模式和其他选项必须用翻唱工具记录。只要本轮明确在回答机器人刚问的点歌选项，先调用对应翻唱工具，仅传用户给出的选项，即使还有其他待选项。等本轮工具回执再说已记录或已受理。问价、引用和无关聊天照常回答。";
+export function coverReplyRules(musicReviewEnabled) {
+  return [
+    "只有本轮翻唱工具的回执能说明翻唱任务的编号、范围、状态或是否送达。已受理的任务不再等歌曲，不用旧回执回答新的分享。",
+    "只要本轮明确在回答待定的点歌选项，回复前先用对应工具记录本轮给出的选项，即使还缺其他项。问价、引用和无关聊天照常回答。",
+    musicReviewEnabled ?
+      "本轮的明确要求优先。先从整条消息区分主动分析与纯分享。用户说‘纯分享，不用分析’、‘只分享，不用点评’或同义的话时，只用文字回应，不调用任何分析工具。例子：‘纯分享，不用分析。’加网易云单曲链接就是纯分享，不启动后台音乐点评，也不调用空参数。\n紧接本人明确提出但尚未给歌的翻唱请求，或正在补本人已核验的翻唱曲目时，继续翻唱。已经受理的旧翻唱不构成新的点歌请求。没有其他用途或相关翻唱语境时，单独分享的歌曲链接（含网易云 App 分享文案）或音乐文件，默认调用一次 hoshino_music_review 做后台点评。本轮没有指定点评内容时，用空参数 {} 调用，禁止传空的 question 或沿用上一轮的讨论。用户本轮有具体问题时才填写非空 question。用本条消息的音源，等实际工具回执再回复。工具在目录里时用 tool_describe 和 dispatch_action。普通 QQ 语音、视频、歌单或包含链接的无关聊天不能套用这条默认规则。" :
+      "只分享网易云歌曲且没有接续点歌时，按分享回应，不提旧任务。",
+  ].join("\n");
+}
 const guidance = [
   "理解本轮 QQ 发言的意思，包括语音转写和不同语言的自然表达。只有当前点歌人要求现在制作，或明确回答本人一项待定点歌设置时，才调用下单工具。聊天、询价、条件付费、假设、引用、转发和延后只用文字回复。只有明确要求取消本人当前的待定点歌时才传 action=cancel，引用或一句带否定的点歌示例不能当作取消。没有待定点歌时，单发「付费」「普通」「第一个」「可以」等短答按聊天处理，不调用翻唱工具，也不追问歌名或翻唱设置。",
   "Read the whole QQ message before deciding on a tool. If the user only agrees to make a cover below a price or on another condition, answer without a tool call. If the user withdraws the same message's request and there is no pending draft, acknowledge without a tool call. If the user chooses a recording from another service, ask for NetEase or permission to search by title before calling a cover tool. If start is negative or preview duration is zero or negative, ask for a valid value before calling. These rules apply in every language.",
@@ -109,6 +118,22 @@ function candidateRange(draft) {
   return range ? ` 语音里的范围是「${range}」。选歌时也可以直接用文字确认或更正范围。` : "";
 }
 
+export function stageRepeatShareReply(ctx, musicReviewEnabled) {
+  if (musicReviewEnabled) return;
+  const actor = identity(ctx);
+  const draft = actor && read(state.drafts,actor);
+  const sourceId = recentSource(ctx);
+  if (!draft?.closed || !draft.sourceId || draft.sourceId === sourceId ||
+      !read(state.receipts,draft.source)?.jobId) return;
+  const snapshot = {...ctx, rawSourceId:sourceId};
+  const current = readQqCoverUtterance(snapshot);
+  const link = current?.kind === "text" && singleNeteaseSongLink(current.text);
+  if (!link || normalizeNeteaseSongReference(current.text) !== link) return;
+  const ordered = readQqCoverUtterance({...snapshot,rawSourceId:draft.sourceId});
+  if (ordered?.kind === "text" && singleNeteaseSongLink(ordered.text) === link &&
+      rememberQqCoverShareReply(snapshot,draft.sourceId,"收到分享。")) return "收到分享。";
+}
+
 export function coverPrompt(ctx) {
   const requester = ctx?.requester;
   if (requester?.sourceMessageId &&
@@ -169,6 +194,14 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       receivedAt === latest.receivedAt && newerQqCoverInputs({...snapshot,rawSourceId:sourceId})
         .some(input => input.rawSourceId === latest.sourceId)))) return conflict;
   const prior = latest?.closed || latest?.args?.audio ? undefined : latest;
+  if (fields.action === "new" && prior && !prior.args.song) {
+    const current = readQqCoverUtterance(snapshot);
+    const link = current?.kind === "text" && singleNeteaseSongLink(current.text);
+    if (link && normalizeNeteaseSongReference(current.text) === link &&
+        previousQqCoverText(snapshot, {matchReply:true})?.rawSourceId === prior.sourceId) {
+      fields = {...fields, action:"order"};
+    }
+  }
   const proposedAction = fields.action ?? "order";
   const submissionPending = {kind:"submission_pending", text:"上一条点歌已开始提交，暂时无法确认是否受理。这次没有取消，请查询翻唱进度。"};
   function priorSubmission() {
@@ -193,7 +226,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
   }
   const reviewDraft = proposedAction === "new" ? undefined : verifiedPrior;
   const changedSource = {kind:"unverified_intent", text:"前一条点歌消息的来源有变化。请重新发一下这首歌和所选模式。"};
-  const unconfirmedIntent = {kind:"unconfirmed_intent", text:"这次工具调用和本轮发言核验未通过。按这条消息的实际意思回复。确实在点歌时，只询问有疑问的选项。"};
+  const unconfirmedIntent = {kind:"unconfirmed_intent", text:"这次工具调用和本轮发言核验未通过，本次未保存新选项或提交任务。按这条消息的实际意思回复。确实在点歌时，只询问有疑问的选项。"};
   const confirmationOrigin = {...snapshot,rawSourceId:sourceId};
   const continuesDraft = verifiedPrior && !["new","cancel"].includes(proposedAction);
   const needsExplicitContinuation = Boolean(continuesDraft && hasUnreadableVoiceAfter({
@@ -232,10 +265,11 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       const reviewSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
       let outcome = await reviewCoverIntent(api, input, {
         ...context,
+        ...(input.previousOf ? {mergedHistoryVeto:true} : {}),
         pendingSubmission, proposal:{action:"check_pending_submission"},
       }, reviewSignal);
       let repeatsCorrection = false;
-      if (outcome === "reject" && !priorSubmission() && earlierUtterance?.kind === "text" &&
+      if (outcome === "reject" && !priorSubmission() && !input.previousOf && earlierUtterance?.kind === "text" &&
           Object.keys(repeatedOptions).length) {
         outcome = await reviewCoverIntent(api, input, {...context, pendingSubmission,
           repeatedCorrection:{currentText:currentUtterance.text, options:repeatedOptions},
@@ -271,6 +305,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     assertCurrent?.();
     if (proposedAction !== "cancel" && hasUnreadableVoiceAfter(confirmationOrigin)) return interruptedCover;
     const currentUtterance = readQqCoverUtterance(confirmationOrigin);
+    const leadIn = readQqCoverMergedLeadIn(confirmationOrigin);
+    if (leadIn === null) return changedSource;
     if (engine === "ordinary" && !prior && ["order","new"].includes(proposedAction) &&
         (proposal.mode == null || proposal.mode === "ordinary") && currentUtterance?.kind === "text" &&
         proposal.song && !proposal.songSource && !containsCoverUrl(currentUtterance.text)) {
@@ -288,7 +324,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       if (context) return context;
     }
     const interveningMessages = [...checkedIntervening.values()]
-      .filter(([, utterance, , repeatsCorrection]) => utterance.kind === "text" && !repeatsCorrection)
+      .filter(([input, utterance, , repeatsCorrection]) =>
+        !input.previousOf && utterance.kind === "text" && !repeatsCorrection)
       .slice(-4).map(([, utterance]) => utterance.text);
     const reviewContextSource = reviewDraft?.sourceId ?? previousShare?.earlier.rawSourceId;
     const groupReplyContext = currentUtterance?.kind === "text" && reviewContextSource ?
@@ -298,7 +335,8 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     const draftOptions = reviewDraft && reviewableCoverOptions(reviewDraft.args);
     const reviewedOptions = reviewDraft && {mode:reviewDraft.mode, ...draftOptions};
     const earlierApprovals = [...(reviewDraft?.approvedSources?.values() ?? [])].map(([, evidence]) => evidence);
-    const preceding = [...checkedIntervening.values()].at(-1);
+    const latestContext = [...checkedIntervening.values()].at(-1);
+    const preceding = latestContext?.[0].previousOf ? undefined : latestContext;
     let recoveredSong = false;
     let recoveredContext;
     if (proposedAction === "order" && reviewDraft && !reviewDraft.args.song &&
@@ -364,17 +402,26 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
     let outcome = await reviewCoverIntent(api, snapshot, review, signal, earlierApprovals);
     let skippedOpening;
     const originalLink = currentUtterance?.kind === "text" && singleNeteaseSongLink(currentUtterance.text);
-    if (outcome === "reject" && !prior && proposedAction === "order" && originalLink &&
+    if (outcome === "reject" && !prior && ["order","new"].includes(proposedAction) && originalLink &&
         originalLink === proposal.song && (proposal.mode == null || proposal.mode === "ordinary")) {
       const earlier = previousQqCoverText(confirmationOrigin);
-      if (earlier && earlier.rawSourceId !== latest?.sourceId) {
+      if (earlier && (proposedAction === "order" || earlier.previousOf === sourceId) &&
+          earlier.rawSourceId !== latest?.sourceId) {
         const openingContext = readQqCoverGroupContext(earlier, earlier.rawSourceId);
-        const opening = await reviewCoverIntent(api, earlier, {
-          ...openingContext, proposal:{action:"recover_link_opening"},
-        }, signal);
+        const openingProposal = {action:"recover_link_opening"};
+        let draft = Object.fromEntries(rangeNames.filter(key => proposal[key] !== undefined)
+          .map(key => [key, proposal[key]]));
+        let opening = await reviewCoverIntent(api, earlier, {...openingContext, proposal:{...openingProposal, ...draft}}, signal);
+        // A current message with its own range can follow a plain opener.
+        if (Object.keys(draft).length && opening === "reject" &&
+            normalizeNeteaseSongReference(currentUtterance.text) !== originalLink) {
+          draft = {};
+          opening = await reviewCoverIntent(api, earlier, {...openingContext, proposal:openingProposal}, signal);
+        }
         if (opening?.utterance) {
           const followUpContext = readQqCoverGroupContext(confirmationOrigin, earlier.rawSourceId);
-          outcome = await reviewCoverIntent(api, snapshot, {...review, ...followUpContext, draft:{}},
+          outcome = await reviewCoverIntent(api, snapshot, {...review, ...followUpContext, draft,
+            proposal:{...review.proposal, action:"order"}},
             signal, [opening.utterance]);
           skippedOpening = {earlier, openingContext, followUpContext, utterance:opening.utterance};
         }
@@ -408,6 +455,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       return conflict;
     }
     if (readQqCoverUtterance(confirmationOrigin) !== currentUtterance ||
+        leadIn.some(([input, original]) => readQqCoverUtterance(input) !== original) ||
         [...checkedIntervening.values()].some(([input, utterance, context]) =>
           readQqCoverUtterance(input) !== utterance ||
           !isDeepStrictEqual(context, readQqCoverGroupContext(input, verifiedPrior.sourceId)))) return changedSource;
@@ -447,6 +495,7 @@ export async function prepareCover(api, snapshot, fields, engine, { signal, asse
       }
       approvedSources.set(source, [origin, outcome.utterance]);
       contextSources = new Map(reviewDraft?.contextSources);
+      for (const evidence of leadIn) contextSources.set(evidence[0].rawSourceId,evidence);
       if (previousShare) {
         const {earlier, original} = previousShare;
         contextSources.set(earlier.rawSourceId, [earlier, original]);
@@ -745,6 +794,7 @@ export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurr
         const context = readQqCoverGroupContext(input, prepared.sourceId);
         const outcome = await reviewCoverIntent(api, input, {
           ...context,
+          ...(input.previousOf ? {mergedHistoryVeto:true} : {}),
           pendingSubmission, proposal:{action:"check_pending_submission"},
         }, reviewSignal);
         assertCurrent();

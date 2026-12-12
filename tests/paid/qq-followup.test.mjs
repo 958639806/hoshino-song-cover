@@ -9,9 +9,10 @@ registerHooks({resolve(specifier,context,next){
   if (specifier==="./qq-completion.js") return shim(`
     export const hasUnavailableQqVoiceTranscript=()=>false,readQqCoverUtterance=()=>undefined,followsQqCoverInput=()=>false;
     export const previousQqCoverText=()=>undefined;
+    export const readQqCoverMergedLeadIn=()=>[];
     export const newerQqCoverInputs=()=>[];
     export const hasUnreadableVoiceAfter=()=>false,qqCoverDraftIdentity=()=>undefined,readQqCoverGroupContext=()=>({});
-    export const rememberQqCoverReceipt=()=>{},qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
+    export const rememberQqCoverReceipt=()=>{},rememberQqCoverShareReply=()=>false,qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
     export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(api,listener)=>{api.ingress=listener};
     export const captureQqCompletionRoute=()=>null, deliverQqCover=()=>{}, deliverQqCoverFailure=()=>{};
     export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value), takeQqCoverInvocation=()=>undefined;

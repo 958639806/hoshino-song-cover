@@ -11,6 +11,7 @@ import secrets
 import signal
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from cover_progress import JOB_ENV, report
 from render_resources import DEADLINE_ENV
 from cover_voices import DEFAULT_VOICE, resolve_voice, voice_catalog
 from cover_title import cover_file_name
-from cover_library import lookup, ordinary_recipe, sha
+from cover_library import delivery_media_lock, lookup, ordinary_recipe, sha
 from song_catalog import SongChoicesRequired, choose_song, lookup_songs, search_title
 
 
@@ -70,6 +71,9 @@ CREATE TABLE IF NOT EXISTS qq_delivery_parts (
 );
 CREATE TABLE IF NOT EXISTS qq_collection_requests (
  job TEXT NOT NULL REFERENCES qq_deliveries(job), route_key TEXT NOT NULL, PRIMARY KEY(job,route_key)
+);
+CREATE TABLE IF NOT EXISTS qq_pending_collections (
+ job TEXT PRIMARY KEY REFERENCES qq_deliveries(job), route TEXT NOT NULL, route_key TEXT NOT NULL, received_at INTEGER NOT NULL
 );
 """
 
@@ -147,8 +151,35 @@ def checked_args(args):
     return json.dumps(sorted(normalized), ensure_ascii=False)
 
 
+def job_range(row, argv):
+    selection = {"full": "--full" in argv}
+    if not selection["full"]:
+        selection["seconds"] = 45
+    for option in argv:
+        if option.startswith("--start=") or (not selection["full"] and option.startswith("--seconds=")):
+            key, _, value = option.partition("=")
+            selection[key[2:]] = float(value)
+    if row["state"] != "succeeded" or not row["path"]:
+        return selection
+    try:
+        with (ROOT / "rendered-ranges" / (row["id"] + ".json")).open("rb") as receipt:
+            evidence = json.loads(receipt.read(4097))
+        start, seconds = evidence["start"], evidence["seconds"]
+        if (evidence["cacheId"] == Path(row["path"]).stem
+                and type(start) in (int, float) and type(seconds) in (int, float)
+                and math.isfinite(start) and math.isfinite(seconds) and start >= 0 and seconds > 0
+                and math.isfinite(start + seconds)):
+            selection.update(start=start, seconds=seconds, measured=True)
+    except (OSError, TypeError, KeyError, ValueError, OverflowError):
+        # Old renders can lack an exact decoded range.
+        pass
+    return selection
+
+
 def status(db, row):
-    out = dict(jobId=row["id"], state=row["state"], createdAt=row["created"], updatedAt=row["updated"])
+    argv = json.loads(row["argv"])
+    out = dict(jobId=row["id"], state=row["state"], createdAt=row["created"], updatedAt=row["updated"],
+               range=job_range(row, argv))
     # Terminal state wins, including cached outputs and jobs from older workers.
     progress = {"stage": row["state"]}
     if row["state"] == "running":
@@ -177,7 +208,8 @@ def status(db, row):
     out["progress"] = progress
     if row["state"] == "succeeded":
         out.update(path=row["path"], sha256=row["sha256"],
-                   fileName=cover_file_name(json.loads(row["argv"]), row["id"], base=ROOT.parent, include_voice=False))
+                   fileName=cover_file_name(argv, row["id"], base=ROOT.parent, include_voice=False))
+    if row["state"] in {"succeeded", "failed"}:
         parts = part_states(db, row)
         if parts:
             out["deliveryParts"] = parts
@@ -189,32 +221,81 @@ def status(db, row):
     return out
 
 
+def file_stamp(info):
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("待投递音频必须是普通文件。")
+    # On Windows path and descriptor stat can disagree on the meaning of ctime.
+    timestamp = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if os.name == "nt" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, timestamp
+
+
+def media_stamp(path):
+    try:
+        return file_stamp(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+@contextlib.contextmanager
+def read_media(path, stamp):
+    if stamp is None:
+        raise FileNotFoundError(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if file_stamp(opened) != stamp:
+            raise ValueError("校验时音频已变化，请稍后重新投递。")
+        yield stream
+        finished = os.fstat(stream.fileno())
+        if file_stamp(finished) != stamp or finished.st_ctime_ns != opened.st_ctime_ns or media_stamp(path) != stamp:
+            raise ValueError("校验时音频已变化，请稍后重新投递。")
+
+
+def matches_media(path, stamp, expected):
+    if stamp is None:
+        return False
+    with read_media(path, stamp) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == expected
+
+
 def ensure_delivery_media(row):
-    """Restore the exact completed render when its transient QQ media copy has expired."""
+    """Restore only the exact completed render from the verified ordinary archive."""
     target = Path(row["path"] or "")
     expected = row["sha256"]
     if (not target.is_absolute() or target.parent != MEDIA or MEDIA.resolve() != MEDIA
             or not re.fullmatch(r"[0-9a-f]{24}\.mp3", target.name)
-            or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
-            or target.is_symlink()):
+            or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
         raise ValueError("任务的成品路径或校验记录无效。")
-    if not target.exists():
-        files = lookup(ROOT.parent, "ordinary", ordinary_recipe(target.stem))
-        if not files:
-            raise ValueError("成品库中缺少这次任务的原始成品。")
-        MEDIA.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=MEDIA) as folder:
-            staged = Path(folder) / "restore.mp3"
-            shutil.copyfile(files["mix"], staged)
-            if sha(staged) != expected:
-                raise ValueError("成品库中的音频与任务记录不一致。")
-            try:
-                os.link(staged, target)
-                return
-            except FileExistsError:
-                pass
-    if target.is_symlink() or not target.is_file() or sha(target) != expected:
-        raise ValueError("待投递音频与任务记录不一致。")
+    original = media_stamp(target)
+    if matches_media(target, original, expected):
+        return
+    files = lookup(ROOT.parent, "ordinary", ordinary_recipe(target.stem))
+    if not files:
+        raise ValueError("成品库中缺少这次任务的原始成品。")
+    source = files["mix"]
+    if source.resolve() != source:
+        raise ValueError("成品库中的音频路径无效。")
+    MEDIA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=MEDIA) as folder:
+        staged = Path(folder) / "restore.mp3"
+        with read_media(source, media_stamp(source)) as archive, staged.open("xb") as copy:
+            shutil.copyfileobj(archive, copy)
+        if sha(staged) != expected:
+            raise ValueError("成品库中的音频与任务记录不一致。")
+        with delivery_media_lock(target):
+            current = media_stamp(target)
+            if current == original:
+                if original is not None:
+                    staged.replace(target)
+                    return
+                # An absent target can be installed without overwriting any publisher.
+                try:
+                    os.link(staged, target)
+                    return
+                except FileExistsError:
+                    current = media_stamp(target)
+    if not matches_media(target, current, expected):
+        raise ValueError("待投递音频已变化，请稍后重新投递。")
 
 
 def now():
@@ -274,7 +355,7 @@ def summarize_delivery(db, row):
     db.execute("UPDATE jobs SET delivery_claimed=? WHERE id=?", (int(state == "sent"), row["id"]))
 
 
-def register_delivery(db, row, route, collect=False):
+def register_delivery(db, row, route, collect=False, replay_confirmed=True):
     ts = now()
     if (not isinstance(route, dict) or set(route) != DELIVERY_FIELDS
             or not all(valid_id(route[k]) for k in DELIVERY_FIELDS - {"receivedAt"})
@@ -298,25 +379,54 @@ def register_delivery(db, row, route, collect=False):
     if not collect and (row["delivery_claimed"] or (previous and previous["state"] != "pending")):
         return bool(previous and key == previous["route_key"])
     encoded = json.dumps(route, ensure_ascii=False)
+    registered_at = ts
     if not previous:
         db.execute("INSERT INTO qq_deliveries(job,route,route_key,received_at,registered_at) VALUES(?,?,?,?,?)",
                    (row["id"], encoded, key, route["receivedAt"], ts))
     seed_parts(db, row, previous)
     if collect:
+        pending = db.execute("SELECT route_key FROM qq_pending_collections WHERE job=?", (row["id"],)).fetchone()
+        if previous and previous["state"] == "sending":
+            if not db.execute("SELECT 1 FROM qq_collection_requests WHERE job=? AND route_key=?",
+                              (row["id"], key)).fetchone():
+                db.execute("INSERT INTO qq_pending_collections VALUES(?,?,?,?) "
+                           "ON CONFLICT(job) DO UPDATE SET route=excluded.route, route_key=excluded.route_key, "
+                           "received_at=excluded.received_at "
+                           "WHERE excluded.received_at>=qq_pending_collections.received_at",
+                           (row["id"], encoded, key, route["receivedAt"]))
+            return False
         inserted = db.execute("INSERT OR IGNORE INTO qq_collection_requests VALUES(?,?)", (row["id"], key))
-        if not inserted.rowcount or (previous and previous["state"] == "sending"):
+        if not inserted.rowcount:
             return bool(previous and key == previous["route_key"])
+        db.execute("DELETE FROM qq_pending_collections WHERE job=? AND received_at<=?",
+                   (row["id"], route["receivedAt"]))
         # Explicitly asking again after a complete pair starts a fresh pair.
-        # A partially delivered pair keeps all confirmed receipts.
+        # A collection received mid-send keeps anything the original attempt confirms.
         both_sent = all(s == "sent" for s in part_states(db, row).values())
+        deferred = not replay_confirmed or (pending and pending["route_key"] == key)
+        if both_sent and deferred:
+            return False
+        if deferred:
+            registered_at = route["receivedAt"]
         db.execute("UPDATE qq_delivery_parts SET state='pending',attempt=NULL,attempts=0,next_attempt=0,"
                    "started_at=NULL,message_id=NULL WHERE job=? AND (state!='sent' OR ?)",
                    (row["id"], both_sent))
         summarize_delivery(db, row)
     if previous and key != previous["route_key"]:
         db.execute("UPDATE qq_deliveries SET route=?,route_key=?,received_at=?,registered_at=? WHERE job=?",
-                   (encoded, key, route["receivedAt"], ts, row["id"]))
+                   (encoded, key, route["receivedAt"], registered_at, row["id"]))
     return True
+
+
+def recover_collections(db, timestamp, job_id=None):
+    db.execute("DELETE FROM qq_pending_collections WHERE received_at<?", (timestamp-DELIVERY_RECOVERY_MS,))
+    ready = db.execute("SELECT j.*,p.route AS pending_route FROM qq_pending_collections p "
+                       "JOIN qq_deliveries d ON d.job=p.job JOIN jobs j ON j.id=p.job "
+                       "WHERE d.state!='sending' AND p.received_at<=? AND (? IS NULL OR p.job=?)",
+                       (timestamp, job_id, job_id)).fetchall()
+    for row in ready:
+        db.execute("DELETE FROM qq_pending_collections WHERE job=?", (row["id"],))
+        register_delivery(db, row, json.loads(row["pending_route"]), collect=True, replay_confirmed=False)
 
 
 def list_deliveries(db):
@@ -330,8 +440,14 @@ def list_deliveries(db):
         db.execute("UPDATE qq_delivery_parts SET state='uncertain' WHERE state='sending' AND started_at<?", (stale,))
         for row in jobs:
             summarize_delivery(db, row)
-    db.execute("UPDATE qq_deliveries SET state='uncertain' WHERE state='sending' AND started_at<? "
-               "AND NOT EXISTS (SELECT 1 FROM qq_delivery_parts p WHERE p.job=qq_deliveries.job)", (stale,))
+    legacy = db.execute("SELECT job FROM qq_deliveries d WHERE state='sending' AND started_at<? "
+                        "AND NOT EXISTS (SELECT 1 FROM qq_delivery_parts p WHERE p.job=d.job)", (stale,)).fetchall()
+    for delivery in legacy:
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (delivery["job"],)).fetchone()
+        db.execute("UPDATE qq_deliveries SET state='uncertain' WHERE job=?", (row["id"],))
+        seed_parts(db, row, db.execute("SELECT * FROM qq_deliveries WHERE job=?", (row["id"],)).fetchone())
+        summarize_delivery(db, row)
+    recover_collections(db, ts)
     rows = db.execute(
         "SELECT j.scope,d.job,d.route FROM qq_deliveries d JOIN jobs j ON j.id=d.job "
         "WHERE d.state IN ('pending','sending') AND j.delivery_claimed=0 AND d.registered_at<=? AND d.received_at>=? "
@@ -341,6 +457,55 @@ def list_deliveries(db):
         "ORDER BY j.state IN ('succeeded','failed') DESC,d.registered_at,d.job LIMIT 64",
         (ts-DELIVERY_GRACE_MS, ts-DELIVERY_RECOVERY_MS, ts, ts))
     return {"deliveries": [dict(scope=r["scope"], jobId=r["job"], route=json.loads(r["route"])) for r in rows]}
+
+
+def delivery_retry_delay(attempts):
+    return min(300_000, DELIVERY_GRACE_MS * 2**min(5, attempts-1))
+
+
+def source_route(db, job_id, route_key, timestamp):
+    return db.execute("SELECT * FROM qq_deliveries WHERE job=? AND route_key=? AND received_at>=?",
+                      (job_id, route_key, timestamp-DELIVERY_RECOVERY_MS)).fetchone()
+
+
+def delivery_status(data, scope):
+    if set(data) != {"scope", "jobId", "routeKey"}:
+        raise ValueError("成品投递需要绑定原会话地址。")
+    job_id = check_hex(data["jobId"], 24)
+    route_key = check_hex(data["routeKey"], 64)
+    timestamp = now()
+    with contextlib.closing(open_db()) as db:
+        row = db.execute("SELECT * FROM jobs WHERE id=? AND scope=?", (job_id, scope)).fetchone()
+        if row is None:
+            return dict(jobId=job_id, state="not_found")
+        result = status(db, row)
+        result["deliveryReadyParts"] = ready = []
+        source = source_route(db, job_id, route_key, timestamp)
+        if (source is None or row["delivery_claimed"] or row["state"] not in {"succeeded", "failed"}):
+            return result
+        schedule = {part["part"]: part["next_attempt"] for part in db.execute(
+            "SELECT part,next_attempt FROM qq_delivery_parts WHERE job=?", (job_id,))}
+        ready.extend(part for part, state in result.get("deliveryParts", {}).items()
+                     if state == "pending" and schedule.get(part, source["next_attempt"]) <= timestamp)
+    if ready and row["state"] == "succeeded":
+        try:
+            # Copying from the archive and hashing whole files must not block queue writers.
+            ensure_delivery_media(row)
+        except (OSError, ValueError):
+            with contextlib.closing(open_db()) as db, transaction(db):
+                source = source_route(db, job_id, route_key, now())
+                if source:
+                    seed_parts(db, row, source)
+                    for part in ready:
+                        delivery = db.execute("SELECT attempts FROM qq_delivery_parts WHERE job=? AND part=? "
+                                              "AND state='pending' AND next_attempt<=?", (job_id, part, timestamp)).fetchone()
+                        if delivery:
+                            attempts = delivery["attempts"] + 1
+                            db.execute("UPDATE qq_delivery_parts SET attempts=?,next_attempt=? WHERE job=? AND part=?",
+                                       (attempts, now() + delivery_retry_delay(attempts), job_id, part))
+            result["deliveryReadyParts"] = []
+            result["deliveryMediaUnavailable"] = True
+    return result
 
 
 def attempt_delivery(db, command, row, data):
@@ -353,8 +518,7 @@ def attempt_delivery(db, command, row, data):
         if row["delivery_claimed"] or row["state"] not in ("succeeded", "failed"):
             return {"claimed": False}
         ts = now()
-        source = db.execute("SELECT * FROM qq_deliveries WHERE job=? AND route_key=? AND received_at>=?",
-                            (row["id"], route_key, ts-DELIVERY_RECOVERY_MS)).fetchone()
+        source = source_route(db, row["id"], route_key, ts)
         if not source:
             return {"claimed": False}
         seed_parts(db, row, source)
@@ -373,11 +537,12 @@ def attempt_delivery(db, command, row, data):
                           (row["id"], part, attempt)).fetchone()
     if delivery is None:
         return {"updated": False}
-    delay = min(300_000, DELIVERY_GRACE_MS * 2**min(5, delivery["attempts"]-1)) if outcome == "retry" else 0
+    delay = delivery_retry_delay(delivery["attempts"]) if outcome == "retry" else 0
     db.execute("UPDATE qq_delivery_parts SET state=?,next_attempt=?,message_id=? WHERE job=? AND part=?",
                ("pending" if outcome == "retry" else outcome, now()+delay, message if outcome == "sent" else None,
                 row["id"], part))
     summarize_delivery(db, row)
+    recover_collections(db, now(), job_id=row["id"])
     return {"updated": True}
 
 
@@ -467,6 +632,39 @@ def start_drainers(db):
                            ("未能启动后台翻唱进程。", now(), row["id"]))
 
 
+def scoped_job_id(db, data, scope):
+    job_id = check_hex(data["jobId"], 24) if data.get("jobId") is not None else ""
+    if not job_id or data.get("requestKey") is not None:
+        request = check_hex(data.get("requestKey"), 64)
+        bound = db.execute("SELECT job FROM requests WHERE scope=? AND key=?", (scope, request)).fetchone()
+        if job_id and (not bound or bound[0] != job_id):
+            raise ValueError("未找到当前请求的翻唱任务。")
+        job_id = bound[0] if bound else ""
+    return job_id
+
+
+def legacy_claim_delivery(data, scope):
+    if data.get("collect"):
+        raise ValueError("请在原点歌会话中领取指定任务。")
+    with contextlib.closing(open_db()) as db:
+        job_id = scoped_job_id(db, data, scope)
+        row = db.execute("SELECT * FROM jobs WHERE id=? AND scope=?", (job_id, scope)).fetchone()
+        if row is None:
+            raise ValueError("未找到当前请求的翻唱任务。")
+        if db.execute("SELECT 1 FROM qq_deliveries WHERE job=? AND state='sending'", (job_id,)).fetchone():
+            return {"claimed": False, "inFlight": True}
+        if row["state"] != "succeeded" or row["delivery_claimed"]:
+            return {"claimed": False}
+        ensure_delivery_media(row)
+        with transaction(db):
+            if db.execute("SELECT 1 FROM qq_deliveries WHERE job=? AND state='sending'", (job_id,)).fetchone():
+                return {"claimed": False, "inFlight": True}
+            changed = db.execute("UPDATE jobs SET delivery_claimed=1 WHERE id=? AND scope=? "
+                                 "AND state='succeeded' AND path=? AND sha256=? AND delivery_claimed=0",
+                                 (job_id, scope, row["path"], row["sha256"]))
+            return {"claimed": changed.rowcount == 1}
+
+
 def handle(command, data):
     if not isinstance(data, dict):
         raise ValueError("翻唱任务请求无效。")
@@ -483,6 +681,10 @@ def handle(command, data):
                 start_drainers(db)
             return list_deliveries(db)
     scope = check_hex(data.get("scope"), 64)
+    if command == "delivery-status":
+        return delivery_status(data, scope)
+    if command == "claim-delivery":
+        return legacy_claim_delivery(data, scope)
     if command == "submit":
         request = check_hex(data.get("requestKey"), 64)
         raw_args = args = checked_args(data.get("argv"))
@@ -537,26 +739,16 @@ def handle(command, data):
                     db.execute("INSERT INTO request_song_queries VALUES(?,?,?)", (scope, request, raw_args))
             else:
                 job_id = row["id"]
-        elif command in {"status", "delivery-status", "claim-delivery", "claim-failure", "claim-progress",
+        elif command in {"status", "claim-failure", "claim-progress",
                          "begin-delivery", "finish-delivery"}:
-            has_id = data.get("jobId") is not None
-            if command in {"claim-progress", "begin-delivery", "finish-delivery"} and not has_id:
+            if command in {"claim-progress", "begin-delivery", "finish-delivery"} and data.get("jobId") is None:
                 raise ValueError("发送进度或成品需要明确的翻唱任务号。")
-            if command == "delivery-status" and (not has_id or set(data) != {"scope", "jobId", "routeKey"}):
-                raise ValueError("成品投递需要绑定原会话地址。")
-            if has_id:
-                job_id = check_hex(data["jobId"], 24)
-            if not has_id or data.get("requestKey") is not None:
-                request = check_hex(data.get("requestKey"), 64)
-                row = db.execute("SELECT job FROM requests WHERE scope=? AND key=?", (scope,request)).fetchone()
-                if has_id and (not row or row[0] != job_id):
-                    raise ValueError("未找到当前请求的翻唱任务。")
-                job_id = row[0] if row else ""
+            job_id = scoped_job_id(db, data, scope)
         else:
             raise ValueError("未知的翻唱任务操作。")
         row = db.execute("SELECT * FROM jobs WHERE id=? AND scope=?", (job_id,scope)).fetchone()
         if row is None:
-            if command in {"status", "delivery-status"} and data.get("jobId") and data.get("requestKey") is None:
+            if command == "status" and data.get("jobId") and data.get("requestKey") is None:
                 return dict(jobId=job_id, state="not_found")
             raise ValueError("未找到当前请求的翻唱任务。")
         if command in {"begin-delivery", "finish-delivery"}:
@@ -571,28 +763,21 @@ def handle(command, data):
         if command == "submit" and row["state"] in {"queued", "running"}:
             start_drainers(db)
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if command in {"claim-delivery", "claim-failure"}:
-            terminal = "succeeded" if command == "claim-delivery" else "failed"
+        if command == "claim-failure":
             sending = db.execute("SELECT 1 FROM qq_deliveries WHERE job=? AND state='sending'", (job_id,)).fetchone()
             if sending:
                 return {"claimed": False, "inFlight": True}
-            changed = db.execute("UPDATE jobs SET delivery_claimed=1 WHERE id=? AND scope=? "
-                                 "AND state=? AND delivery_claimed=0", (job_id,scope,terminal))
-            if changed.rowcount and command == "claim-delivery":
-                ensure_delivery_media(row)
-            return {"claimed": changed.rowcount == 1}
+            # Older gateways called this before sending their response.
+            # Current failure notifications must have a durable QQ acknowledgement.
+            return {"claimed": False}
         if command == "claim-progress":
             return claim_progress(db, row, data)
         result = status(db, row)
-        if row["state"] == "succeeded" and "pending" in result.get("deliveryParts", {}).values():
-            # Only the current delivery watcher or a newly bound delivery may
-            # restore media. A plain status query reports persisted state.
-            watching = (command == "delivery-status" and db.execute(
-                "SELECT 1 FROM qq_deliveries WHERE job=? AND route_key=? AND state IN ('pending','sending') "
-                "AND received_at>=?", (job_id, check_hex(data["routeKey"], 64),
-                                      now()-DELIVERY_RECOVERY_MS)).fetchone())
-            if route_bound or watching:
-                ensure_delivery_media(row)
+        if collect and not route_bound:
+            route = data["route"]
+            key = hash_parts(route["accountId"], route["to"], route["replyToId"])
+            if db.execute("SELECT 1 FROM qq_pending_collections WHERE job=? AND route_key=?", (job_id, key)).fetchone():
+                result["collectionDeferred"] = True
         if route_bound is not None:
             result["deliveryRouteBound"] = route_bound
         if command == "submit":

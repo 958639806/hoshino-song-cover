@@ -24,17 +24,16 @@ function setup(t) {
   });
   let receive;
   registerQqCoverOrigins({ on(name, handler) {
-    assert.equal(name, "message_received");
-    receive = handler;
+    if (name === "message_received") receive = handler;
   } });
   return (text, {
     accountId = "draft-alias-test", senderId = sender, sessionId = "generation-1",
     ingressSession = main, sessionKey = ingressSession, to = "qqbot:c2c:" + senderId,
-    timestamp = Date.now(), kind = "text",
+    timestamp = Date.now(), kind = "text", previous,
+    messageId = "draft-alias-message-" + ++sequence,
   } = {}) => {
-    const messageId = "draft-alias-message-" + ++sequence;
     const event = {messageId, senderId, content:text, timestamp, metadata:{originatingTo:to}};
-    if (kind) incomingText.set(event, {kind, text});
+    if (kind) incomingText.set(event, {kind, text, previous});
     receive(event, {channelId:"qqbot", accountId, sessionKey:ingressSession, conversationId:to});
     const canonicalId = "channel-user:v1:" + createHash("sha256")
       .update(JSON.stringify(["qqbot", accountId.toLowerCase(), to, messageId])).digest("hex");
@@ -134,5 +133,59 @@ test("adjacent typed history keeps exact QQ origin and excludes other routes, pe
     const accountId = "adjacent-excluded-" + index;
     receive(text, {accountId, timestamp, ...options});
     assert.equal(previousQqCoverText(receive(link, {accountId, timestamp}).snapshot), undefined);
+  }
+});
+
+test("a previous source attested on a merged private input is readable only through its current source", t => {
+  const receive = setup(t);
+  const now = Date.now() - 10;
+  const options = {accountId:"preceding-merged-test",timestamp:now};
+  const previous = {messageId:"held-message",text:"帮我反唱下呗",timestamp:now-250};
+  const latest = receive("https://music.163.com/song?id=123", {...options,previous}).snapshot;
+  const adjacent = previousQqCoverText(latest);
+  assert.equal(adjacent.previousOf,latest.rawSourceId);
+  assert.equal(adjacent.rawSourceId,previous.messageId);
+  assert.equal(adjacent.receivedAt,previous.timestamp);
+  assert.deepEqual(readQqCoverUtterance(adjacent),{kind:"text",text:previous.text});
+  assert.equal(readQqCoverUtterance({...latest,rawSourceId:previous.messageId}),undefined);
+  const unbound = {...latest, rawSourceId:previous.messageId, runId:previous.messageId,
+    requester:{channel:"qqbot",accountId:options.accountId,senderId:sender}};
+  assert.equal(resolveQqCoverRequester(unbound,previous.messageId),undefined);
+  assert.equal(captureQqCompletionRoute({sessionKey:main,runId:previous.messageId,sessionId:latest.sessionId,
+    deliveryContext:{channel:"qqbot",accountId:options.accountId,to:"qqbot:c2c:" + sender}},unbound),null);
+  const independentlyAsserted = receive("另一个 QQ 原消息", {...options,timestamp:now+1}).snapshot;
+  assert.equal(previousQqCoverText(latest),undefined);
+  assert.equal(readQqCoverUtterance({...adjacent,previousOf:independentlyAsserted.rawSourceId}),undefined);
+});
+
+test("the connector-attested predecessor wins over a different message with the same QQ timestamp", t => {
+  const receive = setup(t);
+  const timestamp = Date.now() - 10;
+  const options = {accountId:"merged-equal-time",timestamp};
+  receive("不用翻唱上一首。",options);
+  const previous = {messageId:"held-message",text:"翻唱这首呗",timestamp};
+  const latest = receive("https://music.163.com/song?id=123",{...options,previous}).snapshot;
+  const adjacent = previousQqCoverText(latest);
+  assert.equal(adjacent.rawSourceId,previous.messageId);
+  assert.equal(adjacent.previousOf,latest.rawSourceId);
+  assert.deepEqual(readQqCoverUtterance(adjacent),{kind:"text",text:previous.text});
+});
+
+test("conflicting independent copies of merged evidence are not usable as QQ history", t => {
+  const receive = setup(t);
+  const timestamp = Date.now() - 10;
+  const previousText = "翻唱这首";
+  const previousTime = timestamp - 250;
+  for (const [name, text, receivedAt] of [
+    ["text","先别翻唱",previousTime],
+    ["timestamp",previousText,previousTime-1],
+  ]) {
+    const accountId = "merged-history-conflict-" + name;
+    const previous = {messageId:"held-message-" + name,text:previousText,timestamp:previousTime};
+    receive(text,{accountId,timestamp:receivedAt,messageId:previous.messageId});
+    const latest = receive("https://music.163.com/song?id=123",{accountId,timestamp,previous}).snapshot;
+    assert.equal(previousQqCoverText(latest),undefined,name);
+    assert.equal(readQqCoverUtterance({...latest, rawSourceId:previous.messageId,
+      previousOf:latest.rawSourceId}),undefined,name);
   }
 });

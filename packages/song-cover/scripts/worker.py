@@ -19,14 +19,14 @@ from fish_lines import lyric_language, lyrics_for, separate_phrase, timed_lines
 from cover_voices import resolve_voice, voice_catalog
 from cover_progress import JOB_ENV, report as report_progress
 from cover_title import recording_title, remember_title
-from cover_library import archive, label, lookup, ordinary_recipe, sha
+from cover_library import archive, delivery_media_lock, label, lookup, ordinary_recipe, sha
 from existing_fish_split import verified_fish_split
 from render_resources import model_admission, protect_gateway
 
 
 BASE = Path.home() / ".local/share/hoshino-cover"
 MEDIA = Path.home() / ".openclaw/media"
-MIX_VERSION = "original-dynamics-1"
+MIX_VERSION = "original-dynamics-2"
 BALANCE_VERSION = "lead-clearance-1"
 
 
@@ -140,6 +140,20 @@ def atomic_report(path, report):
         pending = Path(tmp) / "report.json"
         pending.write_text(json.dumps(report))
         pending.replace(path)
+
+
+def remember_rendered_range(job_id, result, start, seconds):
+    """Publish timing only for the exact export returned by this worker."""
+    if not job_id or not re.fullmatch(r"[0-9a-f]{24}", job_id):
+        return
+    directory = BASE / "background" / "rendered-ranges"
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_report(directory / (job_id + ".json"),
+                      {"cacheId": result.stem, "start": start, "seconds": round(seconds, 3)})
+    except OSError:
+        # A metadata write failure must not discard an otherwise valid MP3.
+        print("未能保存实际选段，回执将沿用请求范围。", file=sys.stderr)
 
 
 def encode_mix(master, output, seconds):
@@ -296,7 +310,8 @@ def make_cover(args):
             with tempfile.TemporaryDirectory(dir=result.parent) as tmp:
                 restored = Path(tmp) / "restored.mp3"
                 shutil.copyfile(previous["mix"], restored)
-                restored.replace(result)
+                with delivery_media_lock(result):
+                    restored.replace(result)
         reused = previous is not None or (result.is_file() and receipt.is_file())
         if not reused:
             dry, backing = work / "sung.wav", work / "back.wav"
@@ -397,7 +412,8 @@ def make_cover(args):
                 report_progress("encoding")
                 measure.update(encode_mix(tmp / "mix.wav", tmp / "mix.mp3", seconds))
                 check_length(tmp / "mix.mp3", seconds, .12)
-                (tmp / "mix.mp3").replace(result)
+                with delivery_media_lock(result):
+                    (tmp / "mix.mp3").replace(result)
                 atomic_report(receipt, measure)
         report_progress("verifying")
         actual = check_length(result, seconds, .12)
@@ -412,6 +428,7 @@ def make_cover(args):
         filename = label(title, 120) + " - " + label(voice, 48) + "翻唱.mp3"
         if not archived:
             archive(BASE, "ordinary", identity, title, voice, start, seconds, {"mix": (result, filename)}, settings=settings)
+        remember_rendered_range(os.environ.get(JOB_ENV), result, start, actual)
     print(json.dumps(dict(route=route, fish_voice_id=voice_id, seconds=round(actual, 3), start=start, backing_db=args.backing_db,
                           finished_cache_hit=reused, separation_submitted=stem_request,
                           source_stems=paid_split[2] if paid_split else None,

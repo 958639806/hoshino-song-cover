@@ -11,7 +11,7 @@ import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, cap
   rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
 import { coverPrompt, coverReplyRules, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
-  submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
+  stageRepeatShareReply, submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
 import { isDecimalSong, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
@@ -212,6 +212,47 @@ function timeLabel(timestamp) {
     hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(timestamp);
 }
 
+function ordinaryRange(range) {
+  if (!range || typeof range.full !== "boolean") return "";
+  const hasStart = Number.isFinite(range.start) && range.start >= 0;
+  const seconds = value => Math.round(value * 100) / 100;
+  if (range.full) {
+    return hasStart && range.start > 0 ? `从第 ${seconds(range.start)} 秒唱到结尾` : "整曲";
+  }
+  const start = hasStart ? (range.start === 0 ? "从开头" : `从第 ${seconds(range.start)} 秒起`) : "";
+  const length = range.seconds > 0 && Number.isFinite(range.seconds) ? ` ${seconds(range.seconds)} 秒` : "";
+  return start + "试听" + length;
+}
+
+function ordinaryResultText(job, {autoDelivery = false} = {}) {
+  const range = ordinaryRange(job.range);
+  const name = job.fileName?.replace(/\.mp3$/iu, "");
+  const caption = name ? `《${name}》普通版` : "普通翻唱";
+  const states = {pending: "待发送", sending: "发送中", sent: "已送达", uncertain: "送达待确认", rejected: "QQ 拒收"};
+  const parts = job.deliveryParts;
+  const lines = [caption + "已完成" + (range ? "（" + range + "）" : "") + "。"];
+  if (parts) {
+    // A cached delivery can finish while the model is composing its reply.
+    // Do not freeze a transient queue state into the completion message.
+    const transient = state => state === "pending" || state === "sending";
+    const automatic = autoDelivery && !job.collectionDeferred;
+    const describe = state => automatic && transient(state) ? "由后台自动发送" : states[state] || "待领取";
+    if (automatic && transient(parts.voice) && transient(parts.file)) {
+      lines.push("语音和 MP3 文件由后台自动发送。");
+    } else {
+      const asOf = !automatic && [parts.voice, parts.file].some(transient) ? `截至 ${timeLabel(Date.now())}，` : "";
+      lines.push(`${asOf}语音${describe(parts.voice)}，MP3 文件${describe(parts.file)}。`);
+    }
+  }
+  lines.push("任务号 " + job.jobId + "。");
+  if (job.collectionDeferred) {
+    lines.push("上一轮投递仍在进行，结束后会补发未送达的部分。");
+  } else if (!parts || [parts.voice, parts.file].some(v => !v || ["uncertain", "rejected"].includes(v))) {
+    lines.push("可在原会话发送“领取翻唱 " + job.jobId + "”。");
+  }
+  return lines.join("");
+}
+
 function queueResponse(queue) {
   const lines = [queue.activeCount ? "你在此会话有 " + queue.activeCount + " 个进行中的翻唱。" :
     "你在此会话当前没有排队或制作中的翻唱。"];
@@ -278,7 +319,8 @@ function watchCompletion(api, route, scope, jobId, initialProgress, ready = fals
       const parts = job.state === "failed" ? ["failure"] : ["voice", "file"];
       for (const part of parts) {
         if (!current()) break;
-        if (part !== "failure" && job.deliveryParts?.[part] !== "pending") continue;
+        if (Array.isArray(job.deliveryReadyParts) && !job.deliveryReadyParts.includes(part)) continue;
+        if (job.deliveryParts?.[part] !== "pending" && (part !== "failure" || job.deliveryParts)) continue;
         const attemptId = randomBytes(16).toString("hex");
         let checked = false, held = false;
         const claim = async () => {
@@ -359,8 +401,12 @@ function registerGroupHooks(api) {
   api.on("before_prompt_build", (event,ctx) => {
     if (ctx.requester?.channel === "qqbot" || ctx.channel === "qqbot" || ctx.messageProvider === "qqbot" ||
         ctx.channelId === "qqbot" || groupSession.test(ctx.sessionKey)) {
-      const requester = bindQqCoverPrompt(event,ctx);
-      return {prependSystemContext:coverReplyRules, appendContext:coverPrompt(requester ? {...ctx, requester} : ctx)};
+      let shareReply;
+      const musicReviewEnabled = api.config?.plugins?.entries?.["hoshino-music-review"]?.enabled === true;
+      const requester = bindQqCoverPrompt(event,ctx, actor => { shareReply = stageRepeatShareReply({...ctx, requester:actor}, musicReviewEnabled); });
+      const rules = coverReplyRules(musicReviewEnabled);
+      const prependSystemContext = shareReply ? `当前 QQ 消息只分享了刚刚翻唱的同一首歌曲。直接回复「${shareReply}」。\n${rules}` : rules;
+      return {prependSystemContext, appendContext:coverPrompt(requester ? {...ctx, requester} : ctx)};
     }
   });
   api.on("before_tool_call",(event,ctx) => {
@@ -518,11 +564,17 @@ export default definePluginEntry({
               }
             }
             if (job.state === "failed") {
-              const message = failureText(job.error);
-              if (!args.jobId || args.collect) {
-                watchers.get(hashParts(scope, job.jobId))?.stop();
-                await jobCommand(api, "claim-failure", { scope, jobId: job.jobId });
+              const delivery = job.deliveryParts?.failure;
+              if ((!args.jobId || args.collect) && (delivery || job.collectionDeferred)) {
+                if (routeBound && delivery === "pending") watchCompletion(api, route, scope, job.jobId, undefined, true);
+                const pending = delivery === "pending" || delivery === "sending" || job.collectionDeferred;
+                const next = pending ? "处理结果会由后台发到这里。" : "可用任务号查询处理结果。";
+                const text = "翻唱失败，任务号 " + job.jobId + "。" + next;
+                rememberQqCoverReceipt(route, {kind:"failed", text});
+                return { content: [{ type: "text", text }],
+                  details: { jobId: job.jobId, state: "failed", deliveryParts: job.deliveryParts } };
               }
+              const message = failureText(job.error);
               const text = "任务 " + job.jobId + " 翻唱失败：" + message;
               if (!args.jobId) rememberQqCoverReceipt(route, {kind:"failed", text});
               return { content: [{ type: "text", text }],
@@ -531,25 +583,25 @@ export default definePluginEntry({
             if (job.state === "queued" || job.state === "running") {
               if (routeBound) watchCompletion(api, route, scope, job.jobId, args.jobId ? job.progress : undefined);
               if (!route) api.logger?.warn?.("[song-cover] No verified QQ delivery route for " + job.jobId);
-              const cue = route ? "完成后会把语音和 MP3 文件发到这里。" : "本次未取得 QQ 自动回传地址，请凭任务号领取。";
-              const text = timeLabel(Date.now()) + " 的翻唱进度：" + progressText(job) +
+              const cue = routeBound ? "完成后会把语音和 MP3 文件发到这里。" :
+                args.jobId && !args.collect ? "" : "本条消息没有绑定自动回传，请在原会话凭任务号领取。";
+              const range = ordinaryRange(job.range);
+              const text = timeLabel(Date.now()) + " 的翻唱进度：" + (range ? range + "，" : "") + progressText(job) +
                 "。任务号 " + job.jobId + "。" + cue + "可在原会话说“翻唱进度 " + job.jobId + "”查询。";
               if (!args.jobId) rememberQqCoverReceipt(route, {kind:"started", text});
               return { content: [{ type: "text", text: text + "请回复本次进度和任务号并结束本轮。" }], details: { async: true, status: "started", jobId: job.jobId,
-                state: job.state, progress: job.progress } };
+                state: job.state, progress: job.progress, range: job.range } };
             }
             if (job.state !== "succeeded" || !/^[a-f0-9]{64}$/.test(job.sha256)) throw new Error("翻唱任务尚无可核对的成品。");
             const parts = job.deliveryParts;
-            const names = { pending: "待发送", sending: "发送中", sent: "已送达", uncertain: "送达待确认", rejected: "QQ 拒收" };
-            const states = parts ? "语音" + (names[parts.voice] || "待领取") + "，MP3 文件" + (names[parts.file] || "待领取") + "。" : "";
             if (routeBound && (!args.jobId || args.collect) && Object.values(parts || {}).includes("pending")) {
               watchCompletion(api, route, scope, job.jobId, undefined, true);
             }
-            const cue = (!route || !parts || [parts.voice, parts.file].some(v => ["uncertain","rejected"].includes(v)))
-              ? "可在本会话发送“领取翻唱 " + job.jobId + "”。" : "";
-            return { content: [{ type: "text", text: "任务 " + job.jobId + " 的翻唱已完成。" + states + cue +
-              "请用一句中文把本次结果和任务号回复给点歌人，再结束本轮。语音和文件由插件投递。" }],
-              details: { jobId: job.jobId, state: job.state, deliveryParts: parts } };
+            const text = ordinaryResultText(job, {autoDelivery:routeBound && (!args.jobId || args.collect)});
+            if (!args.jobId) rememberQqCoverReceipt(route, {kind:"succeeded", text});
+            return { content: [{ type: "text", text }],
+              details: { jobId: job.jobId, state: job.state, deliveryParts: parts, range: job.range,
+                ...(job.collectionDeferred ? {collectionDeferred:true} : {}) } };
           } else {
             if (args.queueStatus !== undefined) throw new Error("请在点歌的 QQ 会话中查询队列。");
             if (args.jobId !== undefined) throw new Error("请在点歌的 QQ 会话中领取翻唱。");
