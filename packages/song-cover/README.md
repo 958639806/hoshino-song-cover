@@ -18,6 +18,12 @@ python3 -m venv "$HOME/.local/share/hoshino-cover/venv"
 
 网易云来源通过 `POST` 接收 `id`、`quality=standard`、`use=download`、`relay=1` 查询参数。成功时返回 JSON，`provider` 为 `netease`、`trial` 为 `false`，并给出 `format`（`mp3` 或 `flac`）、正整数 `bytes` 和官方 CDN 的 `url`。可选 `relayUrl` 必须和配置的 HTTPS 接口同源。源码只向配置的接口发送令牌。已缓存的原曲按大小和 SHA-256 核对。
 
+## 自动选调
+
+普通版会用本次歌词的常规 Fish 念词估计常用音区。能用原调或整八度时，伴奏保持原样。其他调高需要支持 `rubberband` 滤镜的 FFmpeg，插件会先检查 `imageio-ffmpeg` 使用的程序，再尝试 Linux 上的 `/usr/bin/ffmpeg`。两者均不支持时，仍可用原调或整八度。
+
+成品库清单的 `settings.autoKey.vocalSemitones` 和 `settings.autoKey.backingSemitones` 分别表示人声与伴奏相对原曲移动的半音数。例如人声为 `-12`、伴奏为 `0` 时，主唱低一个八度，伴奏保留原调。
+
 ## CPU 对齐模型
 
 按要唱的语言准备模型，根目录为 `~/.local/share/hoshino-cover/models/`。权重由各模型仓库提供，插件包只含代码。

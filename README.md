@@ -25,7 +25,7 @@
 
 如果语音里的歌名没有精确结果，插件会列出网易云返回的近似曲目。回复序号、能唯一确定曲目的歌名或对应链接即可继续，已选的模式、音色和选段会保留。
 
-## 普通版自动选调
+## 1.2.3 · 普通版自动选调
 
 照常点歌即可。普通版从本次歌词中选取最多三句不同的常规念词，估计音色的常用音区，再和原唱在选段内的低音、中音和高音比较。这些念词会继续用于调音，无需额外的试音台词。说话声只能近似反映歌声音域，样本不足时保留原调。
 
@@ -136,7 +136,7 @@
 
 ## 安装与接入
 
-1. 在 Linux 上准备与插件兼容的 OpenClaw 2026.12.3 系列宿主和 Python 工作环境。在 Release 下载两个 `.tgz` 和 `SHA256SUMS.txt`，可在下载目录运行 `sha256sum -c SHA256SUMS.txt`。
+1. 在 Linux 上准备兼容的 OpenClaw 2026.12.3 系列宿主和 Python 工作环境。从 [最新版 Release](https://github.com/958639806/hoshino-song-cover/releases/latest) 下载普通版安装包及 `SHA256SUMS.txt`。按需下载付费版和 QQ 投递适配器。只下载部分安装包时可运行 `sha256sum --ignore-missing -c SHA256SUMS.txt`，下载全部三个包时可运行 `sha256sum -c SHA256SUMS.txt`。
 2. 如需同时使用两条路线，将两个包分别解压到同一父目录下的 `hoshino-song-cover/` 和 `hoshino-paid-song-cover/`，解开时去掉 `package/` 前缀。把这两个绝对目录加入现有的 `plugins.load.paths`，按原配置允许对应插件 ID，并为它们启用 `plugins.entries.<插件 ID>.hooks.allowConversationAccess`。插件需要这个权限将工具调用绑定到实际 QQ 消息。可以只安装普通版；付费版会使用普通版的歌曲和音色辅助代码。
 3. 配置本人的歌曲来源、Fish 音色和相应渲染依赖。付费版使用独立浏览器配置目录登录 Fish，服务端根据已认证的机器人所有者或 `allowedPayers` 配置判断谁能花费积分。
 4. 在 QQ 连接器的 `outbound` 上注册 `bindSongCoverDelivery`。它绑定当前已登录账号，将一份成品分别上传成 QQ 语音和带歌名的文件，并记录两条消息回执。群聊还需要宿主提供相应的群成员身份和媒体授权接口。接入示例在 [QQ 适配器说明](qq-adapter/README.md)。
