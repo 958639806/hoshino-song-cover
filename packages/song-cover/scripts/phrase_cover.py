@@ -9,6 +9,20 @@ from parselmouth.praat import call
 import soundfile as sf
 
 
+def validate_transposition(semitones):
+    if type(semitones) is not int or not -18 <= semitones <= 18:
+        raise ValueError("人声移调需要 -18 到 18 之间的整数半音。")
+
+
+def transpose_pitch(contour, semitones):
+    """Shift the final melody without retiming it or modifying the measured F0."""
+    validate_transposition(semitones)
+    if not semitones:
+        return contour
+    times, hz = contour
+    return times, hz * 2. ** (semitones / 12.)
+
+
 def speech_pitch_floor(signal, rate):
     """Select a Praat pitch floor for the spoken take, independent of the melody."""
     if len(signal) < rate * .085:
@@ -98,14 +112,14 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor
     return wave, rate
 
 
-def render(score_path, guide_path, output):
+def render(score_path, guide_path, output, *, transpose_semitones=0):
     score = json.loads(score_path.read_text(encoding="utf-8"))
     guide, rate = sf.read(guide_path, always_2d=True)
     pitch = pm.Sound(guide.mean(axis=1), rate).to_pitch_ac(
         time_step=.005, pitch_floor=score["pitch_floor"], pitch_ceiling=score["pitch_ceiling"])
     hz = pitch.selected_array["frequency"]
     good = hz > 0
-    pitch_track = (pitch.xs()[good] + score["guide_start"], hz[good])
+    pitch_track = transpose_pitch((pitch.xs()[good] + score["guide_start"], hz[good]), transpose_semitones)
     sample_rate = sf.info(score_path.parent / score["takes"][0]["source"]).samplerate
     out = np.zeros(round((score["end"] - score["start"]) * sample_rate))
     for take in score["takes"]:

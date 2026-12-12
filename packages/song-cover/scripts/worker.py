@@ -22,6 +22,8 @@ from cover_title import recording_title, remember_title
 from cover_library import archive, delivery_media_lock, label, lookup, ordinary_recipe, sha
 from existing_fish_split import verified_fish_split
 from render_resources import model_admission, protect_gateway
+from auto_key import VERSION as KEY_VERSION, plan_cover, choose_key, valid_plan, guide_profile, speech_profile
+from key_backing import backing_available, transposed_backing
 
 
 BASE = Path.home() / ".local/share/hoshino-cover"
@@ -95,13 +97,14 @@ def trim_input(path, start):
 
 
 def prepare_mix(work, guide_source, offset, dry, bed, start, seconds, lines, readings, auto, language,
-                reserve_model):
+                reserve_model, key_plan=None):
     from backing_balance import balance_backing
     from vocal_dynamics import apply_vocal_dynamics
 
     # Keep existing Japanese and conversion mix caches usable.
     mode = True if language == "ja" else (language or False)
-    folder = work / digest(MIX_VERSION, file_key(guide_source), offset, lines, readings, mode)[:24]
+    shift = [key_plan["vocalSemitones"], key_plan["backingSemitones"]] if key_plan else []
+    folder = work / digest(MIX_VERSION, file_key(guide_source), offset, lines, readings, mode, *shift)[:24]
     folder.mkdir(exist_ok=True)
     vocal = folder / "vocal.wav"
     guide = folder / "reference.wav"
@@ -142,7 +145,7 @@ def atomic_report(path, report):
         pending.replace(path)
 
 
-def remember_rendered_range(job_id, result, start, seconds):
+def remember_rendered_range(job_id, result, start, seconds, key_plan=None):
     """Publish timing only for the exact export returned by this worker."""
     if not job_id or not re.fullmatch(r"[0-9a-f]{24}", job_id):
         return
@@ -150,7 +153,8 @@ def remember_rendered_range(job_id, result, start, seconds):
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_report(directory / (job_id + ".json"),
-                      {"cacheId": result.stem, "start": start, "seconds": round(seconds, 3)})
+                      {"cacheId": result.stem, "start": start, "seconds": round(seconds, 3),
+                       **({"autoKey": key_plan} if key_plan else {})})
     except OSError:
         # A metadata write failure must not discard an otherwise valid MP3.
         print("未能保存实际选段，回执将沿用请求范围。", file=sys.stderr)
@@ -185,6 +189,32 @@ def vocal_gain(path):
     if not values:
         raise ValueError("未能测量人声音量。")
     return round(max(-24, min(24, -17.1 - float(values[-1]))), 1)
+
+
+def prepared_key(plan, original, work):
+    """Finalize both parts before tuning. Never deliver a transposed lead over the wrong bed."""
+    if not valid_plan(plan):
+        raise ValueError("人声和伴奏的移调设置不匹配。")
+    step = plan["backingSemitones"]
+    if not step:
+        return plan, original
+    try:
+        return plan, transposed_backing(original, work / "back-shifted.wav", step)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # A codec can fail on the actual rate or layout even after a successful probe.
+        safe = choose_key(plan["speechHz"], plan["guideHz"], False)
+        return dict(safe, backingFallback=True), original
+
+
+def saved_key(work, dry):
+    try:
+        evidence = json.loads((work / "auto-key.json").read_bytes())
+        plan = evidence["plan"]
+        if valid_plan(plan) and evidence["drySha256"] == sha(dry):
+            return plan
+    except (OSError, TypeError, KeyError, ValueError):
+        pass
+    return None
 
 
 def make_cover(args):
@@ -268,8 +298,10 @@ def make_cover(args):
         voice_key = file_key(ref)
     # Reuse the source, stems and raw takes. A vocal tuned with the old
     # fixed pitch floor must not masquerade as an adaptive render.
-    if use_dynamic or (use_score and "rendered_vocal" not in preset):
-        voice_key = digest(voice_key, "adaptive-speech-pitch-v1")
+    auto_key = use_dynamic or (use_score and "rendered_vocal" not in preset)
+    shift_available = bool(auto_key and backing_available())
+    if auto_key:
+        voice_key = digest(voice_key, "adaptive-speech-pitch-v1", KEY_VERSION, shift_available)
     auto = args.backing_db is None
     validate_output(Path("cover.mp3"), 0, args.backing_trim_db if auto else args.backing_db)
     key = digest("cover-v1", source_key, start, seconds, voice_key)
@@ -305,6 +337,7 @@ def make_cover(args):
     route = ("fish-score" if use_score else "fish-phoneme") if args.method == "fish" else "bs-roformer-freevc"
     stem_request = conversion_request = False
     audit = None
+    key_plan = None
     with lock_directory(work), model_admission(BASE) as reserve_model:
         identity = ordinary_recipe(result.stem)
         archived = lookup(BASE, "ordinary", identity)
@@ -317,11 +350,28 @@ def make_cover(args):
                 with delivery_media_lock(result):
                     restored.replace(result)
         reused = previous is not None or (result.is_file() and receipt.is_file())
+        if auto_key and reused:
+            if previous:
+                saved = json.loads((previous["mix"].parent / "manifest.json").read_bytes())
+                key_plan = saved.get("settings", {}).get("autoKey")
+            elif receipt.is_file():
+                key_plan = json.loads(receipt.read_bytes()).get("autoKey")
         if not reused:
             dry, backing = work / "sung.wav", work / "back.wav"
+            if auto_key and dry.is_file():
+                key_plan = saved_key(work, dry)
+            needs_singing = not dry.is_file() or (auto_key and key_plan is None)
+            tuned_bed = None
             if use_score:
                 backing = recipe / "back.wav"
-                if not dry.is_file():
+                partial_score = abs(start-preset["start"]) > .0001 or abs(start+seconds-preset["end"]) > .0001
+                if partial_score:
+                    if not (work / "back.wav").is_file():
+                        ffmpeg(["-ss", start-preset["start"], "-i", backing, "-t", seconds,
+                                "-c:a", "pcm_s24le", work / "back.pending.wav"])
+                        (work / "back.pending.wav").replace(work / "back.wav")
+                    backing = work / "back.wav"
+                if needs_singing:
                     report_progress("tuning")
                     pending = work / "sung.pending.wav"
                     if "rendered_vocal" in preset:
@@ -329,17 +379,23 @@ def make_cover(args):
                                 "-t", seconds, "-c:a", "pcm_s24le", pending])
                     else:
                         from phrase_cover import render
-                        render(score, recipe / "guide.wav", pending)
-                    if abs(start-preset["start"]) > .0001 or abs(start+seconds-preset["end"]) > .0001:
-                        if "rendered_vocal" not in preset:
-                            ffmpeg(["-ss",start-preset["start"],"-i",pending,"-t",seconds,"-c:a","pcm_s24le",work / "trim.wav"])
+                        takes = [recipe / row["source"] for row in preset["takes"]
+                                 if row["anchors"][0][1] < start+seconds and row["anchors"][-1][1] > start]
+                        profile = speech_profile(list(dict.fromkeys(takes))[:3])
+                        guide = guide_profile(recipe / "guide.wav", preset.get("guide_start", preset["start"]),
+                                              start, seconds, [(start, start+seconds, "")])
+                        key_plan, tuned_bed = prepared_key(choose_key(profile, guide, shift_available), backing, work)
+                        render(score, recipe / "guide.wav", pending,
+                               transpose_semitones=key_plan["vocalSemitones"])
+                        if partial_score:
+                            ffmpeg(["-ss", start-preset["start"], "-i", pending, "-t", seconds,
+                                    "-c:a", "pcm_s24le", work / "trim.wav"])
                             (work / "trim.wav").replace(pending)
-                        ffmpeg(["-ss",start-preset["start"],"-i",backing,"-t",seconds,"-c:a","pcm_s24le",work / "back.wav"])
                     check_length(pending, seconds, .03)
+                    if auto_key:
+                        atomic_report(work / "auto-key.json", {"plan":key_plan, "drySha256":sha(pending)})
                     pending.replace(dry)
-                if (work / "back.wav").is_file():
-                    backing = work / "back.wav"
-            elif not (dry.is_file() and backing.is_file()):
+            elif needs_singing or not backing.is_file():
                 if paid_split:
                     vocals, bed, _ = paid_split
                 else:
@@ -359,7 +415,7 @@ def make_cover(args):
                     ffmpeg([*trim_input(bed, start-origin), "-t", seconds, "-c:a", "pcm_s24le",
                             work / "back.pending.wav"])
                     (work / "back.pending.wav").replace(backing)
-                if not dry.is_file():
+                if needs_singing:
                     if use_dynamic:
                         from sung_japanese import check_full_lyric_timing, sing
                         if args.full and start == 0.:
@@ -368,11 +424,25 @@ def make_cover(args):
                         report_progress("tuning", 0, len(selected))
                         print("正在合成 Fish 念词并逐音素调音", file=sys.stderr, flush=True)
                         pending = work / "sung.pending.wav"
+                        def select_key():
+                            nonlocal key_plan, tuned_bed
+                            from fish_lines import get_take
+                            def primary(text):
+                                return get_take(BASE, text, language, voice_id=voice_id)
+                            choice, fresh = plan_cover(vocals, origin, start, seconds, selected,
+                                                       primary, shift_available)
+                            key_plan, tuned_bed = prepared_key(choice, backing, work)
+                            return key_plan["vocalSemitones"], fresh
                         audit = sing(BASE, vocals, origin, selected, start, seconds, pending,
                                      readings=readings, language=language, progress=report_progress,
-                                     voice_id=voice_id, score_cues=score_cues, resume_source=source_key)
+                                     voice_id=voice_id, score_cues=score_cues, resume_source=source_key,
+                                     plan_key=select_key)
                         check_length(pending, seconds, .03)
+                        if not valid_plan(key_plan) or audit.get("transpose_semitones", 0) != key_plan["vocalSemitones"]:
+                            raise ValueError("已生成的人声与选调记录不匹配。")
+                        audit["autoKey"] = key_plan
                         atomic_report(work / "alignment.json", audit)
+                        atomic_report(work / "auto-key.json", {"plan":key_plan, "drySha256":sha(pending)})
                         pending.replace(dry)
                     else:
                         report_progress("converting")
@@ -385,6 +455,13 @@ def make_cover(args):
                 clear(work)
             report_progress("mixing")
             result.parent.mkdir(parents=True, exist_ok=True)
+            if auto_key:
+                if not valid_plan(key_plan):
+                    raise ValueError("无法核实当前人声的选调记录。")
+                # On resume the vocal already has a fixed key. Failure to reproduce its
+                # backing must stop the mix instead of silently resetting one stem.
+                backing = tuned_bed or transposed_backing(backing, work / "back-shifted.wav",
+                                                          key_plan["backingSemitones"])
             if use_score:
                 from dynamics_marks import recipe_lines
                 guide_source = recipe / "guide.wav"
@@ -397,7 +474,9 @@ def make_cover(args):
                 if not guide_source.is_file() and (work / "guide.wav").is_file():
                     guide_source = work / "guide.wav"
             vocal, bed, measure = prepare_mix(work, guide_source, offset, dry, backing, start, seconds,
-                                              selected, readings, auto, language, reserve_model)
+                                              selected, readings, auto, language, reserve_model, key_plan)
+            if key_plan:
+                measure["autoKey"] = key_plan
             with tempfile.TemporaryDirectory(dir=result.parent) as tmp:
                 tmp = Path(tmp)
                 if auto:
@@ -429,14 +508,16 @@ def make_cover(args):
                         backingDb=args.backing_db, backingTrimDb=args.backing_trim_db, cacheId=result.stem)
         if paid_split:
             settings["sourceStems"] = paid_split[2]
+        if valid_plan(key_plan):
+            settings["autoKey"] = key_plan
         filename = label(title, 120) + " - " + label(voice, 48) + "翻唱.mp3"
         if not archived:
             archive(BASE, "ordinary", identity, title, voice, start, seconds, {"mix": (result, filename)}, settings=settings)
-        remember_rendered_range(os.environ.get(JOB_ENV), result, start, actual)
+        remember_rendered_range(os.environ.get(JOB_ENV), result, start, actual, key_plan)
     print(json.dumps(dict(route=route, fish_voice_id=voice_id, seconds=round(actual, 3), start=start, backing_db=args.backing_db,
                           finished_cache_hit=reused, separation_submitted=stem_request,
                           source_stems=paid_split[2] if paid_split else None,
-                          conversion_step_ran=conversion_request, alignment=audit,
+                          conversion_step_ran=conversion_request, alignment=audit, autoKey=key_plan,
                           mix=json.loads(receipt.read_text()) if receipt.is_file() else {},
                           elapsed_s=round(time.monotonic()-started, 2))))
     print("MEDIA:" + str(result))

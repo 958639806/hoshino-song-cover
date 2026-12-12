@@ -10,7 +10,7 @@ import soundfile as sf
 from cover import file_key
 from cover_voices import DEFAULT_VOICE
 from fish_lines import get_take, separate_phrase, MANDARIN_LOW_REGISTER_DIRECTION
-from phrase_cover import render_phrase, speech_pitch_floor
+from phrase_cover import render_phrase, speech_pitch_floor, transpose_pitch, validate_transposition
 
 
 RATE = 44100
@@ -488,7 +488,8 @@ def recognize_high_register(rec, signal, rate, phones, post):
     return slower[np.clip(frames, 0, len(slower)-1)], marks
 
 
-def render_scored_line(base, rec, src, origin, cue, phones, candidates, voice_id, take_source=None):
+def render_scored_line(base, rec, src, origin, cue, phones, candidates, voice_id, take_source=None,
+                       *, transpose_semitones=0):
     from score_guide import tune_score_line
 
     rate = src.samplerate
@@ -504,7 +505,8 @@ def render_scored_line(base, rec, src, origin, cue, phones, candidates, voice_id
             take, fresh = (take_source or get_take)(base, text, "ja", voice_id=voice_id)
             requests += fresh
             score, wave, metrics = tune_score_line(
-                rec, take, phones, cue, signal, rate, origin + first / rate)
+                rec, take, phones, cue, signal, rate, origin + first / rate,
+                transpose_semitones=transpose_semitones)
         except (OSError, RuntimeError, ValueError) as err:
             attempts.append(dict(index=idx, failure=str(err)))
             continue
@@ -518,8 +520,28 @@ def render_scored_line(base, rec, src, origin, cue, phones, candidates, voice_id
     return wave, dict(**metrics, selected_index=idx, candidates=attempts), requests
 
 
+def _expanded_rhythm(template, begin, end, origin, duration):
+    """Try the full LRC span only if fitting an earlier take to local onsets failed."""
+    if template is None or len(template) < 2:
+        return None
+    pattern = np.asarray(template, dtype=float)
+    left, right = max(0., begin-origin), min(duration, end-origin)
+    if (pattern.ndim != 1 or not np.isfinite(pattern).all() or pattern[-1]-pattern[0] <= .05
+            or not np.all(np.diff(pattern) > 0) or right-left < max(.24, .055*len(pattern))):
+        return None
+    times = left + (pattern-pattern[0])/(pattern[-1]-pattern[0])*(right-left)
+    times[0], times[-1] = left+.025, right-.025
+    if np.min(np.diff(times)) < .035:
+        return None
+    return np.column_stack((times, np.full(len(times), .18), np.ones(len(times))))
+
+
 def sing(base, vocals, origin, lines, start, seconds, destination, readings=None, language="ja",
-         progress=None, *, voice_id=DEFAULT_VOICE, score_cues=None, resume_source=None):
+         progress=None, *, voice_id=DEFAULT_VOICE, score_cues=None, resume_source=None,
+         transpose_semitones=0, plan_key=None):
+    validate_transposition(transpose_semitones)
+    if plan_key is not None and (transpose_semitones or not callable(plan_key)):
+        raise ValueError("请使用自动选调函数或指定固定移调量，不能同时使用两种方式。")
     if progress:
         progress("tuning", 0, len(lines))
     rec = aligner(base, language)
@@ -530,6 +552,8 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
     guide_patterns = {}
 
     def remember_take(words, entry):
+        if language == "zh" and entry.get("guide_pattern"):
+            guide_patterns.setdefault(words, np.asarray(entry["guide_pattern"], dtype=float))
         if entry.get("fish_take_sha256"):
             key = (entry["fish_text"], entry.get("speech_direction"))
             passed_takes.setdefault(words, {})[key] = entry
@@ -548,10 +572,20 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
             except ValueError as exc:
                 raise ValueError(f"{begin:.2f} 秒的歌词无法对齐。{exc}") from exc
         windows, repeated = phrase_windows(src, origin, lines, rec, sequences, language)
+        if plan_key is not None:
+            # Sample only after the lyrics and guide windows validate. Decide
+            # once, before any cached line or scored phrase can enter the mix.
+            transpose_semitones, prefetch_fish_requests = plan_key()
+            validate_transposition(transpose_semitones)
+            if type(prefetch_fish_requests) is not int or prefetch_fish_requests < 0:
+                raise ValueError("自动选调返回的念词请求次数无效。")
+            requests += prefetch_fish_requests
         if resume_source is not None:
             from line_resume import LineResume, TakeTrace
             settings = [origin, start, seconds, RATE, lines, readings, voice_id, score_cues,
                         choices, sequences, windows]
+            if transpose_semitones:
+                settings.append({"transpose_semitones": transpose_semitones})
             resume = LineResume.for_job(base, destination, resume_source, vocals, language,
                                         settings, repeated, len(out))
         for i, (begin, end, words) in enumerate(lines):
@@ -573,7 +607,8 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                 if cue["end"] <= start or cue["start"] >= start + seconds:
                     continue
                 wave, entry, fresh = render_scored_line(base, rec, src, origin, cue, phones,
-                                                       candidates, voice_id, take_source)
+                                                       candidates, voice_id, take_source,
+                                                       transpose_semitones=transpose_semitones)
                 requests += fresh
                 pos = round((entry["start"] - start) * RATE)
                 lo, hi = max(0, -pos), min(len(wave), len(out) - pos)
@@ -735,6 +770,7 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
             if (language == "zh" and marks[-1, 0] > marks[0, 0] + .05
                     and words not in guide_patterns):
                 guide_patterns[words] = marks[:, 0].copy()
+                guide_timing["guide_pattern"] = guide_patterns[words].tolist()
             if language == "zh":
                 from mandarin import pause_reading, fallback_readings
                 paused = pause_reading(words, signal, rate, marks)
@@ -757,6 +793,11 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
             voiced = hz > 0
             pitch = (f0.xs()[voiced]+t0, hz[voiced])
             upper = sustained_high_pitch(pitch) if language == "ja" and len(phones) <= 12 else None
+            # Recover octave errors in the original register. Every take,
+            # including retries and repeated lyrics, follows this same key.
+            pitch = transpose_pitch(pitch, transpose_semitones)
+            if upper is not None:
+                upper = transpose_pitch(upper, transpose_semitones)
             attempts = []
             selected = None
             original_take = None
@@ -794,6 +835,32 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                     if acceptable(metrics, guide_per):
                         selected = (score, wave, metrics, idx, text, take)
                         break
+                if (selected is None and language == "zh" and guide_timing.get("guide_timing") == "reused_rhythm"
+                        and len(phones) == len(guide_patterns[words])):
+                    # The singer may have a longer pickup or release than the onset
+                    # detector inferred. Never reuse the earlier rendered waveform.
+                    expanded = _expanded_rhythm(guide_patterns[words], begin, end, t0, len(signal)/rate)
+                    if expanded is not None:
+                        lo, hi = edges(signal, rate, expanded)
+                        expanded[:, 0] += t0
+                        first = max(0, round((lo+.2-.0125)/.02))
+                        last = round((hi+.2-.0125)/.02)+1
+                        errors = phone_errors(phones, rec.decoded(post, first, last))
+                        per = errors["edits"]/len(phones)
+                        try:
+                            score, wave, metrics = tune_line(rec, take, phones, expanded, t0+lo, t0+hi, pitch, per)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            attempts.append(dict(index=idx, reused_take=True, expanded_span=True, failure=str(exc)))
+                        else:
+                            metrics.update(reused_take=True, expanded_span=True)
+                            if low:
+                                metrics["speech_direction"] = "low_register"
+                            attempts.append(dict(index=idx, **metrics))
+                            if acceptable(metrics, per):
+                                left, right = t0+lo, t0+hi
+                                guide_errors, guide_per = errors, per
+                                guide_timing["guide_timing"] = "expanded_repeated_rhythm"
+                                selected = (score, wave, metrics, idx, text, take)
                 if selected is not None:
                     break
             for idx, text in enumerate(candidates if selected is None else ()):
@@ -901,4 +968,5 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
         progress("tuning", len(lines), len(lines))
     return dict(language=language, alignment_unit="syllable" if language == "zh" else "phone",
                 resumed_lines=resume.hits if resume else 0,
-                fish_voice_id=voice_id, fish_requests=requests, lines=report)
+                fish_voice_id=voice_id, fish_requests=requests, lines=report,
+                **({"transpose_semitones": transpose_semitones} if transpose_semitones else {}))

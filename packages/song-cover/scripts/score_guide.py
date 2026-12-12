@@ -9,7 +9,7 @@ import parselmouth as pm
 from parselmouth.praat import run
 import soundfile as sf
 
-from phrase_cover import render_phrase
+from phrase_cover import render_phrase, transpose_pitch
 from sung_japanese import acceptable, edges, phone_errors
 
 
@@ -84,7 +84,7 @@ def _restore_for_checking(wave, rate, anchors, phones, rec, hz):
     return phone_errors(phones, rec.decoded(post)), points
 
 
-def tune_score_line(rec, take, phones, cue, signal, rate, t0):
+def tune_score_line(rec, take, phones, cue, signal, rate, t0, *, transpose_semitones=0):
     start, end = cue["start"], cue["end"]
     if start < t0-.001 or end > t0+len(signal)/rate+.001:
         raise ValueError("原唱音频没有覆盖整条音节谱。")
@@ -124,7 +124,8 @@ def tune_score_line(rec, take, phones, cue, signal, rate, t0):
     if guide_hits.sum() < max(3,.22*n):
         raise ValueError("原唱的可辨音素与音节谱的节奏不一致。")
     run("random_initializeWithSeedUnsafelyButPredictably (1)")
-    wave, wr = render_phrase(take, anchors, (pitch.xs()[voiced]+t0, hz[voiced]))
+    melody = transpose_pitch((pitch.xs()[voiced]+t0, hz[voiced]), transpose_semitones)
+    wave, wr = render_phrase(take, anchors, melody)
     _silence_rests(wave,wr,start,rests)
     direct_post = rec.posterior(wave, wr)
     direct = phone_errors(phones,rec.decoded(direct_post))
