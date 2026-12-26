@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packages" / "song-cover-paid" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packages" / "song-cover" / "scripts"))
 import qq_shortcuts as qq
 
 

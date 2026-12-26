@@ -40,24 +40,27 @@ def model_admission(base):
             lease = resources.enter_context((base / ".ordinary-model.lock").open("a+b"))
             started = time.monotonic()
             deadline = min(started + MODEL_WAIT_SECONDS, float(os.environ.get(DEADLINE_ENV, "inf")))
-            waited = False
+            waiting_stage = None
             while True:
                 try:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    stage = "waiting_model_slot"
                     reason = "另一个普通翻唱任务仍在使用调音模型"
                 else:
                     available = available_memory_kib()
                     if available >= MIN_AVAILABLE_KIB:
                         held = True
-                        return waited
+                        return waiting_stage is not None
                     fcntl.flock(lease, fcntl.LOCK_UN)
-                    reason = f"服务器可用内存 {available // 1024} MiB，低于所需的 2560 MiB"
-                if not waited:
-                    report("waiting_model")
+                    stage = "waiting_memory"
+                    reason = (f"服务器可用内存 {available // 1024} MiB，"
+                              f"低于所需的 {MIN_AVAILABLE_KIB // 1024} MiB")
+                if waiting_stage != stage:
+                    report(stage)
                     if not os.environ.get(JOB_ENV):
                         print(f"等待调音资源，{reason}，将自动重试。", file=sys.stderr, flush=True)
-                    waited = True
+                    waiting_stage = stage
                 now = time.monotonic()
                 if now >= deadline:
                     raise RuntimeError(f"等待调音资源已达本次时限，已等待 {int(now - started)} 秒。"

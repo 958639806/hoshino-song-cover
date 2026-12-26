@@ -6,13 +6,13 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
+import { sweepQqCoverProofs, registerQqCoverOrigins, bindQqCoverPrompt, resolveQqCoverRequester, captureQqCompletionRoute,
   deliverQqCover, deliverQqCoverFailure, replyDeadline, sendQqCoverUpdate,
-  rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
+  readQqCoverUtterance, rememberQqCoverReceipt, qqCoverPayloadReply, qqCoverToolReply,
   storeQqCoverInvocation, takeQqCoverInvocation } from "./qq-completion.js";
-import { coverPrompt, coverReplyRules, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
+import { retiredVersion, coverPrompt, coverReplyRules, prepareCover, offerSpokenChoices, selectCoverSong, holdCoverRange,
   stageRepeatShareReply, submitCoverOnce, songSourceHelp } from "./cover-dialog.js";
-import { isDecimalSong, numericSongId, reviewCoverCollection, songSourceSchema } from "./intent-review.js";
+import { isDecimalSong, numericSongId, validateCollectionSource, songSourceSchema } from "./intent-review.js";
 
 const coverHome = join(homedir(), ".local/share/hoshino-cover");
 // OpenClaw retires the JS capture on reload. Detached workers and their
@@ -24,7 +24,7 @@ function workerRoot(api) {
 }
 const mediaRoot = join(homedir(), ".openclaw", "media", "outbound", "song-cover");
 const toolName = "hoshino_song_cover";
-const description = "按当前点歌人意愿制作普通翻唱，或暂存尚缺歌曲、模式的点歌。mode 仅在点歌人已经选择时填写；新消息只补充歌名、模式、范围或音色时，直接接续。已选择付费用付费工具。普通/付费均只在确实要下单时制作。讨论、问价只需回答。进度用 jobId 或 queueStatus:true，领取才加 collect:true。";
+const description = "当前点歌人明确要你现在制作一首翻唱，或正在补本人待定点歌，才按原话调用。用网易云单曲链接、明确的 ID 或歌名，保留指定音色和范围。仅提供普通翻唱。要求付费版时不可调用或代换。只分享、点评、举例、引用、假设、撤回、聊旧任务均不下单。查询用 jobId 或 queueStatus，明确要求本人原会话重发成品才用 collect。";
 const groupSession = /^agent:main:qqbot:(?:[^:]+:)?group:[^:]+$/i;
 const guardKey = Symbol.for("openclaw.qqGroupOwnerGuard");
 
@@ -32,21 +32,20 @@ const parameters = {
   type: "object",
   additionalProperties: false,
   properties: {
-    action: {type:"string", enum:["order","replace","new","cancel"], description:"order 接续当前点歌，replace 换歌并保留模式、音色及范围，new 从头开始另一单，cancel 取消待定点歌。"},
-    mode: {type:"string", enum:["ordinary","paid"], description:"点歌人实际选择的模式，普通为 ordinary。未知时省略。"},
+    action: {type:"string", enum:["order","replace","new","cancel"], description:"点歌时可选。order 接续当前点歌，replace 换歌并保留音色及范围，new 另开一单，cancel 取消待定点歌。查任务、领取、查音色时省略。"},
     listVoices: { type: "boolean", const: true, description: "查看内置音色时只传 listVoices: true" },
     queueStatus: { type: "boolean", const: true, description: "查询本人在当前 QQ 会话的在途任务及最近一次结束的任务，只传 queueStatus:true" },
     jobId: { type: "string", pattern: "^[a-f0-9]{24}$", description: "在原 QQ 会话查询此任务；明确要领取时加 collect:true" },
-    collect: { type: "boolean", const: true, description: "用户明确要求领取或重发成品时，与 jobId 一起传" },
-    song: { type: "string", minLength: 1, maxLength: 2048, description: "网易云歌曲链接、明确的网易云歌曲 ID，或要在网易云搜索的原歌名" },
+    collect: { type: "boolean", const: true, description: "明确要求领取或重发时只传 jobId 和 collect:true。标准回传包括一条语音和一份 MP3。" },
+    song: { type: "string", minLength: 1, maxLength: 2048, description: "本轮选中的网易云单曲链接、明确歌曲 ID 或原歌名。只有 ID 也能下单。用户排除、发错、撤回的歌不要传。待补歌时省略。" },
     songSource: songSourceSchema,
     artist: { type: "string", minLength: 1, maxLength: 160, description: "点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。" },
-    choice: { type: "integer", minimum: 1, maximum: 4, description: "点歌人明确从已展示的网易云结果中选第几项，从 1 开始。"},
+    choice: { type: "integer", minimum: 1, maximum: 4, description: "点歌人从已展示的网易云结果中选第几项，从 1 开始。选序号只传 choice，不能同时传 song 或 artist。"},
     lyrics: { type: "string", description: "可选的原文 LRC 附件绝对路径" },
-    voice: { type: "string", minLength: 1, maxLength: 2048, description: "指定的 Fish 音色别名、32 位模型 ID 或官方模型链接，省略时使用配置的默认音色" },
+    voice: { type: "string", minLength: 1, maxLength: 2048, description: "照抄点歌人明确指定的音色名称、32 位模型 ID 或官方模型链接，不改写成内部代号。未指定就省略。" },
     start: { type: "number", minimum: 0, description: "起点，单位秒" },
     seconds: { type: "number", exclusiveMinimum: 0, description: "选段时长，单位秒" },
-    full: { type: "boolean", description: "用户要求翻唱整首时选 true" },
+    full: { type: "boolean", description: "仅明确要求整首时传 true。用户没有说范围时省略，不为普通翻唱默认添加。" },
     method: { type: "string", enum: ["fish", "freevc"], description: "默认 fish，仅按明确要求选 freevc" },
     backingTrimDb: { type: "number", minimum: -24, maximum: 24, description: "在自动配平的基础上调整伴奏，单位 dB" },
     backingDb: { type: "number", minimum: -24, maximum: 24, description: "用户明确要求固定伴奏增益时使用，单位 dB" }
@@ -66,7 +65,7 @@ function validateOrderFields(args) {
   });
   if (invalid?.[0] === "start") throw new Error("试听起点须为 0 秒或更晚。请只询问合适的起点。");
   if (invalid?.[0] === "seconds") throw new Error("试听时长须大于 0 秒。请只询问合适的时长。");
-  if (invalid) throw new Error("翻唱参数无效。请查阅 hoshino_song_cover 的参数说明。普通模式用 ordinary，歌名或歌曲 ID 用 song，试听秒数用数值 seconds。");
+  if (invalid) throw new Error("翻唱参数无效。请查阅 hoshino_song_cover 的参数说明。歌名或歌曲 ID 用 song，试听秒数用数值 seconds。");
 }
 
 function workerArguments(args) {
@@ -161,6 +160,41 @@ function jobCommand(api, operation, payload) {
   });
 }
 
+// The authenticated request and worker must agree. Only the installed
+// catalog can establish that an alias and the user's display name are equal.
+async function matchingVoice(api, snapshot, args, signal) {
+  if (typeof args.voice !== "string" || !args.voice.trim() || args.action === "cancel" ||
+      args.method === "freevc" || args.voice.length > 2048) return;
+  const input = readQqCoverUtterance(snapshot);
+  if (input?.kind !== "text" || !input.text) return;
+  const fold = text => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/gu," ");
+  const text = fold(input.text);
+  const supplied = fold(args.voice);
+  // A short alias may occur inside the complete label, or in the way the
+  // sender addresses the bot. Keep the longest verified spelling.
+  // Model IDs and URLs must occur in the authenticated source.
+  if (!supplied || supplied.length > 160 || /^[a-f0-9]{32}$/u.test(supplied) ||
+      supplied.includes("://") || /[\x00-\x1f\x7f]/u.test(args.voice)) return;
+  let evidence = await jobCommand(api,"voice-identity",{voice:args.voice});
+  // Keep catalog names intact, including any ending in a voice descriptor.
+  // Only a miss can use a second exact, unique name contained in this message.
+  const base = supplied.replace(/\s*的\s*(?:声音|音色|声线)$/u,"").trim();
+  if (!evidence?.id && base && base !== supplied && text.includes(supplied)) {
+    signal?.throwIfAborted();
+    if (readQqCoverUtterance(snapshot) !== input) throw new Error("本轮点歌消息已变化，请重新点歌。");
+    evidence = await jobCommand(api,"voice-identity",{voice:base});
+  }
+  signal?.throwIfAborted();
+  if (readQqCoverUtterance(snapshot) !== input) throw new Error("本轮点歌消息已变化，请重新点歌。");
+  if (!/^[a-f0-9]{32}$/u.test(evidence?.id) || !Array.isArray(evidence.names)) return;
+  const found = evidence.names.filter(n => typeof n === "string" && n.length <= 160 &&
+    !/[\x00-\x1f\x7f]/u.test(n) && fold(n).length > 0 &&
+    (text.includes(fold(n)) || (n === evidence.spacingName && text.includes(supplied) &&
+      fold(n).replaceAll(" ", "") === supplied.replaceAll(" ", ""))));
+  const label = found.sort((a,b) => fold(b).length - fold(a).length)[0];
+  return label ? {label,id:evidence.id} : undefined;
+}
+
 async function checkedFile(reportedPath, expectedHash) {
   const path = await realpath(reportedPath);
   if (dirname(path) !== await realpath(mediaRoot) || !/^[a-f0-9]{24}\.mp3$/.test(basename(path))) {
@@ -181,7 +215,9 @@ const progressLabels = {
   waiting_slot: "渲染位置都在使用，正在排队等空位",
   preparing: "正在准备原曲和歌词", separating: "正在分离原唱与伴奏",
   preparing_backing: "正在截取伴奏选段",
-  waiting_model: "正在等待调音资源，资源可用后会自动继续",
+  waiting_model: "正在等调音模型或可用内存，最多等待 10 分钟，资源足够后会自动继续",
+  waiting_memory: "服务器可用内存不足，调音尚未开始。资源足够后会自动继续，最多等 10 分钟",
+  waiting_model_slot: "另一首歌正在调音，模型空闲后会自动继续，最多等 10 分钟",
   tuning: "正在逐句合成和调音", converting: "正在转换人声", mixing: "正在配平人声与伴奏",
   encoding: "正在导出 MP3", verifying: "正在校验成品", waiting_cache: "正在等同一音源的缓存写入",
 };
@@ -265,7 +301,7 @@ function queueResponse(queue) {
 
 function progressMarker(p) {
   const phase = p?.stage === "waiting_shared" ? p.sharedStage : p?.stage;
-  if (!["separating", "waiting_model", "tuning", "converting", "mixing"].includes(phase)) return;
+  if (!["separating", "waiting_model", "waiting_memory", "waiting_model_slot", "tuning", "converting", "mixing"].includes(phase)) return;
   const half = phase === "tuning" && p.total > 0 && p.completed >= p.total / 2;
   return [p.stage, phase, half ? 1 : 0].join("/");
 }
@@ -363,6 +399,7 @@ function registerDeliveryRecovery(api) {
       const active = ++generation;
       const poll = async () => {
         try {
+          sweepQqCoverProofs();
           const { deliveries } = await jobCommand(api, "list-deliveries", {});
           if (active === generation) {
             for (const { scope, jobId, route } of deliveries) watchCompletion(api, route, scope, jobId);
@@ -396,7 +433,95 @@ function qqTrigger(ctx) {
   if (triggers.length || (r?.channel==="qqbot" && r.accountId && r.senderId && r.sourceMessageId)) return "user";
 }
 
+function sameReceiptSession(binding, session, run, started, details) {
+  if (binding===hashParts(session,run,"qqbot",started.account)) return true;
+  // The owner's DM enters via agent:main:main, while the message tool signs
+  // the account-qualified direct session. Verify both the routed peer and the
+  // entire signed tuple before accepting this alias.
+  const peer=started.sender.toLowerCase();
+  return session==="agent:main:main" && /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u.test(peer) &&
+    details.channel==="qqbot" && typeof details.to==="string" && details.to.toLowerCase()==="qqbot:c2c:"+peer &&
+    binding===hashParts("agent:main:qqbot:"+started.account+":direct:"+peer,run,"qqbot",started.account);
+}
+
+// Suppress a second plain-text reply only after QQ has acknowledged the
+// final message for this exact sender, account, session and cover turn.
+function createReplyGuard() {
+  const coverTurns=new Map(), finalReplies=new Map();
+  const store=(map,key,value)=>{
+    map.delete(key);
+    while(map.size>=1024) map.delete(map.keys().next().value);
+    map.set(key,value);
+  };
+  function before(event,ctx) {
+    const tool=event.toolName.replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__)/u, "");
+    const run=ctx.runId || event.runId, call=event.toolCallId || ctx.toolCallId;
+    const runKey=ctx.sessionKey && run && hashParts(ctx.sessionKey,run);
+    if (runKey) finalReplies.delete(runKey);
+    const r=resolveQqCoverRequester(ctx,run);
+    const fromUser=runKey && r?.channel==="qqbot" && r.accountId && r.senderId && r.sourceMessageId &&
+      [r.trigger,ctx.trigger].every(t=>t==null || t==="user");
+    const turn=fromUser && hashParts(ctx.sessionKey,run,r.accountId,r.senderId,r.sourceMessageId);
+    const args=event.params;
+    if (tool==="message" && turn && call && args?.action==="send" && args.final===true &&
+        args.dryRun!==true && typeof args.message==="string" && args.message.trim() &&
+        !["media","mediaUrl","mediaUrls","filePath","path","buffer","contentType","attachment","attachments","buttons",
+          "components","card","interactive","presentation","channelData"].some(k=>args[k]!=null) &&
+        Date.now()-coverTurns.get(turn)<=120000) {
+      store(finalReplies,runKey,{call,account:r.accountId,sender:r.senderId,source:r.sourceMessageId,sent:false,at:Date.now()});
+    }
+    if (tool === toolName && turn) store(coverTurns,turn,Date.now());
+  }
+  function after(event,ctx) {
+    const run=ctx.runId || event.runId, call=event.toolCallId || ctx.toolCallId;
+    if (!ctx.sessionKey || !run) return;
+    const key=hashParts(ctx.sessionKey,run), started=finalReplies.get(key);
+    if (!started) return;
+    if (!/^(?:(?:mcp__openclaw__|openclaw__|openclaw_direct__))?message$/u.test(event.toolName) ||
+        event.error || event.result?.isError) {
+      // A concurrent tool may finish after the final send and supply a new
+      // outcome, even if its before_tool_call preceded the send.
+      finalReplies.delete(key);
+      return;
+    }
+    if (started.call!==call) return;
+    const result=event.result, details=result?.details, delivery=details?.messageDelivery;
+    const proof=delivery?.currentSourceRouteFact;
+    if (Date.now()-started.at>120000 ||
+        details?.deliveryStatus!=="sent" || details.sourceReplyRoute!=="current-source" ||
+        delivery?.status!=="settled" || delivery.partialDelivery!==false || delivery.sourceReplyDelivered!==true ||
+        delivery.sourceRouteDelivered!==true || !delivery.primaryPlatformMessageId ||
+        proof?.schema!=="qq-current-source-route-delivery-v1" ||
+        !sameReceiptSession(proof.bindingSha256,ctx.sessionKey,run,started,details)) return;
+    started.sent=true;
+    started.at=Date.now();
+  }
+  function payloadReply(event,ctx) {
+    const {kind,payload}=event, run=event.runId || ctx.runId, session=event.sessionKey || ctx.sessionKey;
+    if (!["block","final"].includes(kind) || !run || !session || !ctx.accountId ||
+        (event.channel || ctx.channelId)!=="qqbot" || (ctx.channelId && ctx.channelId!=="qqbot") ||
+        !payload?.text || typeof payload.text!=="string" ||
+        payload.isError || (event.sessionKey && ctx.sessionKey && event.sessionKey!==ctx.sessionKey) ||
+        (event.runId && ctx.runId && event.runId!==ctx.runId)) return;
+    const sent=finalReplies.get(hashParts(session,run));
+    if (!sent?.sent || sent.account!==ctx.accountId || Date.now()-sent.at>120000) {
+      return qqCoverPayloadReply(event,ctx);
+    }
+    const plain=Object.entries(payload).every(([k,v])=>v==null || k==="text" ||
+      (k==="replyToId" && v===sent.source) ||
+      (["replyToCurrent","replyToTag"].includes(k) && typeof v==="boolean") ||
+      (["isError","isReasoning","isCommentary","audioAsVoice","videoAsNote"].includes(k) && v===false) ||
+      (["mediaUrls","attachments"].includes(k) && Array.isArray(v) && !v.length) ||
+      (k==="channelData" && typeof v==="object" && !Object.keys(v).length));
+    if (plain) {
+      return {cancel:true,reason:"qq-cover-status-already-delivered"};
+    }
+  }
+  return {before, after, payloadReply};
+}
+
 function registerGroupHooks(api) {
+  const replies = createReplyGuard();
   const isCoverCall = name => /^(?:mcp__openclaw__|openclaw__|openclaw_direct__)?hoshino_song_cover$/u.test(name);
   api.on("before_prompt_build", (event,ctx) => {
     if (ctx.requester?.channel === "qqbot" || ctx.channel === "qqbot" || ctx.messageProvider === "qqbot" ||
@@ -411,7 +536,10 @@ function registerGroupHooks(api) {
   });
   api.on("before_tool_call",(event,ctx) => {
     const reply=qqCoverToolReply(event,ctx);
-    if (!isCoverCall(event.toolName)) return reply;
+    if (!isCoverCall(event.toolName)) {
+      replies.before(event,ctx);
+      return reply;
+    }
     const group = groupSession.test(ctx.sessionKey);
     if (!group && ctx.requester?.channel !== "qqbot" && ctx.channelId !== "qqbot") return;
     const id = event.toolCallId || ctx.toolCallId;
@@ -428,12 +556,14 @@ function registerGroupHooks(api) {
     }
     const snapshot = {sessionKey:ctx.sessionKey,sessionId:ctx.sessionId,runId,requester:{...structuredClone(requester),trigger:"user"}};
     guard?.registerReadContext?.(snapshot);
+    replies.before(event,ctx);
     storeQqCoverInvocation(groupState.calls,id,{snapshot,args:structuredClone(event.params),at:Date.now()});
   });
   api.on("after_tool_call",(event,ctx) => {
+    replies.after(event,ctx);
     if (isCoverCall(event.toolName)) groupState.calls.delete(event.toolCallId || ctx.toolCallId);
   });
-  api.on("reply_payload_sending",qqCoverPayloadReply);
+  api.on("reply_payload_sending",replies.payloadReply);
 }
 
 export default definePluginEntry({
@@ -458,7 +588,23 @@ export default definePluginEntry({
           if (Object.hasOwn(args,"audio")) {
             return {content:[{type:"text",text:songSourceHelp}],details:{state:"missing"}};
           }
+          // Older clients can still send a redundant ordinary selector.
+          // Never turn an obsolete kind of order into a new ordinary job.
+          if ((Object.hasOwn(args,"mode") && args.mode !== "ordinary") || args.action === "confirm") {
+            return {content:[{type:"text",text:retiredVersion.text}],details:{state:retiredVersion.kind}};
+          }
+          if (Object.hasOwn(args,"mode")) {
+            args = {...args};
+            delete args.mode;
+          }
           validateOrderFields(args);
+          // Some model clients add the default action to a job lookup. It never
+          // implies consent to resend or to place a new order.
+          if (args.jobId !== undefined && args.action === "order" &&
+              Object.keys(args).every(k => ["jobId","collect","action"].includes(k))) {
+            args = {...args};
+            delete args.action;
+          }
           if (args.listVoices !== undefined) {
             if (args.listVoices !== true || Object.keys(args).length !== 1) throw new Error("查看翻唱音色时只传 listVoices: true。");
             const catalog = await jobCommand(api, "list-voices", {});
@@ -489,7 +635,7 @@ export default definePluginEntry({
             if (args.jobId !== undefined) {
               if (!/^[a-f0-9]{24}$/.test(args.jobId) || Object.keys(args).some(k => k !== "jobId" && k !== "collect")) throw new Error("查询翻唱时请只传任务号和可选的领取标志。");
               if (args.collect) {
-                const refused = await reviewCoverCollection(api, snapshot, args.jobId, "ordinary", signal);
+                const refused = await validateCollectionSource(api, snapshot, args.jobId, "ordinary", signal);
                 signal?.throwIfAborted();
                 toolContext.assertInvocationCurrent?.();
                 if (refused) {
@@ -506,9 +652,17 @@ export default definePluginEntry({
                   "。请在原来点歌的会话核对任务号。" }], details: { jobId: job.jobId, state: "not_found" } };
               }
             } else {
-              const prepared = await prepareCover(api,snapshot,args,"ordinary",
-                {signal,assertCurrent:()=>toolContext.assertInvocationCurrent?.()});
+              const voice = await matchingVoice(api,snapshot,args,signal);
+              toolContext.assertInvocationCurrent?.();
+              if (voice) args = {...args,voice:voice.label};
+              const prepared = await prepareCover(api,snapshot,args,
+                {signal, verifiedVoice:voice?.label, assertCurrent:()=>toolContext.assertInvocationCurrent?.()});
               if (prepared.kind !== "order") {
+                if (prepared.kind === "unconfirmed_intent" && args.songSource === "id" && args.voice) {
+                  const text = "点歌参数与原消息不一致，尚未提交。请核对音色和选段。";
+                  return {content:[{type:"text",text:text + "只检查原话和调用参数，不能据此猜测权限或歌曲 ID 有误。"}],
+                    details:{state:prepared.kind}};
+                }
                 rememberQqCoverReceipt(route,prepared);
                 return {content:[{type:"text",text:prepared.text}],details:{state:prepared.kind}};
               }
@@ -548,6 +702,7 @@ export default definePluginEntry({
                   }
                   const range = holdCoverRange(snapshot, prepared, selected ?? prepared.recording);
                   if (range) return {reply:range};
+                  if (voice && order.voice === voice.label) order = {...order,voice:voice.id};
                   return {payload:{scope, requestKey, argv:workerArguments(order), route}};
                 },
               });

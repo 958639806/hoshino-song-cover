@@ -154,7 +154,7 @@ def get_recording(base, song):
         raise ValueError("请输入有效的网易云歌曲 ID。")
     directory = base / "downloads" / song
     with ExitStack() as stack:
-        # Both engines share this cache and the same download entitlement.
+        # Concurrent workers share the same verified recording cache.
         deadline = time.monotonic() + 180
         while True:
             try:

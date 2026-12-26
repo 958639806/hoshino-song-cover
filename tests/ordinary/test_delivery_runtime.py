@@ -157,6 +157,13 @@ class DeliveryRuntime(unittest.TestCase):
             cover_job.ensure_delivery_media(job)
         self.assertTrue(target.is_dir())
 
+    def test_rejects_symbolic_file_metadata_before_accessing_media(self):
+        # Covers the file-type check even on Windows accounts without symlink rights.
+        import stat
+        from types import SimpleNamespace
+        with self.assertRaisesRegex(ValueError, "普通文件"):
+            cover_job.file_stamp(SimpleNamespace(st_mode=stat.S_IFLNK | 0o777))
+
     def test_refuses_symbolic_outbound_target(self):
         target, source, job = self.media_fixture(b"expected", b"expected")
         target.parent.mkdir()

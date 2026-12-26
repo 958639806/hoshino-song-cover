@@ -9,14 +9,20 @@ python3 -m venv "$HOME/.local/share/hoshino-cover/venv"
 
 | 设置 | 用途 |
 | --- | --- |
-| `FISH_API_KEY`、`HOSHINO_FISH_MODEL` | 当前 Fish 账户的 API 凭据和可调用的 TTS 模型名称。每个缺少缓存的念词会调用 `https://api.fish.audio/v1/tts`，按账户套餐计费。 |
+| `FISH_API_KEY` | 有权使用所选音色的 Fish API 凭据。生成新念词固定使用 `s3-pro-free`，忽略旧配置 `HOSHINO_FISH_MODEL`。命中缓存不请求 Fish。 |
 | `HOSHINO_DEFAULT_VOICE_ID` | 可选，设置有权使用的 32 位 Fish 模型 ID。未配置时点歌人需明确给出音色。 |
+| `HOSHINO_DEFAULT_VOICE_NAME` | 可选，填写默认音色的完整显示名。模型自行补入该名称而点歌人没提及它时，插件会忽略多余字段。实际默认音色仍由 `HOSHINO_DEFAULT_VOICE_ID` 决定。 |
+| `HOSHINO_QQ_BOT_NAME` | 可选，填写机器人在 QQ 的显示名。只称呼机器人并附上单曲链接时，按分享处理。 |
 | `HOSHINO_VOICE_CATALOG` | 可选，指向音色目录 JSON。结构为 `{"voices":[{"id":"<32位模型ID>","title":"我的音色","nicknames":["别名"]}]}`。 |
 | `HOSHINO_SEPARATOR_URL`、`HOSHINO_SEPARATOR_MODEL` | 可信的 Gradio 分轨服务 HTTPS 根地址及该服务支持的模型名。兼容端点 `/separate_auto` 接受音频、模型名、`CPU only`，前两个结果依次为人声、伴奏 WAV 的文件对象，支持 `/gradio_api/file=` 下载。原始音频会发给该服务。 |
 | `HOSHINO_SONG_SOURCE_URL`、`HOSHINO_SONG_SOURCE_TOKEN` | 网易云按歌曲 ID 取完整原曲时，指定有下载授权的 HTTPS 接口及可选 bearer 令牌。歌名搜索或链接解析得到的网易云歌曲 ID 会传给该接口。 |
 | `HOSHINO_FREEVC_URL` | 仅选用替代的 FreeVC 路线时使用。需要兼容 `/api/predict` 的服务，以及 `~/.local/share/hoshino-cover/voice.wav` 中的授权参考声音。 |
 
 网易云来源通过 `POST` 接收 `id`、`quality=standard`、`use=download`、`relay=1` 查询参数。成功时返回 JSON，`provider` 为 `netease`、`trial` 为 `false`，并给出 `format`（`mp3` 或 `flac`）、正整数 `bytes` 和官方 CDN 的 `url`。可选 `relayUrl` 必须和配置的 HTTPS 接口同源。源码只向配置的接口发送令牌。已缓存的原曲按大小和 SHA-256 核对。
+
+## 免费念词与限流
+
+额度与限制以 [Fish 官方说明](https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits)和账号状态为准。插件在请求 `https://api.fish.audio/v1/tts` 时显式发送 `model: s3-pro-free`。凭据错误、免费模型拒绝、限流和重定向都不会导致自动改用收费型号。点歌由本轮聊天主模型决定。歌曲来源、分轨等环节有各自的费用和权限要求。
 
 ## 自动选调
 
@@ -35,7 +41,7 @@ python3 -m venv "$HOME/.local/share/hoshino-cover/venv"
 | `zh-whisper-base/` | `Systran/faster-whisper-base` | CTranslate2 模型目录，包括 `config.json`、`model.bin`、`tokenizer.json` 和 `vocabulary.txt`。 |
 | `zh-sensevoice/` | `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` | `model.int8.onnx` 和 `tokens.txt`，用于普通话的额外盲听验证。 |
 
-日语还使用 `pyopenjtalk` 的 Open JTalk 词典。请按该依赖的说明安装词典或在首次使用时允许下载。默认模型准入门槛是 Linux `MemAvailable` 至少 2560 MiB。每台主机同时只加载一项普通翻唱调音任务。
+日语还使用 `pyopenjtalk` 的 Open JTalk 词典。请按该依赖的说明安装词典或在首次使用时允许下载。默认模型准入门槛是 Linux `MemAvailable` 至少 2560 MiB。每台主机同时只加载一项普通翻唱调音任务。等待模型或可用内存时每 5 秒检查一次，最多等 10 分钟，并遵守任务剩余时限。内存不足时先释放模型锁，保留已有缓存，满足条件后继续。
 
 ## 从命令行验证
 
@@ -44,5 +50,5 @@ sh scripts/song-cover --help
 sh scripts/song-cover --song '歌名' --full
 ```
 
-首次生产完整演唱需完成以上依赖和声音配置。渲染工作数据和成品缓存保存在 `~/.local/share/hoshino-cover/`。通过 QQ 使用时，用户可发网易云链接或用文字、语音说出歌名。宿主需提供可信消息绑定、语音转写和成品投递适配器，详见仓库安装说明。
+首次生产完整演唱需完成以上依赖和声音配置。渲染工作数据和成品缓存保存在 `~/.local/share/hoshino-cover/`。通过 QQ 使用时，用户可发网易云链接或用文字、语音说出歌名。宿主需提供可信消息绑定和成品投递适配器，语音点歌还需宿主提供转写，详见仓库安装说明。
 管理员可按原曲文件的 SHA-256，在 `~/.local/share/hoshino-cover/recipes/<SHA-256>/corrected.lrc` 保存已对照录音校正的 UTF-8 歌词。普通版会自动用它处理这版录音的试听和整曲。点歌人随本次请求提供 LRC 时，优先用该附件。

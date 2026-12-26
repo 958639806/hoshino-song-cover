@@ -1,0 +1,22 @@
+{
+  "voices": [
+    {
+      "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "title": "海盐（清唱）",
+      "alias": "sea-salt",
+      "nicknames": [
+        "海盐",
+        "同名"
+      ]
+    },
+    {
+      "id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "title": "云雀",
+      "alias": "skylark",
+      "nicknames": [
+        "小雀",
+        "同名"
+      ]
+    }
+  ]
+}

@@ -3,24 +3,12 @@ import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
-registerHooks({resolve(specifier,context,next){
-  const shim=code=>({url:"data:text/javascript,"+encodeURIComponent(code),shortCircuit:true});
-  if (specifier==="openclaw/plugin-sdk/plugin-entry") return shim("export const definePluginEntry=entry=>entry, buildJsonPluginConfigSchema=schema=>({jsonSchema:schema})");
-  if (specifier==="./qq-completion.js") return shim(`
-    export const hasUnavailableQqVoiceTranscript=()=>false,readQqCoverUtterance=()=>undefined,followsQqCoverInput=()=>false;
-    export const previousQqCoverText=()=>undefined;
-    export const readQqCoverMergedLeadIn=()=>[];
-    export const newerQqCoverInputs=()=>[];
-    export const hasUnreadableVoiceAfter=()=>false,qqCoverDraftIdentity=()=>undefined,readQqCoverGroupContext=()=>({});
-    export const rememberQqCoverReceipt=()=>{},rememberQqCoverShareReply=()=>false,qqCoverPayloadReply=()=>undefined,qqCoverToolReply=()=>undefined;
-    export const bindQqCoverPrompt=()=>undefined,resolveQqCoverRequester=c=>c.requester;export const registerQqCoverOrigins=(api,listener)=>{api.ingress=listener};
-    export const captureQqCompletionRoute=()=>null, deliverQqCover=()=>{}, deliverQqCoverFailure=()=>{};
-    export const storeQqCoverInvocation=(calls,id,value)=>calls.set(id,value), takeQqCoverInvocation=()=>undefined;
-    export const sendQqCoverUpdate=async(api,route,claim)=>{const text=await claim(); if(text) api.sent.push(text); return !!text};
-  `);
-  return next(specifier,context);
+
+registerHooks({resolve(spec,ctx,next){
+  if (spec==="openclaw/plugin-sdk/plugin-entry") return {url:"data:text/javascript,export const definePluginEntry=e=>e",shortCircuit:true};
+  return next(spec,ctx);
 }});
-const plugin=(await import("../../packages/song-cover-paid/index.js")).default;
+const plugin=(await import("../../packages/song-cover/index.js")).default;
 const owner="A".repeat(32);
 function fixture(){
   const hooks={},api={sent:[],on:(type,listener)=>{hooks[type]=listener},registerService(){},registerTool(){}};
@@ -56,7 +44,7 @@ test("only the final reply for a real cover tool call is eligible for duplicate 
   assert.equal(toolDelivery(hooks,initial)(),undefined);
   hooks.before_tool_call({toolName:"hoshino_song_cover",toolCallId:"ordinary-call",params:{song:"12345",mode:"ordinary",full:true}},initial);
   assert.equal(toolDelivery(hooks,initial)(),true);
-  for(const [i,text] of ["走北京传","？","那用付费吧"].entries()) {
+  for(const [i,text] of ["用另一个来源","？","那用付费吧"].entries()) {
     const followup=receive(text,"followup-"+i);
     assert.equal(toolDelivery(hooks,followup)(),undefined);
   }

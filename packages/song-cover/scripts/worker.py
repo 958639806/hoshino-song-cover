@@ -20,7 +20,6 @@ from cover_voices import resolve_voice, voice_catalog
 from cover_progress import JOB_ENV, report as report_progress
 from cover_title import recording_title, remember_title
 from cover_library import archive, delivery_media_lock, label, lookup, ordinary_recipe, sha
-from existing_fish_split import verified_fish_split
 from render_resources import model_admission, protect_gateway
 from auto_key import VERSION as KEY_VERSION, plan_cover, choose_key, valid_plan, guide_profile, speech_profile
 from key_backing import backing_available, transposed_backing
@@ -306,33 +305,13 @@ def make_cover(args):
     validate_output(Path("cover.mp3"), 0, args.backing_trim_db if auto else args.backing_db)
     key = digest("cover-v1", source_key, start, seconds, voice_key)
     export_version = "mp3-tp1-" + BALANCE_VERSION if auto else "mp3-tp1"
-    def exports_for(job_key):
-        legacy = digest(MIX_VERSION, export_version, job_key, args.backing_db, args.backing_trim_db)
-        export_id = digest(legacy, song, title)[:24]
-        return MEDIA / "outbound/song-cover" / (export_id + ".mp3"), ordinary_recipe(legacy[:24])
-
-    result, legacy = exports_for(key)
+    previous_key = digest(MIX_VERSION, export_version, key, args.backing_db, args.backing_trim_db)
+    export_id = digest(previous_key, song, title)[:24]
+    result = MEDIA / "outbound/song-cover" / (export_id + ".mp3")
+    legacy = ordinary_recipe(previous_key[:24])
     work = BASE / "cache" / "jobs" / key
     stems = BASE / "cache" / "stems" / digest(source_key, origin, stop)
     full_stems = stems.parent / digest(source_key, 0., total)
-    paid_split = None
-    paid = BASE.with_name("hoshino-paid-cover")
-    split_folder = paid / "cache/split" / digest("fish-vocals-v1", source_key, 0, round(total * 48000))
-    if (use_dynamic and (split_folder / "results/manifest.json").is_file()
-            and not (result.is_file() and (work / (result.stem + ".json")).is_file())
-            and not all((stems / name).is_file() for name in ("guide.wav", "back.wav"))
-            and not full_stems_cover(full_stems, stop, total)
-            and not lookup(BASE, "ordinary", ordinary_recipe(result.stem))
-            and not lookup(BASE, "ordinary", legacy)):
-        paid_split = verified_fish_split(split_folder, source, source_key, total)
-        if paid_split:
-            key = digest(key, paid_split[2]["provider"], paid_split[2]["originalVocalSha256"],
-                         paid_split[2]["backingSha256"])
-            if start > 0:
-                key = digest(key, "mp3-decoded-trim-v1")
-            work = BASE / "cache" / "jobs" / key
-            result, legacy = exports_for(key)
-            origin = 0.
     receipt = work / (result.stem + ".json")
     route = ("fish-score" if use_score else "fish-phoneme") if args.method == "fish" else "bs-roformer-freevc"
     stem_request = conversion_request = False
@@ -396,20 +375,17 @@ def make_cover(args):
                         atomic_report(work / "auto-key.json", {"plan":key_plan, "drySha256":sha(pending)})
                     pending.replace(dry)
             elif needs_singing or not backing.is_file():
-                if paid_split:
-                    vocals, bed, _ = paid_split
-                else:
-                    vocals, bed = stems / "guide.wav", stems / "back.wav"
-                    with lock_directory(stems):
-                        if not (vocals.is_file() and bed.is_file()) and not clip_full_stems(full_stems, stems, origin, stop, total):
-                            with tempfile.TemporaryDirectory(dir=stems) as tmp:
-                                clip = Path(tmp) / "clip.wav"
-                                ffmpeg(["-ss", origin, "-i", source, "-t", stop-origin, "-ar", 44100, "-ac", 2, clip])
-                                print("正在进行云端分轨", file=sys.stderr, flush=True)
-                                report_progress("separating")
-                                from separation import separate
-                                separate(clip, vocals, bed)
-                                stem_request = True
+                vocals, bed = stems / "guide.wav", stems / "back.wav"
+                with lock_directory(stems):
+                    if not (vocals.is_file() and bed.is_file()) and not clip_full_stems(full_stems, stems, origin, stop, total):
+                        with tempfile.TemporaryDirectory(dir=stems) as tmp:
+                            clip = Path(tmp) / "clip.wav"
+                            ffmpeg(["-ss", origin, "-i", source, "-t", stop-origin, "-ar", 44100, "-ac", 2, clip])
+                            print("正在进行云端分轨", file=sys.stderr, flush=True)
+                            report_progress("separating")
+                            from separation import separate
+                            separate(clip, vocals, bed)
+                            stem_request = True
                 if not backing.is_file():
                     report_progress("preparing_backing")
                     ffmpeg([*trim_input(bed, start-origin), "-t", seconds, "-c:a", "pcm_s24le",
@@ -469,7 +445,7 @@ def make_cover(args):
                 score_rows = recipe_lines(preset, get_lines())
                 selected, readings = prepare_lines(source_key, score_rows, not args.lyrics)
             else:
-                guide_source = paid_split[0] if paid_split else stems / "guide.wav"
+                guide_source = stems / "guide.wav"
                 offset = start-origin
                 if not guide_source.is_file() and (work / "guide.wav").is_file():
                     guide_source = work / "guide.wav"
@@ -506,8 +482,6 @@ def make_cover(args):
                         songId=song,
                         start=start, seconds=seconds, method=args.method, voiceId=voice_id, vocalRecipe=voice_key,
                         backingDb=args.backing_db, backingTrimDb=args.backing_trim_db, cacheId=result.stem)
-        if paid_split:
-            settings["sourceStems"] = paid_split[2]
         if valid_plan(key_plan):
             settings["autoKey"] = key_plan
         filename = label(title, 120) + " - " + label(voice, 48) + "翻唱.mp3"
@@ -516,7 +490,6 @@ def make_cover(args):
         remember_rendered_range(os.environ.get(JOB_ENV), result, start, actual, key_plan)
     print(json.dumps(dict(route=route, fish_voice_id=voice_id, seconds=round(actual, 3), start=start, backing_db=args.backing_db,
                           finished_cache_hit=reused, separation_submitted=stem_request,
-                          source_stems=paid_split[2] if paid_split else None,
                           conversion_step_ran=conversion_request, alignment=audit, autoKey=key_plan,
                           mix=json.loads(receipt.read_text()) if receipt.is_file() else {},
                           elapsed_s=round(time.monotonic()-started, 2))))

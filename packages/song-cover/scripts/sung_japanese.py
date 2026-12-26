@@ -196,6 +196,7 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
     weights = np.r_[1., timing_q[timing], 1.]
     y = fit(x, np.r_[left, guide[timing, 0], right], weights)
     floor = speech_pitch_floor(speech[round(a*sr):round(b*sr)], sr)
+    timing_retries = []
 
     def trial(limit, y=y):
         best = None
@@ -204,7 +205,8 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
             # Otherwise exactly the same cached WAV can cross the ASR gate on retry.
             from parselmouth.praat import run
             run("random_initializeWithSeedUnsafelyButPredictably (1)")
-        for _ in range(2):
+
+        def measure(y):
             anchors = np.column_stack((x, y))
             if stable_noise:
                 # Praat randomizes unvoiced overlap-add pulses. Use reproducible
@@ -217,7 +219,7 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
             decoded = phone_errors(phones, rec.decoded(post))
             good = keep & (observed[:, 1] > .24)
             if not good.any():
-                break
+                return None
             error = np.abs(observed[good, 0]-guide[good, 0])
             mae = float(np.average(error, weights=q[good]))
             coverage = float(good.mean())
@@ -236,15 +238,28 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
                     metrics.update(blind_verifier=blind["verifier"], whisper_edits=blind["whisper_edits"])
                 score = blind["edits"]/len(phones) + .28*edits + .2*(1-coverage) + 2*mae
                 metrics["score"] = round(score, 5)
+            return (score, wave, metrics), rate, good, guide[:, 0]-observed[:, 0]
+
+        for _ in range(2):
+            measured = measure(y)
+            if measured is None:
+                break
+            candidate, rate, good, residual = measured
+            score, wave, metrics = candidate
             if (best is None or
                     (not acceptable(metrics, guide_per), score) <
                     (not acceptable(best[2], guide_per), best[0])):
-                best = (score, wave, metrics)
-            shift = np.where(good, np.clip(.75*(guide[:,0]-observed[:,0]),-.08,.08), 0.)
+                best = candidate
+                best_y, best_good, best_residual = y, good, residual
+            shift = np.where(good, np.clip(.75*residual, -.08, .08), 0.)
             y = fit(x, y + np.r_[0., shift[timing], 0.], weights)
         if best is None:
             raise ValueError("重合成人声与原唱没有可靠的共同音素。")
         score, wave, metrics = best
+        if (2 <= len(phones) <= 4 and metrics.get("blind_edits") == 0
+                and metrics["blind_exact"] == len(phones) and metrics["speech_phone_edits"] == 0
+                and metrics["matched"] >= max(2, 2*len(phones)/3) and not acceptable(metrics, guide_per)):
+            timing_retries.append((score, measure, metrics, best_y, best_good, best_residual))
         high_verifier = getattr(rec, "verify_high_register", None)
         # A short Mandarin line can lose one syllable in ASR at the guide's register.
         # The two additional blind recognizers must agree on every syllable.
@@ -265,7 +280,43 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
                 return checked["score"], wave, checked
         return best
 
-    return _verified_pitch_trial(trial, floor, guide_per)
+    result = _verified_pitch_trial(trial, floor, guide_per)
+    if not timing_retries or acceptable(result[2], guide_per):
+        return result
+
+    # Both normal pitch trials failed. Move the inner anchors of the best
+    # fully heard short line, never the phrase boundaries or the scoring clock.
+    _, measure, prior, anchors, reliable, residual = min(timing_retries, key=lambda item: item[0])
+    spread = np.ptp(residual[reliable])
+    if spread <= .060:
+        # Within three CTC frames of each other, preserve the syllable spacing.
+        shift = np.full(len(phones), np.clip(.75*np.median(residual[reliable]), -.08, .08))
+        mode = "common_shift"
+    else:
+        shift = np.where(reliable, np.clip(.75*residual, -.08, .08), 0.)
+        mode = "local_fit"
+    adjusted = fit(x, anchors + np.r_[0., shift[timing], 0.], weights)
+    try:
+        from parselmouth.praat import run
+        run("random_initializeWithSeedUnsafelyButPredictably (1)")
+        checked = measure(adjusted)
+    except (ValueError, pm.PraatError):
+        return result
+    if checked is None:
+        return result
+    candidate, _, good, corrected = checked
+    metrics = candidate[2]
+    # A lost landmark or a new mispronunciation must not lower the measured
+    # error. Allow one CTC frame of jitter in the relative syllable spacing.
+    if (not good[reliable].all() or metrics["blind_edits"] or metrics["blind_exact"] != len(phones)
+            or not acceptable(metrics, guide_per) or metrics["p90_ms"] > prior["p90_ms"]
+            or np.ptp(corrected[reliable]) > max(.060, spread+.020)):
+        return result
+    metrics.update(short_timing_retry=mode, prior_mean_error_ms=prior["mean_error_ms"],
+                   prior_p90_ms=prior["p90_ms"])
+    if prior["speech_pitch_floor_hz"] != floor:
+        metrics["speech_pitch_fallback"] = True
+    return candidate
 
 
 def _verified_pitch_trial(trial, floor, guide_per):

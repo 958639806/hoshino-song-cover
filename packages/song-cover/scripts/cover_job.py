@@ -18,7 +18,7 @@ import tempfile
 import time
 from cover_progress import JOB_ENV, report
 from render_resources import DEADLINE_ENV
-from cover_voices import DEFAULT_VOICE, resolve_voice, voice_catalog
+from cover_voices import DEFAULT_VOICE, name_key, resolve_voice, voice_catalog
 from cover_title import cover_file_name
 from cover_library import delivery_media_lock, lookup, ordinary_recipe, sha
 from song_catalog import SongChoicesRequired, choose_song, lookup_songs, search_title
@@ -32,7 +32,8 @@ DELIVERY_RECOVERY_MS = 48 * 60 * 60 * 1000
 DELIVERY_GRACE_MS = 15_000
 DELIVERY_FIELDS = {"sessionKey", "accountId", "senderId", "to", "replyToId", "receivedAt", "runId", "sourceMessageId"}
 SHARED_STAGES = {"preparing", "separating", "preparing_backing", "tuning", "converting", "mixing",
-                 "encoding", "verifying", "waiting_cache", "waiting_model"}
+                 "encoding", "verifying", "waiting_cache", "waiting_model",
+                 "waiting_memory", "waiting_model_slot"}
 WORKER_PROGRESS_LINES = {"正在进行云端分轨", "正在合成 Fish 念词并逐音素调音"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -668,6 +669,46 @@ def legacy_claim_delivery(data, scope):
 def handle(command, data):
     if not isinstance(data, dict):
         raise ValueError("翻唱任务请求无效。")
+    if command == "voice-identity" and set(data) == {"voice"}:
+        # No DB or network access. A label attributed to more than one ID
+        # cannot establish that two different spellings select the same voice.
+        value = data["voice"]
+        if not isinstance(value, str) or not value.strip() or len(value) > 2048:
+            raise ValueError("请提供有效的翻唱音色。")
+        entries = voice_catalog()
+        by_name = {}
+        for entry in entries:
+            for label in [entry["name"], *entry.get("aliases", [])]:
+                if isinstance(label, str) and label.strip():
+                    by_name.setdefault(name_key(label), set()).add(entry["id"])
+        key = name_key(value)
+        compact = key.replace(" ", "")
+        if not compact or len(key) > 160 or re.fullmatch(r"[a-f0-9]{32}", compact) or "://" in key:
+            return {}
+        matched = by_name.get(key, set())
+        exact = bool(matched)
+        # Prefer exact labels. Ignore spacing only when all such spellings
+        # belong to one catalog entry. Never infer a voice from a partial name.
+        if not exact:
+            matched = {model for label, models in by_name.items() if label.replace(" ", "") == compact
+                       for model in models}
+        if len(matched) > 1:
+            raise ValueError("这个名字对应多个音色，请用具体的 Fish 模型链接或 ID。")
+        if not matched:
+            return {}
+        model = next(iter(matched))
+        row = next(entry for entry in entries if entry["id"] == model)
+        names = [label for label in [row["name"], *row.get("aliases", [])]
+                 if isinstance(label, str) and 0 < len(label) <= 160 and by_name.get(name_key(label)) == {model}]
+        result = {"id": model, "names": list(dict.fromkeys(names))[:24]}
+        if not exact:
+            canonical = next((s for s in names if name_key(s).replace(" ", "") == compact), None)
+            if canonical is None:
+                return {}
+            result["spacingName"] = canonical
+            if canonical not in result["names"]:
+                result["names"][-1:] = [canonical]
+        return result
     if command == "list-voices" and not data:
         return dict(defaultId=DEFAULT_VOICE, voices=[{"name": v["name"], "id": v["id"]} for v in voice_catalog()])
     if command == "lookup-song":
@@ -804,7 +845,8 @@ def worker_error(message, code=None, stage=None):
     # Only propagate known categories. Library errors can contain paths, URLs
     # or complete requests. A stored stage is the last progress checkpoint.
     phases = {"preparing": "准备原曲和歌词", "separating": "分离人声与伴奏", "preparing_backing": "截取伴奏选段",
-              "waiting_model": "等待调音资源",
+              "waiting_model": "等待调音资源", "waiting_memory": "等待可用内存",
+              "waiting_model_slot": "等待其他任务释放调音模型",
               "tuning": "逐句合成和调音", "converting": "转换人声", "mixing": "混音",
               "encoding": "导出音频", "verifying": "校验成品"}
     names = {"TimeoutError": "服务超时", "ReadTimeout": "服务读取超时",

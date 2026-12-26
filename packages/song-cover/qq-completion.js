@@ -85,6 +85,9 @@ const bridge=process[Symbol.for("openclaw.hoshino-song-cover.qq-source-turns.v2"
 const directRuns=process[Symbol.for("openclaw.hoshino-song-cover.qq-direct-runs.v1")] ??= new Map();
 const coverReceipts=process[Symbol.for("openclaw.hoshino-song-cover.qq-reply-receipts.v1")] ??= new Map();
 const groupCoverPrompts=process[Symbol.for("openclaw.hoshino-song-cover.qq-group-prompt-receipts.v1")] ??= new Map();
+// Only tiny markers for observers waiting for the original QQ input. Do not
+// retain the observer or the host's context in this map.
+const pendingCommits = bridge.pendingCommits ??= new Map();
 const directRunKey=(account,sender,runId)=>JSON.stringify([account,sender.toLowerCase(),runId]);
 function remember(map,key,value) {
   map.delete(key);
@@ -94,7 +97,14 @@ function remember(map,key,value) {
 function rememberRun(runKey, receiptKey, map=bridge.runs, proof) {
   const prior=map.get(runKey);
   const priorKey=typeof prior==="object" && prior ? prior.receiptKey : prior;
-  remember(map,runKey,priorKey!==undefined && priorKey!==receiptKey ? null : proof ?? prior ?? receiptKey);
+  if (priorKey !== undefined && priorKey !== receiptKey) {
+    // Invalidate the original direct-message alias as well as this run.
+    seal(prior, false);
+    remember(map, runKey, null);
+    return;
+  }
+  if (prior && typeof prior === "object" && Object.hasOwn(prior,"receiptable")) return;
+  remember(map,runKey,proof ?? prior ?? receiptKey);
 }
 function verifiedOrigin(key) {
   const origin=origins.get(key);
@@ -114,7 +124,8 @@ export function bindQqCoverPrompt(event,ctx,onBound) {
     const runKey=keyFor(ctx.sessionKey,ctx.runId);
     const proof=current && {receiptKey,sessionId:ctx.sessionId,current};
     rememberRun(runKey,receiptKey,bridge.runs,proof);
-    if (bridge.runs.get(runKey)===null) return;
+    const binding = bridge.runs.get(runKey);
+    if (binding === null || (typeof binding === "object" && Object.hasOwn(binding,"receiptable"))) return;
     if (origin.to.startsWith("qqbot:c2c:")) {
       rememberRun(directRunKey(origin.accountId,origin.senderId,ctx.runId),receiptKey,directRuns,proof);
       if (rawMessageId) rememberRun(directRunKey(origin.accountId,origin.senderId,rawMessageId),receiptKey,directRuns,proof);
@@ -128,7 +139,14 @@ export function bindQqCoverPrompt(event,ctx,onBound) {
   // The embedded harness can build the prompt before the transcript append.
   // This host observer is scoped to the original recorder of this run.
   let committed;
-  ctx.siteObserveQQCoverCommit((id,rawMessageId,current)=>{ committed=bind(id,rawMessageId,current); });
+  const key = keyFor(ctx.sessionKey, ctx.runId);
+  const pending = {sessionId:ctx.sessionId};
+  remember(pendingCommits, key, pending);
+  ctx.siteObserveQQCoverCommit((id,rawMessageId,current) => {
+    if (pendingCommits.get(key) !== pending || typeof current !== "function") return;
+    pendingCommits.delete(key);
+    committed = bind(id,rawMessageId,current);
+  });
   return committed;
 }
 export function resolveQqCoverRequester(ctx,runId) {
@@ -306,15 +324,6 @@ function recentQqCoverPeers(current, earliest = 0) {
     sameSession(current.sessionKey,origin) && origin.receivedAt >= earliest);
 }
 
-export function followsQqCoverInput(snapshot, earlierId) {
-  const current = coverOrigin(snapshot);
-  const earlier = coverOrigin({...snapshot, rawSourceId:earlierId});
-  if (!current || !earlier || current.to !== earlier.to || current.receivedAt < earlier.receivedAt) return false;
-  if (current.mergedHistoryIncomplete || (current.previous && current.previous.replyToId !== earlierId)) return false;
-  const peers = recentQqCoverPeers(current, earlier.receivedAt);
-  return peers.at(-1) === current && peers.at(-2) === earlier;
-}
-
 export function previousQqCoverText(snapshot, {matchReply = false} = {}) {
   const current = coverOrigin(snapshot);
   if (!current || current.mergedHistoryIncomplete) return;
@@ -406,19 +415,75 @@ function indexAdmission(record,key,event) {
   if (isId(event.runId)) rememberRun(keyFor(record.sessionKey,event.runId),key);
 }
 
+// A host callback may close over the entire projected conversation.
+// Keep it only while the originating run can still submit tools. A late
+// outbound acknowledgement may use the sealed receipt, never start a job.
+const inactiveProof = () => false;
+function seal(proof, completed) {
+  if (!proof || typeof proof !== "object" || Object.hasOwn(proof, "receiptable")) return;
+  let valid = false;
+  try { valid = completed && proof.current() === true; } catch { /* deny */ }
+  proof.current = inactiveProof;
+  proof.receiptable = valid;
+}
+function canAttribute(proof) {
+  if (Object.hasOwn(proof, "receiptable")) return proof.receiptable === true;
+  try { return proof.current() === true; } catch { return false; }
+}
+
+function endCoverTurn(event, ctx) {
+  if (event.runId && ctx.runId && event.runId !== ctx.runId) return;
+  if (event.sessionKey && ctx.sessionKey && event.sessionKey !== ctx.sessionKey) return;
+  const runId = ctx.runId || event.runId, sessionKey = ctx.sessionKey || event.sessionKey;
+  if (!isId(runId) || !isId(sessionKey)) return;
+  const key = keyFor(sessionKey, runId);
+  const pending = pendingCommits.get(key);
+  if (pending && ![ctx.sessionId,event.sessionId].some(id => id && pending.sessionId && id !== pending.sessionId)) {
+    pendingCommits.delete(key);
+  }
+  const proof = bridge.runs.get(key);
+  if (!proof || typeof proof !== "object") return;
+  if ([ctx.sessionId,event.sessionId].some(id => id && proof.sessionId && id !== proof.sessionId)) return;
+  seal(proof, event.success === true);
+}
+
+// Runs cancelled before agent_end still lose their callbacks when the
+// authenticated source expires. Use the existing recovery poll, not one
+// timer per message, which itself could keep the turn's async context alive.
+export function sweepQqCoverProofs() {
+  for (const map of [bridge.runs, directRuns]) {
+    for (const proof of map.values()) {
+      if (proof && typeof proof === "object" && !Object.hasOwn(proof, "receiptable") &&
+          !verifiedOrigin(proof.receiptKey)) seal(proof, false);
+    }
+  }
+}
+
 export function registerQqCoverOrigins(api) {
+  api.on("agent_end", endCoverTurn);
+  api.on("run_stopped", (event,ctx) => {
+    // A cancellation can bypass agent_end. Only close explicitly named runs.
+    if (!Array.isArray(event.runIds)) return;
+    const sessions = Array.isArray(event.sessions) && event.sessions.length ? event.sessions : [ctx];
+    for (const session of sessions) {
+      if (!isId(session?.sessionKey)) continue;
+      for (const runId of event.runIds) {
+        if (isId(runId)) endCoverTurn({success:false, runId}, session);
+      }
+    }
+  });
   api.on("message_sent", (event, ctx) => {
     if (ctx.channelId !== "qqbot" || event.success !== true || !isId(ctx.accountId) || !isId(event.messageId)) return;
     const sessionKey = event.sessionKey || ctx.sessionKey, runId = event.runId || ctx.runId;
     if (!isId(sessionKey) || !isId(runId)) return;
     const proof = bridge.runs.get(keyFor(sessionKey, runId));
-    if (typeof proof === "object" && proof && !proof.current()) return;
+    if (typeof proof === "object" && proof && !canAttribute(proof)) return;
     const origin = verifiedOrigin(typeof proof === "object" && proof ? proof.receiptKey : proof);
     if (!origin?.to.startsWith("qqbot:group:") || origin.sessionKey !== sessionKey ||
         origin.accountId !== ctx.accountId || !sameTarget(event.to, origin.to)) return;
     const receipt = currentCoverReceipt(origin.accountId, sessionKey, runId);
     if (!receipt || receipt.route.replyToId !== origin.replyToId || receipt.text !== event.content ||
-        !["missing", "needs_song", "needs_range", "awaiting_confirmation"].includes(receipt.kind)) return;
+        !["missing", "needs_song", "needs_range"].includes(receipt.kind)) return;
     remember(groupCoverPrompts, keyFor(origin.accountId, event.messageId),
       {to:origin.to, sessionKey, senderId:origin.senderId, sourceId:origin.replyToId, at:origin.receivedAt});
   });
@@ -574,7 +639,7 @@ export function rememberQqCoverReceipt(route, result) {
   const candidateList = result.kind === "needs_song" && result.songIds?.length > 0;
   const missingOptions = result.kind === "missing" && result.pendingFields === true;
   if ((candidateList || missingOptions ||
-       ["cancelled","collection_cancelled","submission_pending","unverified_intent","denied","needs_range","needs_continuation","superseded_draft","multiple_songs","awaiting_confirmation","started","failed","succeeded"].includes(result.kind)) && validRoute(route) &&
+       ["cancelled","collection_cancelled","submission_pending","unverified_intent","unsupported_version","needs_range","needs_continuation","superseded_draft","multiple_songs","started","failed","succeeded"].includes(result.kind)) && validRoute(route) &&
       isId(route.runId) && isId(route.sourceMessageId)) {
     remember(coverReceipts,keyFor(route.accountId,route.runId),
       {route,kind:result.kind,text:result.text,at:Date.now()});
@@ -608,7 +673,7 @@ function currentCoverReceipt(accountId, sessionKey, runId) {
   if (reply.kind === "share_only") {
     const exact = bridge.runs.get(keyFor(sessionKey,runId));
     const binding = exact === undefined ? directRuns.get(directRunKey(accountId,route.senderId,runId)) : exact;
-    if (binding !== receiptKey && (binding?.receiptKey !== receiptKey || !binding.current())) return;
+    if (binding !== receiptKey && (binding?.receiptKey !== receiptKey || !canAttribute(binding))) return;
   }
   const origin=verifiedOrigin(receiptKey);
   if (origin && sameSession(sessionKey,origin) && origin.to===route.to &&
@@ -617,7 +682,7 @@ function currentCoverReceipt(accountId, sessionKey, runId) {
 
 export function qqCoverToolReply(event,ctx) {
   const tool=event.toolName.replace(/^(?:mcp__openclaw__|openclaw__|openclaw_direct__)/u,"");
-  const coverTool=["hoshino_song_cover","hoshino_paid_song_cover"].includes(tool);
+  const coverTool=tool==="hoshino_song_cover";
   const args=event.params;
   if (!coverTool && (tool!=="message" || args?.action!=="send" || args.final!==true)) return;
   const runId=ctx.runId || event.runId;

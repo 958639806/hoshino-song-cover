@@ -13,7 +13,9 @@ from cover_voices import DEFAULT_VOICE
 
 
 VOICE = DEFAULT_VOICE
-MODEL = os.environ.get("HOSHINO_FISH_MODEL", "").strip()
+# Fish can charge for an unrecognized or missing header. Do not inherit
+# model choices from another application that shares the gateway environment.
+MODEL = "s3-pro-free"
 DIRECTION = "calm, steady pitch, clear Japanese, even timing"
 MANDARIN_DIRECTION = "calm, clear Mandarin Chinese, steady speaking pitch, even timing"
 MANDARIN_LOW_REGISTER_DIRECTION = (
@@ -25,6 +27,8 @@ CREDIT = re.compile(
     r"^\s*(?:作[词詞曲]|作[词詞]\s*[/・、&\s]+作曲|编曲|編曲|制作人|製作|歌手|翻[唱訳]|歌|演唱|"
     r"歌[词詞]|lyric\w*|music|vocal\w*|arrang\w*)\s*(?:[:：]|by\b)", re.I)
 RIGHTS_NOTICE = re.compile(r"^[【（(\[]?\s*(?:本(?:音乐|音樂|歌曲|作品)|未经|未經).*(?:授[权權]|許可|许可|翻[录錄唱])")
+
+
 def lyric_language(rows):
     text = "".join(words for _, _, words in rows)
     if re.search(r"[ぁ-ゖァ-ヺ]", text):
@@ -100,8 +104,10 @@ def get_take(base, words, language="ja", *, voice_id=DEFAULT_VOICE, direction=No
         if out.is_file():
             return out, False
         key = os.environ.get("FISH_API_KEY", "").strip()
-        if not key or not MODEL:
-            raise ValueError("请在点歌服务环境配置 FISH_API_KEY 和 HOSHINO_FISH_MODEL。")
+        if not key:
+            raise ValueError("未配置 Fish API 凭据，无法生成新的念词。")
+        if MODEL != "s3-pro-free":
+            raise ValueError("本插件只允许使用 Fish 免费念词模型，已停止请求。")
         try:
             response = requests.post("https://api.fish.audio/v1/tts",
                                      headers={"Authorization": "Bearer " + key, "model": MODEL},
@@ -109,6 +115,14 @@ def get_take(base, words, language="ja", *, voice_id=DEFAULT_VOICE, direction=No
                                            "format": "mp3"}, allow_redirects=False, timeout=(12, 150))
         except requests.RequestException:
             raise RuntimeError("Fish 念词请求连接失败。") from None
+        if response.status_code == 429:
+            raise RuntimeError("Fish 免费念词暂时限流，请稍后重试。")
+        if response.status_code == 402:
+            raise RuntimeError("Fish 免费念词请求被拒绝，已停止，未切换到计费模型。")
+        if response.status_code == 401:
+            raise RuntimeError("Fish API 凭据不可用，请检查念词服务配置。")
+        if response.status_code in (403, 404):
+            raise RuntimeError("Fish 无法访问该音色或免费模型，请检查访问权限。")
         if response.status_code != 200:
             raise RuntimeError(f"Fish 念词请求返回 HTTP {response.status_code}。")
         raw = response.content

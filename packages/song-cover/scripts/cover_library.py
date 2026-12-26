@@ -1,4 +1,4 @@
-"""Content-verified, human-readable shared cover library for both renderers."""
+"""Content-verified, human-readable library for ordinary covers."""
 import contextlib
 import hashlib
 import json
@@ -10,8 +10,8 @@ import tempfile
 import unicodedata
 
 
-KINDS = {"ordinary": "普通翻唱", "paid": "付费翻唱"}
-ROLES = {"ordinary": {"mix"}, "paid": {"mix", "original_vocal", "backing", "vocal"}}
+KINDS = {"ordinary": "普通翻唱"}
+ROLES = {"ordinary": {"mix"}}
 
 
 @contextlib.contextmanager

@@ -415,74 +415,74 @@ class PublicWorker(unittest.TestCase):
 
     def test_netease_search_filters_artist_and_lists_numbered_versions(self):
         rows = [
-            {"id": 11001, "name": "雨爱", "artists": [{"name": "另一位歌手"}]},
-            {"id": 11002, "name": "雨爱", "artists": [{"name": "DJ冷冰冰"}],
+            {"id": 11001, "name": "星湾", "artists": [{"name": "另一位歌手"}]},
+            {"id": 11002, "name": "星湾", "artists": [{"name": "DJ海浪声"}],
              "album": {"name": "单曲版"}, "duration": 181000},
-            {"id": 11003, "name": "雨爱", "artists": [{"name": "DJ冷冰冰"}],
+            {"id": 11003, "name": "星湾", "artists": [{"name": "DJ海浪声"}],
              "album": {"name": "加长版"}, "duration": 246000},
         ]
         result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
         reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
         with patch.object(song_catalog.requests, "get", return_value=reply) as get:
             with self.assertRaises(song_catalog.SongChoicesRequired) as exc:
-                song_catalog.choose_song(Path("."), "雨爱", "DJ 冷冰冰")
+                song_catalog.choose_song(Path("."), "星湾", "DJ 海浪声")
             self.assertEqual(exc.exception.song_ids, ["11002", "11003"])
-            self.assertIn("1. 《雨爱》 · DJ冷冰冰 · 单曲版 · 3:01", str(exc.exception))
-            self.assertIn("2. 《雨爱》 · DJ冷冰冰 · 加长版 · 4:06", str(exc.exception))
-            self.assertEqual(get.call_args.kwargs["params"]["s"], "雨爱 DJ 冷冰冰")
+            self.assertIn("1. 《星湾》 · DJ海浪声 · 单曲版 · 3:01", str(exc.exception))
+            self.assertIn("2. 《星湾》 · DJ海浪声 · 加长版 · 4:06", str(exc.exception))
+            self.assertEqual(get.call_args.kwargs["params"]["s"], "星湾 DJ 海浪声")
 
     def test_netease_spoken_homophone_requires_a_choice_and_keeps_artist_filter(self):
         rows = [
-            {"id": 11001, "name": "雨爱", "artists": [{"name": "其他歌手"}]},
-            {"id": 11002, "name": "雨爱", "artists": [{"name": "DJ冷冰冰"}]},
-            {"id": 11003, "name": "遇爱", "artists": [{"name": "DJ冷冰冰"}]},
+            {"id": 11001, "name": "星湾", "artists": [{"name": "其他歌手"}]},
+            {"id": 11002, "name": "星湾", "artists": [{"name": "DJ海浪声"}]},
+            {"id": 11003, "name": "杏湾", "artists": [{"name": "DJ海浪声"}]},
         ]
         result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
         reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
         with patch.object(song_catalog.requests, "get", return_value=reply):
-            self.assertEqual(song_catalog.lookup_songs(Path("."), "與愛", artist="DJ 冷冰冰"), [])
-            matches = song_catalog.lookup_songs(Path("."), "與愛", artist="DJ 冷冰冰",
+            self.assertEqual(song_catalog.lookup_songs(Path("."), "星彎", artist="DJ 海浪声"), [])
+            matches = song_catalog.lookup_songs(Path("."), "星彎", artist="DJ 海浪声",
                                                spoken_candidates=True)
             self.assertEqual([item["id"] for item in matches if item.get("spokenCandidate") is True], ["11002"])
             with self.assertRaises(song_catalog.SongChoicesRequired) as exc:
-                song_catalog.choose_song(Path("."), "與愛", "DJ 冷冰冰", spoken_candidates=True)
+                song_catalog.choose_song(Path("."), "星彎", "DJ 海浪声", spoken_candidates=True)
             self.assertTrue(exc.exception.spoken_candidates)
             self.assertEqual(exc.exception.song_ids, ["11002"])
-            self.assertIn("1. 《雨爱》 · DJ冷冰冰", str(exc.exception))
+            self.assertIn("1. 《星湾》 · DJ海浪声", str(exc.exception))
 
     def test_netease_exact_spoken_title_on_later_page_beats_earlier_suggestion(self):
-        rows = [{"id": 11001, "name": "雨爱"}, {"id": 11002, "name": "與愛"}]
+        rows = [{"id": 11001, "name": "星湾"}, {"id": 11002, "name": "星彎"}]
 
         def page(_url, *, params, **_kwargs):
             result = {"code": 200, "result": {"songCount": 2, "songs": [rows[params["offset"]]]}}
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
 
         with patch.object(song_catalog.requests, "get", side_effect=page) as get:
-            matches = song_catalog.lookup_songs(Path("."), "與愛", spoken_candidates=True)
+            matches = song_catalog.lookup_songs(Path("."), "星彎", spoken_candidates=True)
         self.assertEqual(get.call_count, 2)
         self.assertEqual([item["id"] for item in matches], ["11002"])
         self.assertNotIn("spokenCandidate", matches[0])
 
     def test_netease_spoken_latin_title_can_suggest_a_track_without_selecting_it(self):
         rows = [
-            {"id": 12001, "name": "La Vie en Rose", "artists": [{"name": "Lady Gaga"}]},
-            {"id": 12002, "name": "La Vie en Rose", "artists": [{"name": "Édith Piaf"}]},
-            {"id": 12003, "name": "La mort en rose", "artists": [{"name": "Lady Gaga"}]},
-            {"id": 12004, "name": "La vie dans Romance", "artists": [{"name": "Lady Gaga"}]},
+            {"id": 12001, "name": "Le Vent en Bleu", "artists": [{"name": "Nora Pine"}]},
+            {"id": 12002, "name": "Le Vent en Bleu", "artists": [{"name": "Zoé Mire"}]},
+            {"id": 12003, "name": "Le bois en bleu", "artists": [{"name": "Nora Pine"}]},
+            {"id": 12004, "name": "Le vent dans Bois", "artists": [{"name": "Nora Pine"}]},
         ]
         result = {"code": 200, "result": {"songCount": len(rows), "songs": rows}}
         reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
-        for query in ("La Vident Rose", "La vie dans rose"):
+        for query in ("Le Ventan Bleu", "Le vent dans bleu"):
             with self.subTest(query=query), patch.object(song_catalog.requests, "get", return_value=reply) as get:
-                self.assertEqual(song_catalog.lookup_songs(Path("."), query, artist="Lady Gaga"), [])
+                self.assertEqual(song_catalog.lookup_songs(Path("."), query, artist="Nora Pine"), [])
                 with self.assertRaises(song_catalog.SongChoicesRequired) as exc:
-                    song_catalog.choose_song(Path("."), query, "Lady Gaga", spoken_candidates=True)
+                    song_catalog.choose_song(Path("."), query, "Nora Pine", spoken_candidates=True)
                 self.assertEqual(exc.exception.song_ids, ["12001"])
                 self.assertTrue(exc.exception.spoken_candidates)
                 self.assertEqual(get.call_count, 2)
 
     def test_netease_spoken_latin_suggestions_skip_short_and_unrelated_titles(self):
-        for query, title in (("Dans un coin", "Dans un soin"), ("La Vident Rose", "La Vie en Roses"),
+        for query, title in (("Dans un coin", "Dans un soin"), ("Le Ventan Bleu", "Le Vent en Bleus"),
                              ("Love me 2", "Love me too"), ("Yoru no kami hikouki", "夜の紙飛行機")):
             with self.subTest(query=query, title=title):
                 rows = [{"id": 12001, "name": title}]
@@ -500,7 +500,7 @@ class PublicWorker(unittest.TestCase):
         self.assertEqual([item["id"] for item in matches], ["11001", "11002", "11003", "11004"])
         self.assertTrue(all(item.get("spokenCandidate") is True for item in matches))
 
-    def test_beijing_response_without_id_is_still_accepted_and_bound_to_request(self):
+    def test_relay_response_without_id_is_still_accepted_and_bound_to_request(self):
         body = b"example recording"
         meta = dict(provider="netease", trial=False, format="mp3",
                     bytes=len(body), url="https://m1.music.126.net/test")
@@ -534,7 +534,7 @@ class PublicWorker(unittest.TestCase):
             voice = "b" * 32
             reply = SimpleNamespace(status_code=200, content=raw.getvalue())
             with patch.dict(os.environ, {"FISH_API_KEY": "example-only"}), \
-                    patch.object(fish_lines, "MODEL", "example-model"), \
+                    patch.dict(os.environ, {"HOSHINO_FISH_MODEL": "s3-pro"}), \
                     patch.object(fish_lines.requests, "post", return_value=reply) as post:
                 path, generated = fish_lines.get_take(base, "示例", "zh", voice_id=voice)
                 self.assertTrue(generated)
@@ -543,7 +543,7 @@ class PublicWorker(unittest.TestCase):
                 post.assert_called_once()
                 self.assertEqual(post.call_args.args[0], "https://api.fish.audio/v1/tts")
                 self.assertEqual(post.call_args.kwargs["json"]["reference_id"], voice)
-                self.assertEqual(post.call_args.kwargs["headers"]["model"], "example-model")
+                self.assertEqual(post.call_args.kwargs["headers"]["model"], "s3-pro-free")
 
     def test_clean_install_requires_an_explicit_source_and_voice(self):
         with patch.object(cover_voices, "DEFAULT_VOICE", ""):

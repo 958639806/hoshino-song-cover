@@ -9,8 +9,8 @@ import {
 
 const main = "agent:main:main";
 const sender = "a".repeat(32);
-const artist = "DJ冷冰冰";
-const title = "雨爱";
+const artist = "DJ海浪声";
+const title = "星湾";
 const reader = Symbol.for("openclaw.hoshino-song-cover.qq-utterance.v1");
 let sequence = 0;
 
@@ -53,14 +53,7 @@ function setup(t) {
 
 test("a verified private session alias retains the typed catalog draft and requires fresh approval", async t => {
   const receive = setup(t);
-  const requests = [];
-  const api = {pluginConfig:{intentModel:"fixture/intent"}, runtime:{llm:{complete: async request => {
-    const data = JSON.parse(request.messages[0].content);
-    requests.push(data);
-    return {text:JSON.stringify({
-      decision:data.proposal.action !== "check_pending_submission" && data.utterance.text.includes("كم") ? "reject" : "accept",
-    })};
-  }}}};
+  const api = {pluginConfig:{}, runtime:{}};
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async url => {
     const [id] = JSON.parse(url.searchParams.get("ids"));
@@ -68,23 +61,24 @@ test("a verified private session alias retains the typed catalog draft and requi
   };
   t.after(() => { globalThis.fetch = originalFetch; });
 
-  const first = receive("用普通版翻唱 DJ冷冰冰的《雨爱》，第15秒开始试听52秒。");
-  const prepared = await prepareCover(api, first.snapshot, {mode:"ordinary", song:title, artist, start:15, seconds:52}, "ordinary", {});
+  const first = receive("用普通版翻唱 DJ海浪声的《星湾》，第15秒开始试听52秒。");
+  const prepared = await prepareCover(api, first.snapshot, {mode:"ordinary", song:title, artist, start:15, seconds:52}, {});
   assert.equal(prepared.kind, "order");
   assert.equal(markCoverChoices(first.snapshot, prepared, ["11001","11002"]), true);
 
   const direct = "agent:main:qqbot:direct:" + sender;
   const inquiry = receive("كم سعر النسخة الثانية؟", {ingressSession:direct, sessionKey:main});
   assert.match(coverPrompt(inquiry.prompt), /"songIds":\["11001","11002"\]/u);
-  const refused = await prepareCover(api, inquiry.snapshot, {choice:2}, "ordinary", {});
+  const refused = await prepareCover(api, inquiry.snapshot, {choice:2}, {});
   assert.equal(refused.kind, "unconfirmed_intent");
 
   const selection = receive("二番でお願いします。", {ingressSession:direct, sessionKey:main});
-  const selected = await prepareCover(api, selection.snapshot, {choice:2}, "ordinary", {});
+  const selected = await prepareCover(api, selection.snapshot, {choice:2}, {});
   assert.equal(selected.kind, "order");
   assert.deepEqual(selected.args, {song:"11002", start:15, seconds:52});
-  assert.deepEqual(requests.at(-1).draft.songIds, ["11001","11002"]);
-  assert.equal(requests.at(-1).utterance.text, "二番でお願いします。");
+  assert.equal(readQqCoverUtterance(selection.snapshot).text,"二番でお願いします。");
+  assert.equal(selected.recording.id,"11002");
+  assert.equal(selected.actor,prepared.actor);
   const route = captureQqCompletionRoute({sessionKey:main, sessionId:selection.snapshot.sessionId,
     runId:selection.snapshot.runId, deliveryContext:{channel:"qqbot", accountId:"draft-alias-test", to:selection.to}},
   selection.snapshot);
