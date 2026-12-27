@@ -31,8 +31,8 @@ SLOTS = 2
 DELIVERY_RECOVERY_MS = 48 * 60 * 60 * 1000
 DELIVERY_GRACE_MS = 15_000
 DELIVERY_FIELDS = {"sessionKey", "accountId", "senderId", "to", "replyToId", "receivedAt", "runId", "sourceMessageId"}
-SHARED_STAGES = {"preparing", "separating", "preparing_backing", "tuning", "converting", "mixing",
-                 "encoding", "verifying", "waiting_cache", "waiting_model",
+SHARED_STAGES = {"preparing", "separating", "preparing_backing", "tuning", "converting", "polishing", "mixing",
+                 "balancing", "encoding", "verifying", "waiting_cache", "waiting_model",
                  "waiting_memory", "waiting_model_slot"}
 WORKER_PROGRESS_LINES = {"正在进行云端分轨", "正在合成 Fish 念词并逐音素调音"}
 SCHEMA = """
@@ -201,7 +201,8 @@ def status(db, row):
         if shared:
             phase = shared["stage"] if shared["stage"] in SHARED_STAGES else "starting"
             progress.update(stage="waiting_shared", sharedStage=phase)
-            if phase == "tuning" and shared["completed"] is not None and shared["total"] is not None:
+            if (phase in ("tuning", "polishing") and shared["completed"] is not None
+                    and shared["total"] is not None):
                 progress.update(completed=shared["completed"], total=shared["total"])
             out["updatedAt"] = max(row["updated"], shared["at"] or shared["updated"])
         elif db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0] >= SLOTS:
@@ -862,7 +863,8 @@ def worker_error(message, code=None, stage=None):
     phases = {"preparing": "准备原曲和歌词", "separating": "分离人声与伴奏", "preparing_backing": "截取伴奏选段",
               "waiting_model": "等待调音资源", "waiting_memory": "等待可用内存",
               "waiting_model_slot": "等待其他任务释放调音模型",
-              "tuning": "逐句合成和调音", "converting": "转换人声", "mixing": "混音",
+              "tuning": "逐句合成和调音", "converting": "转换人声", "balancing": "配平人声和伴奏",
+              "polishing": "优化人声", "mixing": "混音",
               "encoding": "导出音频", "verifying": "校验成品"}
     names = {"TimeoutError": "服务超时", "ReadTimeout": "服务读取超时",
              "ConnectTimeout": "服务连接超时", "ConnectionError": "服务连接失败",

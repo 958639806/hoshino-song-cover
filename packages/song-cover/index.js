@@ -229,7 +229,9 @@ const progressLabels = {
   waiting_model: "正在等调音模型或可用内存，最多等待 10 分钟，资源足够后会自动继续",
   waiting_memory: "服务器可用内存不足，调音尚未开始。资源足够后会自动继续，最多等 10 分钟",
   waiting_model_slot: "另一首歌正在调音，模型空闲后会自动继续，最多等 10 分钟",
-  tuning: "正在逐句合成和调音", converting: "正在转换人声", mixing: "正在配平人声与伴奏",
+  tuning: "正在逐句合成和调音", converting: "正在转换人声", mixing: "正在混合人声与伴奏",
+  balancing: "正在配平逐字响度与伴奏",
+  polishing: "正在优化人声，检查咬字和长音",
   encoding: "正在导出 MP3", verifying: "正在校验成品", waiting_cache: "正在等同一音源的缓存写入",
 };
 
@@ -240,8 +242,9 @@ function progressText(job) {
   const stage = shared ? "相同设置的翻唱已经在制作，本单会复用成品" +
     (progressLabels[phase] ? "，" + progressLabels[phase] : "") :
     progressLabels[phase] || (job.state === "queued" ? progressLabels.queued : "正在处理音频");
-  if (phase === "tuning" && Number.isInteger(p.total) && p.total > 0 &&
+  if ((phase === "tuning" || phase === "polishing") && Number.isInteger(p.total) && p.total > 0 &&
       Number.isInteger(p.completed) && p.completed >= 0 && p.completed <= p.total) {
+    if (phase === "polishing") return stage + "，第 " + Math.min(p.completed + 1, p.total) + "/" + p.total + " 段";
     return stage + "，已完成 " + p.completed + "/" + p.total + " 句";
   }
   return stage;
@@ -312,7 +315,7 @@ function queueResponse(queue) {
 
 function progressMarker(p) {
   const phase = p?.stage === "waiting_shared" ? p.sharedStage : p?.stage;
-  if (!["separating", "waiting_model", "waiting_memory", "waiting_model_slot", "tuning", "converting", "mixing"].includes(phase)) return;
+  if (!["separating", "waiting_model", "waiting_memory", "waiting_model_slot", "tuning", "converting", "polishing", "mixing"].includes(phase)) return;
   const half = phase === "tuning" && p.total > 0 && p.completed >= p.total / 2;
   return [p.stage, phase, half ? 1 : 0].join("/");
 }

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import imageio_ffmpeg
+import auto_polish
 
 from cover import check_length, duration, ffmpeg, file_key, lock_directory, mix, validate_output
 from song_source import get_input_recording
@@ -305,6 +306,11 @@ def make_cover(args):
     validate_output(Path("cover.mp3"), 0, args.backing_trim_db if auto else args.backing_db)
     key = digest("cover-v1", source_key, start, seconds, voice_key)
     export_version = "mp3-tp1-" + BALANCE_VERSION if auto else "mp3-tp1"
+    # Keep the original tuning, guide, and balance caches. Only the new
+    # export recipe changes when the local voice finish is enabled.
+    previous_export = export_version
+    export_version = auto_polish.scheduled_export(previous_export, use_dynamic, BASE, language)
+    polish_report = None
     previous_key = digest(MIX_VERSION, export_version, key, args.backing_db, args.backing_trim_db)
     export_id = digest(previous_key, song, title)[:24]
     result = MEDIA / "outbound/song-cover" / (export_id + ".mp3")
@@ -429,7 +435,7 @@ def make_cover(args):
             if use_dynamic and dry.is_file() and (work / "alignment.json").is_file():
                 from line_resume import clear
                 clear(work)
-            report_progress("mixing")
+            report_progress("balancing" if export_version != previous_export else "mixing")
             result.parent.mkdir(parents=True, exist_ok=True)
             if auto_key:
                 if not valid_plan(key_plan):
@@ -451,6 +457,13 @@ def make_cover(args):
                     guide_source = work / "guide.wav"
             vocal, bed, measure = prepare_mix(work, guide_source, offset, dry, backing, start, seconds,
                                               selected, readings, auto, language, reserve_model, key_plan)
+            if export_version != previous_export:
+                vocal, polish_report = auto_polish.polish(
+                    BASE, work, vocal, language, voice_id, start, seconds, reserve_model)
+                measure["polish"] = polish_report
+                report_progress("mixing")
+            elif use_dynamic:
+                measure["polish"] = {"state": "unavailable" if auto_polish.enabled() else "disabled"}
             if key_plan:
                 measure["autoKey"] = key_plan
             with tempfile.TemporaryDirectory(dir=result.parent) as tmp:
@@ -471,6 +484,14 @@ def make_cover(args):
                 report_progress("encoding")
                 measure.update(encode_mix(tmp / "mix.wav", tmp / "mix.mp3", seconds))
                 check_length(tmp / "mix.mp3", seconds, .12)
+                if polish_report and polish_report["state"] == "fallback":
+                    # Still deliver this successful render and keep it retrievable.
+                    # A new order should be able to retry the optional finish.
+                    export_version = previous_export + "-fallback"
+                    fallback_id = digest(export_version, export_id, sha(tmp / "mix.mp3"))[:24]
+                    result = result.with_name(fallback_id + ".mp3")
+                    identity = ordinary_recipe(fallback_id)
+                    receipt = work / (fallback_id + ".json")
                 with delivery_media_lock(result):
                     (tmp / "mix.mp3").replace(result)
                 atomic_report(receipt, measure)
@@ -484,6 +505,8 @@ def make_cover(args):
                         backingDb=args.backing_db, backingTrimDb=args.backing_trim_db, cacheId=result.stem)
         if valid_plan(key_plan):
             settings["autoKey"] = key_plan
+        if polish_report:
+            settings["polish"] = polish_report
         filename = label(title, 120) + " - " + label(voice, 48) + "翻唱.mp3"
         if not archived:
             archive(BASE, "ordinary", identity, title, voice, start, seconds, {"mix": (result, filename)}, settings=settings)

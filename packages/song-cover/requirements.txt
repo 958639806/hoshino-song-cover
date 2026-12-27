@@ -1,6 +1,7 @@
 requests>=2.32,<3
 imageio-ffmpeg>=0.6,<1
 numpy>=1.26,<3
+scipy>=1.11,<2
 soundfile>=0.13,<1
 praat-parselmouth>=0.4.5,<0.5
 gradio_client>=2,<3

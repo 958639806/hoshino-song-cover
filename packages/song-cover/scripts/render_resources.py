@@ -31,7 +31,7 @@ def model_admission(base):
     with ExitStack() as resources:
         held = False
 
-        def reserve():
+        def reserve(*, max_wait=None):
             nonlocal held
             if held or not sys.platform.startswith("linux"):
                 return
@@ -40,6 +40,8 @@ def model_admission(base):
             lease = resources.enter_context((base / ".ordinary-model.lock").open("a+b"))
             started = time.monotonic()
             deadline = min(started + MODEL_WAIT_SECONDS, float(os.environ.get(DEADLINE_ENV, "inf")))
+            if max_wait is not None:
+                deadline = min(deadline, started + max_wait)
             waiting_stage = None
             while True:
                 try:

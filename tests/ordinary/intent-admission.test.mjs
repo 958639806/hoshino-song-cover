@@ -2267,12 +2267,14 @@ test("an in-progress QQ query distinguishes low memory, busy models, and the slo
     [{stage:"waiting_shared",sharedStage:"waiting_memory"},/复用成品.*可用内存不足/u],
     [{stage:"waiting_slot"},/正在排队等空位/u],
     [{stage:"tuning",completed:3,total:5},/已完成 3\/5 句/u],
+    [{stage:"polishing",completed:0,total:1},/优化人声.*咬字.*第 1\/1 段/u],
+    [{stage:"waiting_shared",sharedStage:"polishing",completed:1,total:4},/复用成品.*优化人声.*第 2\/4 段/u],
   ]) {
     progress = current;
     const result = await call(receive("查一下翻唱进度。" + jobId), {jobId});
     assert.match(result.content[0].text, pattern);
   }
-  assert.equal(commands.length, 5);
+  assert.equal(commands.length, 7);
 });
 
 test("ordinary redelivery describes both media parts and never treats a default action as consent", async t => {
