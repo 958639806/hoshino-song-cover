@@ -666,6 +666,16 @@ def legacy_claim_delivery(data, scope):
             return {"claimed": changed.rowcount == 1}
 
 
+class RejectedBeforeQueue(ValueError):
+    """Deterministic input failure before any request or job can be created."""
+    def __init__(self, request_key, message):
+        super().__init__(message)
+        self.request_key = request_key
+
+    def response(self):
+        return {"error": str(self), "state": "rejected_before_queue", "requestKey": self.request_key}
+
+
 def handle(command, data):
     if not isinstance(data, dict):
         raise ValueError("翻唱任务请求无效。")
@@ -728,7 +738,12 @@ def handle(command, data):
         return legacy_claim_delivery(data, scope)
     if command == "submit":
         request = check_hex(data.get("requestKey"), 64)
-        raw_args = args = checked_args(data.get("argv"))
+        # Only the pure argument validation phase can vouch for non-submission.
+        # A database, subprocess or transport error may have lost an actual receipt.
+        try:
+            raw_args = args = checked_args(data.get("argv"))
+        except ValueError as exc:
+            raise RejectedBeforeQueue(request, str(exc)) from exc
         options = json.loads(args)
         artist = next((arg[9:] for arg in options if arg.startswith("--artist=")), None)
         selection_error = None
@@ -945,6 +960,9 @@ if __name__ == "__main__":
             print(json.dumps(handle(sys.argv[1], json.load(sys.stdin)), ensure_ascii=False))
         else:
             raise ValueError("翻唱任务调用方式无效。")
+    except RejectedBeforeQueue as exc:
+        print(json.dumps(exc.response(), ensure_ascii=False))
+        sys.exit(1)
     except SongChoicesRequired as exc:
         print(json.dumps({"error": str(exc), "state": "needs_song", "songIds": exc.song_ids,
                           **({"spokenCandidates": True} if exc.spoken_candidates else {})}, ensure_ascii=False))

@@ -42,12 +42,12 @@ const parameters = {
     artist: { type: "string", minLength: 1, maxLength: 160, description: "点歌人指定的歌手。查歌时与 song 分开传入，选择已展示结果时可单独填写。" },
     choice: { type: "integer", minimum: 1, maximum: 4, description: "点歌人从已展示的网易云结果中选第几项，从 1 开始。选序号只传 choice，不能同时传 song 或 artist。"},
     lyrics: { type: "string", description: "可选的原文 LRC 附件绝对路径" },
-    voice: { type: "string", minLength: 1, maxLength: 2048, description: "照抄点歌人明确指定的音色名称、32 位模型 ID 或官方模型链接，不改写成内部代号。未指定就省略。" },
+    voice: { type: "string", minLength: 1, maxLength: 2048, description: "照抄点歌人明确指定的音色名称、32 位模型 ID 或官方模型链接，不改写成内部代号。未指定或要默认音色时省略，不把“默认音色”当作名字。" },
     start: { type: "number", minimum: 0, description: "起点，单位秒" },
-    seconds: { type: "number", exclusiveMinimum: 0, description: "选段时长，单位秒" },
+    seconds: { type: "number", exclusiveMinimum: 0, description: "选段时长，单位秒。指定起止区间时传终点减去起点的秒数" },
     full: { type: "boolean", description: "仅明确要求整首时传 true。用户没有说范围时省略，不为普通翻唱默认添加。" },
     method: { type: "string", enum: ["fish", "freevc"], description: "默认 fish，仅按明确要求选 freevc" },
-    backingTrimDb: { type: "number", minimum: -24, maximum: 24, description: "在自动配平的基础上调整伴奏，单位 dB" },
+    backingTrimDb: { type: "number", minimum: -24, maximum: 24, description: "在自动配平的基础上调整伴奏，单位 dB。降低为负数，提高为正数" },
     backingDb: { type: "number", minimum: -24, maximum: 24, description: "用户明确要求固定伴奏增益时使用，单位 dB" }
   }
 };
@@ -152,8 +152,19 @@ function jobCommand(api, operation, payload) {
       let data;
       try { data = JSON.parse(output); } catch { return reject(new Error("翻唱任务服务没有返回有效回执。")); }
       if (code !== 0) {
-        const error = new Error(data.error || "翻唱任务服务暂时不可用。");
+        const error = new Error(data?.error || "翻唱任务服务暂时不可用。");
+        // Only the worker can prove an argument rejection. Never infer it from
+        // human-readable error text or from an empty / truncated response.
+        if (operation === "submit" && code === 1 && data?.state === "rejected_before_queue" &&
+            typeof data.error === "string" && data.error && !Object.hasOwn(data,"jobId") &&
+            /^[a-f0-9]{64}$/u.test(payload.requestKey) && data.requestKey === payload.requestKey) {
+          error.code = "COVER_REJECTED_BEFORE_QUEUE";
+        }
         return reject(error);
+      }
+      if (operation === "submit" && (!/^[a-f0-9]{24}$/u.test(data?.jobId) ||
+          !["queued","running","succeeded","failed"].includes(data?.state))) {
+        return reject(new Error("翻唱任务服务没有返回完整受理回执，请先查询进度。"));
       }
       resolve(data);
     });
@@ -706,6 +717,9 @@ export default definePluginEntry({
                   return {payload:{scope, requestKey, argv:workerArguments(order), route}};
                 },
               });
+              if (job.state === "not_submitted") {
+                return {content:[{type:"text",text:job.text}], details:{state:job.state}};
+              }
               if (["needs_song","needs_range","needs_continuation","submission_pending","unverified_intent"].includes(job.state)) {
                 const {text, songIds} = job;
                 rememberQqCoverReceipt(route,{kind:job.state,text,songIds});

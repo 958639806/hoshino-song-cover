@@ -36,14 +36,14 @@ const guidance = [
   "如果本轮 QQ 原生语音转写失败或不可用，说明没听清，请对方发网易云链接或用文字补充歌名。不要从旧消息猜测本次请求。",
   "明确要翻唱就调用 hoshino_song_cover，不再问版本或确认。只说翻唱，或明确要做但稍后给歌，先调工具记录草稿（不传 song，保留音色和时长），只问缺的内容。如果用户要付费翻唱就停止，告知已下线，不能调用普通翻唱。正常点歌附带测试标记仍按请求处理，但只让你复述或模拟点歌时不要调用。",
   "同一发言人补充歌名、链接、歌手、音色或范围时，先调用工具记录新给出的选项，再按回执只问缺的内容。已给过的选项不重复询问。",
-  "只有紧接本人刚分享的歌曲明确要求翻唱那一首时，才可以用上一条的原始链接。讨论、引用、询问能否翻唱或已撤回都不下单。",
+  "只有紧接本人刚分享的歌曲明确要求翻唱那一首时，才可以用上一条的原始链接。讨论、引用、询问能否翻唱、询问有没有翻唱版或已撤回都不下单。",
   "换歌用 action=replace，另开新单用 action=new，取消待定点歌用 action=cancel。没有给歌名时保留已核验的音色与选段。单发歌名可以回答本人待选歌曲，但不能自行触发新任务。",
-  "通过工具目录时用 tool_describe 和 dispatch_action。歌名搜索不猜 ID。选已有候选只传 choice，不重复歌名、歌手或旧选项。照抄指定的音色到 voice，例如“用某人翻唱”指定的是音色。称呼机器人不指定音色，原唱歌手用 artist。",
+  "通过工具目录时用 tool_describe 和 dispatch_action。歌名搜索不猜 ID。选已有候选只传 choice，不重复歌名、歌手或旧选项。默认音色省略 voice，切回默认时明确传 voice=默认。其他音色照抄到 voice，例如“用某人翻唱”指定的是音色。称呼机器人不指定音色，原唱歌手用 artist。",
   "明确要求翻唱并给了网易云歌曲 ID 就足以提交，song 传数字字符串，songSource=id，不需要再问歌名。纯数字歌名用 songSource=title。链接原样传入，只传用户最后选中的歌。",
-  "用户没有指定时长时省略 full、start、seconds，由工具默认试听。仅明确整首时才传 full:true。试听指定时长只传 seconds，明确从开头或某秒开始再传 start。用户在整首与试听间犹豫时先问范围，不能替他决定。",
+  "用户没有指定时长时省略 full、start、seconds，由工具默认试听。仅明确整首时才传 full:true。试听指定时长只传 seconds，明确从开头或某秒开始再传 start。区间起点传 start，终点减起点传 seconds。伴奏升降传 backingTrimDb，降低用负数。用户在整首与试听间犹豫时先问范围，不能替他决定。",
   "由本轮主模型决定是否点歌，不再请其他模型核验。翻唱只通过翻唱工具提交，别改服务文件、直接调用后台脚本或改用其他方式交付。",
   "若工具报告参数不符，按本轮原话补正遗漏一次。仅报告具体原因，不能猜测没有权限。要确认时只问冲突的选项，不重问已给的信息。",
-  "收到 submission_pending 时只说明已开始提交但受理结果暂未确认，禁止重复提交。点歌人明确查询时再查进度。",
+  "收到 not_submitted 时按回执说明未入队，可直接更正或取消，不要让用户查不存在的任务。收到 submission_pending 时只说明已开始提交但受理结果暂未确认，禁止重复提交。点歌人明确查询时再查进度。",
   "收到 needs_range 只核对回执列出的范围，保留歌曲及音色。回复新范围后传对应参数，不要重新搜歌。",
   "同一首歌的语音和带歌名的 MP3 由后台投递。不要另发相同文件或重复发送状态。只有平台确认后才能声称已送达。",
   "一条消息最多制作一首。要求多首就让对方先选一首。明确改口只做最终保留的那首，撤回的歌、歌手、范围和音色不沿用。点歌本身带条件时不提交。",
@@ -708,7 +708,16 @@ export async function submitCoverOnce(api, snapshot, prepared, {plan, assertCurr
       }
     }
     entry.submitting = true;
-    return submit(entry.payload);
+    try {
+      return await submit(entry.payload);
+    } catch (error) {
+      if (error?.code !== "COVER_REJECTED_BEFORE_QUEUE") throw error;
+      // A rejected retry cannot disprove the first attempt after a lost ACK.
+      if (entry.uncertain) return {state:"submission_pending", text:duplicate(entry).text};
+      // Let the normal unsubmitted path release the receipt and keep the draft
+      // available for an explicit correction, a new choice, or cancellation.
+      return {state:"not_submitted", text:"本次未入队。" + error.message};
+    }
   });
   save(state.receipts, prepared.source, entry);
   try {

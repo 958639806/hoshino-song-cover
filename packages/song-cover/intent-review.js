@@ -360,8 +360,30 @@ function isStandaloneShare(text) {
     /^(?:分享(?:给你|歌曲|音乐|单曲)?|分享一下|分享这首歌?|这首歌?|推荐|转发|引用原消息|引用|(?:有人|他|她|好友)发(?:来|了))[：:、“”"'。.!…\s]*$/u.test(outside);
 }
 
-// Explicit contradictions only, outside titles, URLs and quoted song names.
-// Never select this tool or turn ordinary conversation into an order here.
+// These checks can only veto or constrain the current chat model's proposal.
+// Ignore song titles and URLs when looking for instructions or questions.
+function aboutCovers(body) {
+  const words = stripAddressee(body).replace(/\s+/gu,"");
+  if (/(?:朋友|同学|群友|他|她|别人|有人|我同事)(?:说|问|写道|发来)(?:过|了)?[:“「"]|(?:举例|示例|打个比方|举个例子).{0,18}(?:翻唱|唱歌|下单)/u.test(words)) return true;
+  if (/(?:有没有|有没|有过|有人|是否有|哪里有|哪儿有|听过|听没听过|听说过|知道|搜搜|搜一下|找找|找一下|推荐).{0,28}翻唱(?:过|版本|版|的版本|的歌|作品|吗|么|嘛|没|[?。]|$)|有(?:什么|哪些|别的|其他|好听的|不同的)?翻唱(?:过|版|的版本|作品|吗|么|嘛|没)|(?:谁|哪位|哪些人).{0,14}翻唱过|翻唱(?:版本|版).{0,18}(?:有吗|有没有|在哪|好听吗|听过|谁唱|叫什么|哪[个里]|推荐|怎么样)/u.test(words)) return true;
+  if (/(?:翻唱(?:这首歌?|一首歌)?[,。]?你(?:会|能|可以|行)吗|(?:谁|哪位)的翻唱(?:版)?好听|有没有人翻唱过)/u.test(words)) return true;
+  if (/(?:有哪些|都有什么|有几种|查看|列出|能用哪些|支持哪些|能选哪些).{0,12}(?:音色|声线)|(?:音色|声线).{0,8}(?:列表|有哪些|有几种|能用吗)/u.test(words)) return true;
+  // A polite request with a beneficiary is different from an ability question.
+  return /^(?:请问|问一[下句]|想问一下|我想知道)?(?:你们?|机器人)?(?:现在|到底|真的|还|是否)?(?:能否|会不会|可不可以|能不能|支持|会|能|可以)(?:用.{1,25}?)?(?:普通)?翻唱.{0,28}(?:[?]|[吗么嘛呢呀啊]$|[吗么嘛呢呀啊]。$)/u.test(words)
+    && !/(?:帮我|替我|给我|请你|麻烦你)/u.test(words);
+}
+
+function requestsDefaultVoice(text) {
+  const body = withoutLinksOrTitles(text).replace(/\s+/gu,"");
+  if (/(?:别|不要|不用|不想|不选|不使用|不是|取消|排除|并非|不要再).{0,8}默认|默认.{0,5}(?:不要|不用|不选|不行|还是|或者)/u.test(body)) return false;
+  return /(?:默认(?:的)?(?:音色|声音|声线|嗓音)(?=(?:帮我|给我|请你|来)?(?:普通)?(?:翻)?唱|吧|[,.。!;]|$)|(?:用|选|改回|切回|切换到|换回|换成|改成|改为|声音|声线|音色[:用选]?)(?:系统)?默认(?:的)?(?=翻唱|来唱|普通翻唱|吧|[,.。!;]|$)|\bdefaultvoice\b)/iu.test(body)
+    || /^(?:系统)?默认(?:吧)?[。!]?$/u.test(body);
+}
+
+function defaultVoiceLabel(value) {
+  return typeof value === "string" && /^(?:(?:系统)?默认(?:的)?(?:声音|音色|声线|嗓音)?|default(?:voice)?)$/u.test(sourceLabel(value));
+}
+
 function vetoed(text, verifiedVoice) {
   const body = withoutLinksOrTitles(text);
   if (/(?:怎么|如何|支持|有.{0,6}功能|能不能教|教我|需要什么|怎么才能).{0,18}翻唱|(?:翻唱|唱).{0,16}(?:这个功能|功能吗|怎么用|怎么操作|是什么意思)|(?:还没|尚未|没)(?:想好|确定|决定|定下来|定|选好)|(?:不知道|没定|没选好).{0,14}(?:整首|试听|哪首)|(?:还在|先)(?:考虑|犹豫)|(?:不(?:是真|实际)|不要实际|别真的)(?:下单|操作|执行)/u.test(body)) return true;
@@ -381,7 +403,11 @@ function vetoed(text, verifiedVoice) {
   const spoken = verifiedVoice && voiceMention(text);
   const quoteText = spoken && voiceKey(spoken) === voiceKey(verifiedVoice) ?
     body.replace("用" + spoken, "用…") : body;
-  return quoted.test(quoteText) || [negative, withdrawn, conditional, negatedEnglish].some(rule=>rule.test(body)) ||
+  // Discard only the interjection inside an explicit *range* correction.
+  // A withdrawal on its own or a later cancellation still vetoes the order.
+  const corrected = body.replace(/((?:\d|半|[一二两三四五六七八九十])\s*(?:秒钟?|分钟)|整首|整曲|全曲|完整版)(\s*[,。;!]\s*)算了\s*[,。;!]?\s*(?=(?:改成|改为|换成|最后选|最终改为)\s*(?:整首|整曲|全曲|完整版|试听|前[\d半]))/gu,"$1$2");
+  return aboutCovers(quoteText) || quoted.test(quoteText) || withdrawn.test(corrected) ||
+    [negative, conditional, negatedEnglish].some(rule=>rule.test(body)) ||
     /(?:纯分享|只(?:是)?分享|仅分享|只点评|不要分析|只想问|引用一下|引用原消息)/u.test(body);
 }
 
@@ -418,52 +444,120 @@ function choiceMatches(text, choice) {
 function durationNumber(value) {
   if (/^\d+(?:\.\d+)?$/u.test(value)) return Number(value);
   const digit = ch => "零一二三四五六七八九".indexOf(ch === "两" ? "二" : ch);
-  const [tens, units] = value.split("十");
-  if (units !== undefined) return (tens ? digit(tens) : 1) * 10 + (units ? digit(units) : 0);
-  return digit(value);
+  if (/^零[一二两三四五六七八九]$/u.test(value)) return digit(value[1]);
+  if (/^[一二两三四五六七八九]?十[一二两三四五六七八九]?$/u.test(value)) {
+    const [tens, units] = value.split("十");
+    return (tens ? digit(tens) : 1) * 10 + (units ? digit(units) : 0);
+  }
+  return value.length===1 ? digit(value) : NaN;
+}
+
+// Parse only timing that can be checked against an already proposed order.
+// Endpoints are absolute times; the worker takes a start plus a duration.
+const timeToken = /(?<![\d.])(?:(\d{1,3}):(\d{2})(?![\d:])|半\s*分钟|(\d{1,5}(?:\.\d{1,3})?|[零一二两三四五六七八九十]{1,3})\s*(分钟|分[钟鐘]?(?!贝|貝)|秒(?:钟)?|seconds?\b|secs?\b|s\b|minutes?\b|mins?\b))/giu;
+function timePoints(body) {
+  const tokens = [...body.matchAll(timeToken)];
+  const points = [];
+  for (let i=0; i<tokens.length; i++) {
+    const m=tokens[i], next=tokens[i+1];
+    let end=m.index+m[0].length;
+    const minutes=/^(?:分|min)/iu.test(m[4] ?? "");
+    let value;
+    if (m[1]!=null) value=Number(m[2])<60 ? Number(m[1])*60+Number(m[2]) : NaN;
+    else if (!m[3]) value=30;
+    else {
+      value=durationNumber(m[3])*(minutes ? 60 : 1);
+      if (minutes && next && /^(?:秒|s)/iu.test(next[4] ?? "") && /^\s*$/u.test(body.slice(end,next.index))) {
+        const sec=durationNumber(next[3]);
+        value=sec<60 ? value+sec : NaN;
+        end=next.index+next[0].length;
+        i++;
+      } else if (minutes && body[end]==="半") {
+        end++;
+        value+=30;
+      }
+    }
+    points.push({index:m.index,end,value});
+  }
+  return points;
 }
 
 function suppliedRange(text) {
   const raw = withoutLinksOrTitles(text);
-  const changes = /(?:改为|改成|换成|现在要|现在只要|决定用|最终选|最后选|最后改成|最终改为)\s*(?:唱|做|翻唱|选)?\s*(?:整首|整曲|全曲|完整版|整歌|全首|只?试听|前\d)/gu;
+  const changes = /(?:改为|改成|换成|现在要|现在只要|决定用|最终选|最后选|最后改成|最终改为)\s*(?:唱|做|翻唱|选)?\s*(?:整首|整曲|全曲|完整版|整歌|全首|只?试听|前?(?:\d{1,4}(?:\.\d+)?|[一二两三四五六七八九十]{1,3}|半)\s*(?:秒|分钟)|前半)/gu;
   const tail = [...raw.matchAll(changes)].at(-1);
   const body = (tail ? raw.slice(tail.index) : raw)
     .replace(/(?:不用|不要|不需要|不选|别)\s*(?:试听|唱)?\s*(?:\d+|[一二三四五六七八九十两]+)\s*(?:秒|分钟)/gu," ")
     .replace(/(?:不用|不要|不必|无需|不是|别|不需要|不想要)\s*(?:做|唱|翻唱|做成)?\s*(?:整首|整曲|全曲|完整版|整歌|全首)/gu," ")
-    .replace(/\bnot (?:the )?(?:full|entire|whole)(?: song| track)?\b/giu," ");
+    .replace(/\bnot (?:the )?(?:full|entire|whole)(?: song| track)?\b/giu," ")
+    // A shared seconds unit, e.g. “15 到 60 秒”. Do not take digits out of a track ID.
+    .replace(/(?<![\d.:])(\d{1,4}(?:\.\d+)?)\s*((?:到|至|[-~～—–])\s*第?\s*\d{1,4}(?:\.\d+)?\s*秒)/gu,"$1秒$2");
   const full = /(?:整首|整曲|整歌|全首|全曲|整段歌曲|完整版|整一首|翻唱完整|唱完(?:整首)?|\b(?:full|entire|whole)\s*(?:track|song|cover)?\b|フル(?:で|バージョン|サイズ)|まるごと|丸ごと|曲全体|全部歌)/iu.test(body);
-  const clocks = [...body.matchAll(/(?<!\d)(\d{1,2}):([0-5]\d)(?!\d)/gu)];
-  const amounts = [...body.matchAll(/(?<![\d.])(\d+(?:\.\d+)?|[一二两三四五六七八九十]{1,3})\s*(分钟|分[钟鐘]?|秒(?:钟)?|seconds?\b|secs?\b|s\b|minutes?\b|mins?\b)/giu)];
-  const out = {};
-  if (full) out.full = true;
-  const record = (m,n) => {
-    if (!Number.isFinite(n) || n < 0) return;
-    const left = body.slice(0,m.index).trimEnd();
-    const right = body.slice(m.index + m[0].length).trimStart();
-    const offset = /(?:从|起点|开始于|跳过|自|第|starting at|from|start at)\s*[:=]?\s*$/iu.test(left) ||
-      /^(?:处|附近)?(?:开始|起唱|起播|起[,。 ]|起$|から)/u.test(right);
-    if (offset) out.start = n;
-    else {
-      out.seconds = n;
-      if (/(?:开头|前|最初(?:の)?|\bfirst)\s*$/iu.test(left)) out.start = 0;
-    }
+  const out = full ? {full:true} : {};
+  const points=timePoints(body);
+  const assign=(k,n)=>{
+    if (out[k]!=null && out[k]!==n) out.conflict=true;
+    out[k]=n;
   };
-  for (const m of clocks) record(m, Number(m[1])*60+Number(m[2]));
-  for (let i=0; i<amounts.length; i++) {
-    const m=amounts[i], next=amounts[i+1];
-    const minutes = /^(?:分|min)/iu.test(m[2]);
-    let n = durationNumber(m[1]) * (minutes ? 60 : 1);
-    if (minutes && next && /^\s*$/u.test(body.slice(m.index+m[0].length,next.index)) && /^(?:秒|s)/iu.test(next[2])) {
-      n += durationNumber(next[1]); i++;
+  for (let i=0;i<points.length;i++) {
+    const p=points[i], next=points[i+1];
+    if (!Number.isFinite(p.value) || p.value<0) return {conflict:true};
+    if (next && /^\s*(?:起|开始)?\s*(?:唱|播|截取)?\s*(?:到|至|[-~～—–]|to|through)\s*第?\s*$/iu.test(body.slice(p.end,next.index))) {
+      if (!(next.value>p.value) || points.length!==2 || full) return {conflict:true};
+      return {start:p.value,seconds:Math.round((next.value-p.value)*1000)/1000};
     }
-    record(m,n);
+    const left=body.slice(0,p.index).trimEnd();
+    const right=body.slice(p.end).trimStart();
+    const offset = /(?:从|起点|开始于|跳过|自|第|starting at|from|start at)\s*[:=]?\s*$/iu.test(left) ||
+      /^(?:处|附近)?(?:开始|起唱|起播|起试听|起试唱|起[,。 ]|起$|から)/u.test(right);
+    if (offset) assign("start",p.value);
+    else {
+      assign("seconds",p.value);
+      if (/(?:开头|前|最初(?:の)?|\bfirst)\s*$/iu.test(left)) assign("start",0);
+    }
   }
-  if (/半分钟/u.test(body)) out.seconds=30;
   return out;
+}
+
+// Validate the requested gain locally. A digit in a song ID, an offset,
+// or a request to change vocal loudness cannot prove a backing change.
+function matchesBacking(text, proposal, draft) {
+  const body=withoutLinksOrTitles(text).replace(/[−﹣]/gu,"-").replace(/[^\S\n]+/gu,"");
+  const active = proposal.backingTrimDb != null ? "backingTrimDb" :
+    proposal.backingDb != null ? "backingDb" : undefined;
+  const cue=/(?:伴奏|背景音乐|背景音|配乐|BGM|backing(?:track)?)(?:的)?(?:声音|响度|音量|增益)?/iu;
+  const number=/(?<![\d.])(?:([+\-正负加减])?(\d{1,3}(?:\.\d+)?|[零一二两三四五六七八九十]{1,3}))(?:dB|分贝|分貝)/giu;
+  const gains=[];
+  for (const clause of body.split(/[,;。!?\n]/u)) {
+    if (!cue.test(clause)) continue;
+    for (const m of clause.matchAll(number)) {
+      const before=clause.slice(0,m.index);
+      const source=cue.exec(before);
+      if (!source) continue;
+      const left=before.slice(source.index);
+      if (/(?:人声|主唱|歌声|嗓音|vocal)/iu.test(left)) continue;
+      if (/(?:别|无需|不要|不想|不用|不许|并非|不是|取消)/u.test(before.slice(Math.max(0,source.index-4)))) return false;
+      const down=/(?:调低|调小|减小|降低|下调|下压|压低|减弱|削减|减去|降|压小|小一点|小点|小|decrease|reduce|lower)/iu.test(left);
+      const up=/(?:调高|调大|提高|上调|增大|加大|加强|增益增加|增加|升高|升|大一点|大点|大|increase|raise|boost)/iu.test(left);
+      const fixed=/(?:固定|设为|设成|设置为|设到|调到|调为|改为|改成|控制在|保持在|降到|升到|[调节低高]至)/u.test(left);
+      const minus=/[-负减]/u.test(m[1] ?? "");
+      const plus=/[+正加]/u.test(m[1] ?? "");
+      if ((down && up) || (!fixed && (down && plus || up && minus))) return false;
+      const magnitude=durationNumber(m[2]);
+      if (!Number.isFinite(magnitude) || magnitude<0 || magnitude>24) return false;
+      const relative=down || up || minus || plus;
+      gains.push({value:minus || (down && !fixed) ? -magnitude : magnitude,
+        key:fixed ? "backingDb" : relative ? "backingTrimDb" : undefined});
+    }
+  }
+  if (!gains.length) return !active || draft?.[active]===proposal[active];
+  return Boolean(active) && gains.every(({value,key})=>
+    (!key || key===active) && value===proposal[active]);
 }
 
 function matchesRange(text, proposal, draft) {
   const range = suppliedRange(text);
+  if (range.conflict) return false;
   if (proposal.start === 0 && draft?.start !== 0 && range.seconds != null && range.start == null && !/(?:开头|起始|从头|最初|开始|first|beginning|from the start)/iu.test(text)) return false;
   for (const [key,value] of Object.entries(range)) {
     if (proposal[key] !== value) return false;
@@ -658,13 +752,28 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
   if (proposal.artist && proposal.artist !== draft?.artist && !current.every(t=>hasSourceLabel(t,proposal.artist))) return "reject";
   if (proposal.method === "freevc" && draft?.method !== "freevc" &&
       !current.every(t=>/free\s*vc/iu.test(t))) return "reject";
-  if (["backingDb","backingTrimDb"].some(k=>proposal[k]!=null && proposal[k]!==draft?.[k] &&
-      !current.every(t=>t.includes(String(proposal[k]))))) return "reject";
+  if (!current.every(t=>matchesBacking(t,proposal,draft))) return "reject";
   let dropVoice = false;
   // Ignore only a known default that the model added on its own.
   // Other unmentioned names must still match the authenticated request.
   const defaultName = process.env.HOSHINO_DEFAULT_VOICE_NAME?.trim();
-  if (defaultName && proposal.voice === defaultName && draft?.voice !== proposal.voice &&
+  // "Use the default" refers to the installation setting, not to a Fish
+  // catalog entry. Reset a voice inherited from a pending choice as well.
+  const useDefault=current.every(requestsDefaultVoice);
+  if ((!proposal.voice || defaultVoiceLabel(proposal.voice) || proposal.voice===defaultName) &&
+      current.some(t=>/(?:别|不要|不想|不用|不许|不选|排除)(?:再|使用|用|选)?(?:系统)?默认(?:的)?(?:音色|声音|声线|嗓音)/u.test(withoutLinksOrTitles(t)))) return "reject";
+  if (current.some(requestsDefaultVoice) && !useDefault) return "transcript_disagreement";
+  if (useDefault) {
+    const inherited = proposal.voice === draft?.voice && !data.currentFields?.includes("voice");
+    if (!inherited && proposal.voice && !defaultVoiceLabel(proposal.voice) && proposal.voice!==defaultName) return "reject";
+    delete proposal.voice;
+    dropVoice = true;
+  } else if (defaultVoiceLabel(proposal.voice) && !data.verifiedVoice) {
+    // An unrequested placeholder must not erase a previously chosen voice.
+    if (draft?.voice || current.some(t=>hasSourceLabel(t,proposal.voice))) return "reject";
+    delete proposal.voice;
+    dropVoice = true;
+  } else if (defaultName && proposal.voice === defaultName && draft?.voice !== proposal.voice &&
       supplied.every(t=>!foldedLabel(t).includes(foldedLabel(defaultName)))) {
     delete proposal.voice;
     dropVoice = true;
@@ -672,7 +781,8 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
   // "The first N seconds" and "N seconds from 0" denote the same range.
   // Only normalize the anchor when every source explicitly says so and the
   // main model picked the same duration. Never infer a song or a duration.
-  const anchored = proposal.seconds != null && proposal.start == null && !proposal.full &&
+  const anchored = proposal.seconds != null && !proposal.full &&
+    (proposal.start == null || (proposal.start===draft?.start && !data.currentFields?.includes("start"))) &&
     current.every(text=>{
       const range=suppliedRange(text);
       return range.start === 0 && range.seconds === proposal.seconds;
@@ -682,8 +792,8 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
   const sourceSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   for (const t of current) {
     const name = voiceMention(t);
-    if (name && !proposal.voice) return "reject";
-    if (name && sourceLabel(name)!==sourceLabel(proposal.voice) && await explicitVoiceMismatch(api, name, proposal.voice, sourceSignal)) return "reject";
+    if (name && !proposal.voice && !(useDefault && defaultVoiceLabel(name))) return "reject";
+    if (name && proposal.voice && sourceLabel(name)!==sourceLabel(proposal.voice) && await explicitVoiceMismatch(api, name, proposal.voice, sourceSignal)) return "reject";
     if (proposal.voice && proposal.voice!==draft?.voice &&
         !hasSourceLabel(t,proposal.voice) && (!name || !hasSourceLabel(name,proposal.voice))) return "reject";
     if (!matchesRange(t,proposal,draft) && !(merged.length && matchesRange(merged.join(" ") + " " + t,proposal,draft))) {
