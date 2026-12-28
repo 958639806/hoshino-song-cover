@@ -25,7 +25,7 @@ from cover import file_key
 from cover_library import lookup, ordinary_recipe
 from vocal_polish import process as dsp
 from vocal_polish.media import FS
-from vocal_polish.syllables import Post
+from vocal_polish.syllables import Post, Reader, inference_windows
 from vocal_polish.wordtiming import Pair
 
 
@@ -208,6 +208,137 @@ def test_failed_second_word_check_drops_texture():
     assert info["rejected"]
     np.testing.assert_array_equal(out, x)
     assert dsp.risks([Pair(0.44, 0.45, 0.88)], [Pair(0.53, 0.45, 0.87)]) == [0.44]
+
+
+def spaced_post(*missing):
+    t = np.arange(0.0, 24, 0.02)
+    p = np.zeros((len(t), 4), dtype="f4")
+    p[:, 0] = 1.0
+    for index, at in enumerate((1, 5, 12, 15, 18, 22)):
+        if at not in missing:
+            p[50 * at] = 0.0
+            p[50 * at, index % 3 + 1] = 1.0
+    return Post(t, p, ("", "ka", "la", "ta"))
+
+
+@pytest.mark.parametrize("final_loss", [False, True])
+def test_texture_review_limits_a_persistent_loss_to_its_context_and_rechecks_every_anchor(final_loss):
+    before = signal(24)
+    candidate = before * 0.8
+    reader = Mock()
+    known = spaced_post()
+    # 5 s is still missing after the first local repair. 15 s is newly
+    # affected. A new fault in a previously clean region must block the result.
+    reader.infer.side_effect = [
+        known,
+        known,
+        spaced_post(5, 22),
+        spaced_post(5, 15),
+        spaced_post(18) if final_loss else known,
+    ]
+    out, info = dsp.checked_texture(before, candidate, before, reader, [])
+    assert reader.infer.call_count == 5
+    assert info["checks"] == 3 and info["context_windows"] == 1
+    assert info["initial_risks"] == info["retry_risks"] == 2
+    assert info["protected"] == 3 and info["kept"] == 6
+    assert info["rejected"] is final_loss and info["final_risks"] == int(final_loss)
+    reviewed = reader.infer.call_args.args[0]
+    _, _, lo, hi = next(inference_windows(len(before)))
+    np.testing.assert_array_equal(reviewed[lo:hi], before[lo:hi])
+    for t in (15, 22):
+        np.testing.assert_array_equal(reviewed[t * FS : t * FS + 1000], before[t * FS : t * FS + 1000])
+    for t in (12, 18):
+        np.testing.assert_array_equal(reviewed[t * FS : t * FS + 1000], candidate[t * FS : t * FS + 1000])
+    np.testing.assert_array_equal(out, before if final_loss else reviewed)
+    np.testing.assert_array_equal(before, signal(24))
+    np.testing.assert_array_equal(candidate, before * 0.8)
+
+
+def test_newly_missing_word_only_needs_local_protection():
+    before = signal(1.8)
+    candidate = 0.8 * before
+    known = post([(15, 1), (40, 2), (73, 3)])
+    reader = Mock()
+    reader.infer.side_effect = [known, known, post([(40, 2), (73, 3)]), post([(15, 1), (40, 2)]), known]
+    out, info = dsp.checked_texture(before, candidate, before, reader, [])
+    assert info["context_windows"] == 0 and not info["rejected"]
+    assert info["protected"] == 2 and info["final_risks"] == 0
+    assert out[round(0.30 * FS) + 1] == before[round(0.30 * FS) + 1]
+    assert out[round(1.46 * FS) + 1] == before[round(1.46 * FS) + 1]
+    assert out[round(0.80 * FS) + 1] == candidate[round(0.80 * FS) + 1]
+
+
+def test_a_fully_restored_short_phrase_is_not_reported_as_softened():
+    before = signal(0.5)
+    known = post([(9, 1)])
+    reader = Mock()
+    reader.infer.side_effect = [known, known, post([]), known]
+    out, info = dsp.checked_texture(before, before * 0.8, before, reader, [])
+    assert info["rejected"] and info["restored_ms"] == 500
+    np.testing.assert_array_equal(out, before)
+
+
+def test_context_preserves_whole_overlapping_edits_in_any_order():
+    before = signal(24)
+    candidate = before * 0.7
+    _, _, start, end = list(inference_windows(len(before)))[1]
+    edits = [{"start": 7.1, "stop": 7.9}, {"start": 7.8, "end": 8.6}, {"start": 20.2, "stop": 21.1}]
+    a, spans = dsp.restore_words(before, candidate, [], edits, contexts=[(start, end)])
+    b, reverse = dsp.restore_words(before, candidate, [], edits[::-1], contexts=[(start, end)])
+    np.testing.assert_array_equal(a, b)
+    assert spans == reverse and len(spans) == 1
+    np.testing.assert_array_equal(
+        a[round(7.1 * FS) : round(21.1 * FS)], before[round(7.1 * FS) : round(21.1 * FS)]
+    )
+    np.testing.assert_array_equal(a[: 6 * FS], candidate[: 6 * FS])
+    np.testing.assert_array_equal(a[22 * FS :], candidate[22 * FS :])
+
+
+def test_syllable_recheck_includes_changed_padding_and_matches_full_inference():
+    reader = Reader.__new__(Reader)
+    reader.memo = {}
+    reader.tokens = ("", "test")
+    calls = []
+
+    def block(audio):
+        calls.append(len(audio))
+        # A change anywhere, including inside the padded input, affects all its frames.
+        v = float(np.max(audio))
+        return np.tile([1.0 - v, v], (round(len(audio) / FS * 50) + 20, 1))
+
+    reader.block = block
+    before = np.zeros(4 * FS)
+    post0 = reader.infer(before, step=1.0, context=0.2)
+    assert len(calls) == 4
+    changed = before.copy()
+    changed[FS + 1] = 0.6
+    calls.clear()
+    retry = reader.infer(changed, step=1.0, context=0.2, volatile=True, reuse=((before, post0),))
+    assert len(calls) == 2
+    fresh = reader.infer(changed, step=1.0, context=0.2, volatile=True)
+    np.testing.assert_array_equal(fresh.time, retry.time)
+    np.testing.assert_array_equal(fresh.prob, retry.prob)
+    calls.clear()
+    reader.infer(before, step=2.0, context=0.2, reuse=((before, post0),))
+    assert len(calls) == 2
+    calls.clear()
+    reader.infer(before, step=1.0, context=0.2, volatile=True, reuse=((before, post0),))
+    assert calls == []
+
+
+def test_only_mandarin_finish_keys_change(tmp_path):
+    old = "vocal-polish-1"
+    with patch.object(layer, "available", return_value=True):
+        assert layer.scheduled_export("mix", True, tmp_path, "ja") == "mix-" + old
+        assert layer.scheduled_export("mix", True, tmp_path, "zh") == "mix-" + layer.VERSION
+    assert layer.VERSION != old
+    path = tmp_path / "input.wav"
+    sf.write(path, signal(), FS)
+    for lang in ("zh", "ja"):
+        current = layer.signature(path, path, lang, [], tmp_path)
+        with patch.object(layer, "VERSION", old):
+            previous = layer.signature(path, path, lang, [], tmp_path)
+        assert (previous != current) == (lang == "zh")
 
 
 def test_long_sections_do_not_crop_repeat_or_mix_guide(tmp_path):

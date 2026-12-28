@@ -12,6 +12,18 @@ from .media import FS
 
 FRAME = 0.02
 PADDING = 0.20
+STEP = 9.6
+CONTEXT = 1.2
+
+
+def inference_windows(length, step=STEP, context=CONTEXT):
+    """Yield each output interval and its entire acoustic input, in samples."""
+    window, pad = round(step * FS), round(context * FS)
+    if window < 1 or context < 0:
+        raise ValueError("无效的分析窗口。")
+    for lo in range(0, length, window):
+        hi = min(length, lo + window)
+        yield lo, hi, max(0, lo - pad), min(length, hi + pad)
 
 
 @dataclass(frozen=True)
@@ -26,6 +38,7 @@ class Post:
     time: np.ndarray
     prob: np.ndarray
     tokens: tuple
+    layout: tuple = ()
 
     def peaks(self, floor=0.07):
         ids = np.argmax(self.prob, axis=1)
@@ -95,29 +108,32 @@ class Reader:
         sums = np.add.reduceat(probs[:, self.order], self.starts, axis=1)
         return sums / sums.sum(axis=1, keepdims=True)
 
-    def infer(self, audio, step=9.6, context=1.2, *, volatile=False):
-        if not volatile:
-            for cached, result in self.memo.values():
-                if audio is cached:
-                    return result
-        if step <= 0 or context < 0:
-            raise ValueError("无效的分析窗口。")
+    def infer(self, audio, step=STEP, context=CONTEXT, *, volatile=False, reuse=()):
+        layout = (len(audio), step, context)
+        key = (id(audio), step, context)
+        if not volatile and key in self.memo:
+            return self.memo[key][1]
         spans = []
         posts = []
-        window = round(step * FS)
-        pad = round(context * FS)
-        for lo in range(0, len(audio), window):
-            hi = min(lo + window, len(audio))
-            a = max(0, lo - pad)
-            b = min(len(audio), hi + pad)
-            post = self.block(audio[a:b])
-            time = a / FS - PADDING + 0.0125 + FRAME * np.arange(len(post))
-            mask = (time >= lo / FS) & (time < hi / FS)
-            spans.append(time[mask])
-            posts.append(post[mask])
-        result = Post(np.concatenate(spans), np.concatenate(posts), self.tokens)
+        # Only the current review supplies these immutable waveform/posterior
+        # pairs. A change even in the padding requires a new model evaluation.
+        sources = [(x, p) for x, p in reuse if p.layout == layout and p.tokens is self.tokens]
+        for lo, hi, a, b in inference_windows(len(audio), step, context):
+            for previous, known in sources:
+                if np.array_equal(audio[a:b], previous[a:b]):
+                    i, j = np.searchsorted(known.time, [lo / FS, hi / FS])
+                    spans.append(known.time[i:j])
+                    posts.append(known.prob[i:j])
+                    break
+            else:
+                post = self.block(audio[a:b])
+                time = a / FS - PADDING + 0.0125 + FRAME * np.arange(len(post))
+                mask = (time >= lo / FS) & (time < hi / FS)
+                spans.append(time[mask])
+                posts.append(post[mask])
+        result = Post(np.concatenate(spans), np.concatenate(posts), self.tokens, layout)
         if not volatile:
             if len(self.memo) >= 4:
                 self.memo.pop(next(iter(self.memo)))
-            self.memo[id(audio)] = (audio, result)
+            self.memo[key] = (audio, result)
         return result

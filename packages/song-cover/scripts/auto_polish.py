@@ -15,8 +15,14 @@ import time
 from cover_progress import JOB_ENV, report
 from render_resources import DEADLINE_ENV
 
-VERSION = "vocal-polish-1"
+VERSION = "vocal-polish-2"
+ACOUSTIC_VERSION = "vocal-polish-1"
 SWITCH = "HOSHINO_COVER_POLISH"
+
+
+def polish_version(language):
+    # Only Mandarin uses the syllable guard. Keep other voices' existing exports.
+    return VERSION if language == "zh" else ACOUSTIC_VERSION
 
 
 def enabled():
@@ -41,7 +47,7 @@ def scheduled_export(version, dynamic, base, language):
     # An installation being upgraded may still only have its old
     # dependencies. Preserve that export, then switch keys once ready.
     if dynamic and enabled() and available(base, language):
-        return version + "-" + VERSION
+        return version + "-" + polish_version(language)
     return version
 
 
@@ -167,7 +173,7 @@ def signature(vocal, guide, language, takes, model):
     # The stem cache intentionally excludes the final backing gain.
     files = [file_key(vocal), file_key(guide)]
     refs = [[a, b, sha] for a, b, _, sha in takes]
-    data = [VERSION, language, files, refs, bool(model)]
+    data = [polish_version(language), language, files, refs, bool(model)]
     return hashlib.sha256(json.dumps(data, allow_nan=False).encode()).hexdigest()
 
 
@@ -195,7 +201,7 @@ def valid_audio(path, source):
     return initial > 1.0e-10 and 0.5 * initial < final < 2.0 * initial
 
 
-def lookup(path, receipt, key, vocal):
+def lookup(path, receipt, key, vocal, version=VERSION):
     from cover import file_key
 
     try:
@@ -204,7 +210,7 @@ def lookup(path, receipt, key, vocal):
         data = json.loads(receipt.read_bytes())
         if (
             isinstance(data, dict)
-            and data.get("version") == VERSION
+            and data.get("version") == version
             and data.get("key") == key
             and data.get("state") in ("applied", "preserved")
             and valid_audio(path, vocal)
@@ -220,10 +226,12 @@ def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model)
     """All publications occur under the worker's existing job lock."""
     from cover import file_key
 
+    version = polish_version(language)
+
     def fallback(reason):
         # The caller uses a separate export id; a transient failure cannot
         # convert the unprocessed master into a permanent successful cache hit.
-        return vocal, dict(state="fallback", version=VERSION, reason=reason, cache_hit=False)
+        return vocal, dict(state="fallback", version=version, reason=reason, cache_hit=False)
 
     try:
         guide = vocal.parent / "reference.wav"
@@ -236,9 +244,9 @@ def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model)
             return fallback("missing_model")
         takes = verified_takes(base, work, voice_id, language, start, seconds)
         key = signature(vocal, guide, language, takes, model)
-        dest = vocal.parent / (VERSION + ".wav")
+        dest = vocal.parent / (version + ".wav")
         receipt = dest.with_suffix(".json")
-        saved = lookup(dest, receipt, key, vocal)
+        saved = lookup(dest, receipt, key, vocal, version)
         if saved:
             return dest, saved
         clear_alignment_models()
@@ -267,7 +275,7 @@ def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model)
                 or not valid_audio(audio, vocal)
             ):
                 return fallback("invalid_output")
-            data.update(key=key, version=VERSION, sha256=file_key(audio), cache_hit=False)
+            data.update(key=key, version=version, sha256=file_key(audio), cache_hit=False)
             info = Path(tmp) / "lead.json"
             info.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
             audio.replace(dest)

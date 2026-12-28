@@ -9,7 +9,7 @@ from .analysis import analyze, metrics
 from .media import FS, amp, db, rms
 from .performance import improve
 from .repair import repair
-from .syllables import Reader
+from .syllables import Reader, inference_windows
 from .texture import finish
 from .wordtiming import matching
 
@@ -33,32 +33,43 @@ def risks(anchors, checked):
     return bad
 
 
-def restore_words(previous, current, times, edits):
-    """Blend in the previous waveform at phrase boundaries around a risky change."""
+def restore_words(previous, current, times, edits, *, contexts=()):
+    """Copy the prior vocal exactly inside a repair, with fades at its edges."""
+    regions = [(t - 0.19, t + 0.34) for t in times]
+    # Keep the 38 ms fades outside the acoustic input, including its padding.
+    regions.extend((a / FS - 0.05, b / FS + 0.05) for a, b in contexts)
     spans = []
-    for t in sorted(times):
-        lo, hi = t - 0.19, t + 0.34
-        for entry in edits:
-            left, right = entry["start"], entry.get("stop", entry.get("end"))
-            if left <= hi and right >= lo:
-                lo, hi = min(lo, left - 0.04), max(hi, right + 0.04)
+    for lo, hi in regions:
+        # An onset and a pitch glide can overlap. Expand to include the
+        # complete edits regardless of the order they were detected in.
+        while True:
+            old = lo, hi
+            for entry in edits:
+                left, right = entry["start"], entry.get("stop", entry.get("end"))
+                if left <= hi and right >= lo:
+                    lo, hi = min(lo, left - 0.04), max(hi, right + 0.04)
+            if (lo, hi) == old:
+                break
         i, j = max(0, round(lo * FS)), min(len(previous), round(hi * FS))
-        if spans and i <= spans[-1][1] + round(0.055 * FS):
-            spans[-1] = (spans[-1][0], max(j, spans[-1][1]))
-        elif i < j:
+        if i < j:
             spans.append((i, j))
+    merged = []
+    for i, j in sorted(spans):
+        if merged and i <= merged[-1][1] + round(0.055 * FS):
+            merged[-1] = (merged[-1][0], max(j, merged[-1][1]))
+        else:
+            merged.append((i, j))
     out = current.copy()
-    for i, j in spans:
-        weight = np.ones(j - i)
-        n = min(len(weight) // 3, round(0.038 * FS))
+    for i, j in merged:
+        out[i:j] = previous[i:j]
+        n = min((j - i) // 3, round(0.038 * FS))
         if n > 1:
             edge = np.sin(np.linspace(0.0, np.pi / 2.0, n)) ** 2
             if i:
-                weight[:n] = edge
+                out[i : i + n] = current[i : i + n] * (1 - edge) + previous[i : i + n] * edge
             if j < len(out):
-                weight[-n:] = edge[::-1]
-        out[i:j] += weight * (previous[i:j] - out[i:j])
-    return out, spans
+                out[j - n : j] = current[j - n : j] * (1 - edge[::-1]) + previous[j - n : j] * edge[::-1]
+    return out, merged
 
 
 def checked_texture(before, candidate, guide, reader, edits):
@@ -67,23 +78,45 @@ def checked_texture(before, candidate, guide, reader, edits):
     if reader is None or guide is None:
         return candidate, details
     ref = reader.infer(guide)
-    expected = matching(reader.infer(before), ref)
+    original = reader.infer(before)
+    expected = matching(original, ref)
     details["anchors"] = len(expected)
     if not expected:
         return candidate, details
 
-    def problems(y):
-        return risks(expected, matching(reader.infer(y, volatile=True), ref))
-
-    bad = problems(candidate)
+    checked = reader.infer(candidate, volatile=True)
+    bad = risks(expected, matching(checked, ref))
+    details.update(initial_risks=len(bad), context_windows=0, checks=1)
     if bad:
-        candidate, spans = restore_words(before, candidate, bad, edits)
-        details["protected"] = len(bad)
-        details["restored_ms"] = round(sum(b - a for a, b in spans) / FS * 1000)
-        if problems(candidate):
-            # An uncertain second check must never trigger more and more retuning.
-            candidate = before
-            details["rejected"] = True
+        repaired, spans = restore_words(before, candidate, bad, edits)
+        retry = reader.infer(repaired, volatile=True, reuse=((candidate, checked), (before, original)))
+        remaining = risks(expected, matching(retry, ref))
+        details.update(checks=2, retry_risks=len(remaining))
+        protected = set(bad).union(remaining)
+        if remaining:
+            # A local edit can change a different word in the same CTC input.
+            # Restore newly affected words locally. For a word already restored,
+            # protect the model's entire original input once, including context.
+            persistent = [t for t in remaining if any(i <= t * FS < j for i, j in spans)]
+            contexts = [
+                (a, b)
+                for lo, hi, a, b in inference_windows(len(before))
+                if any(lo <= t * FS < hi for t in persistent)
+            ]
+            details["context_windows"] = len(contexts)
+            final, spans = restore_words(before, candidate, protected, edits, contexts=contexts)
+            if not np.array_equal(final, before) and not np.array_equal(final, repaired):
+                last = reader.infer(final, volatile=True, reuse=((repaired, retry), (before, original)))
+                remaining = risks(expected, matching(last, ref))
+                details["checks"] = 3
+            details["final_risks"] = len(remaining)
+            repaired = before if remaining else final
+        details.update(
+            protected=len(protected),
+            restored_ms=round(sum(b - a for a, b in spans) / FS * 1000),
+            rejected=bool(remaining) or np.array_equal(repaired, before),
+        )
+        candidate = repaired
     details["kept"] = len(expected)
     return candidate, details
 
