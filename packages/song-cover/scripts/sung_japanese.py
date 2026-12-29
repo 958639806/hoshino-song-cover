@@ -15,7 +15,7 @@ import soundfile as sf
 from cover import file_key
 from cover_voices import DEFAULT_VOICE
 from fish_lines import get_take, separate_phrase, MANDARIN_LOW_REGISTER_DIRECTION
-from phrase_cover import render_phrase, speech_pitch_floor, transpose_pitch, validate_transposition
+from phrase_cover import TruncatedSpeech, render_phrase, speech_pitch_floor, transpose_pitch, validate_transposition
 
 
 RATE = 44100
@@ -247,6 +247,285 @@ def _held_tail_map(speech, sr, floor, x, anchors, guide, reliable, residual):
     return points
 
 
+def _pitch_cycle_extension(signal, rate, start, stop, minimum):
+    """Expand a changing vowel by distributing intact cycles, never the consonants."""
+    if not (8000 <= rate <= 96000 and .008 <= minimum <= .15 and 0. <= start < stop <= len(signal)/rate):
+        return None
+    a, b = round(start*rate), round(stop*rate)
+    if (b-a)/rate < .047 or minimum > 1.85*(b-a)/rate:
+        return None
+    body = signal[a:b]
+    if (not np.isfinite(body).all() or np.std(body) < .004
+            or len(signal)/rate > 60 or signal.ndim != 1):
+        return None
+    # Measure periods on the original signal so the ends of the vowel are in context.
+    pulse = pm.praat.call(pm.Sound(signal,rate), "To PointProcess (periodic, cc)", 100., 700.)
+    begin = int(pm.praat.call(pulse, "Get high index", start))
+    end = int(pm.praat.call(pulse, "Get low index", stop))
+    if not 1 <= begin <= end or end-begin > 320:
+        return None
+    pts = [pm.praat.call(pulse,"Get time from index", j) for j in range(begin,end+1)]
+    ticks = np.rint(np.asarray(pts)*rate).astype(int)
+    ticks = ticks[(ticks >= a)&(ticks < b)]
+    if len(ticks) < 8:
+        return None
+    diff = np.diff(ticks)
+    if (diff.min() < rate/700 or diff.max() > rate/100 or
+            np.max(np.abs(np.diff(diff))/np.minimum(diff[1:],diff[:-1])) > .16):
+        return None
+    matches = []
+    bound = max(.004, np.std(body)*.35)
+    for lo, hi in zip(ticks[1:-2],ticks[2:-1]):
+        samples=hi-lo
+        width = (samples//2)*2
+        first = lo - width//2
+        second = hi - width//2
+        if first < a or second+width > b:
+            continue
+        left, right = signal[first:first+width],signal[second:second+width]
+        strength = left@left+right@right
+        if strength < 2*width*bound**2 or 2*(left@right) < .93*strength:
+            continue
+        blend = .5-.5*np.cos(np.linspace(0.,np.pi,width))
+        cycle = np.r_[right*(1.-blend)+left*blend, signal[first+width:second]]
+        matches.append((second,cycle))
+    if len(matches) < 6 or len(matches) < .70*(len(ticks)-3):
+        return None
+    desired = math.ceil(minimum*rate)
+    available = sum(len(seg) for _,seg in matches)
+    if desired > 2*available:
+        return None
+    out, pos, extra, cumulative = [], 0, 0, 0
+    for at, cycle in matches:
+        cumulative += len(cycle)
+        count = min(2,max(0,round((desired*cumulative/available - extra)/len(cycle))))
+        if count:
+            out.extend((signal[pos:at], np.tile(cycle,count)))
+            pos = at
+            extra += count*len(cycle)
+    if extra < .90*desired or extra > 1.25*desired:
+        return None
+    expanded = np.concatenate([*out,signal[pos:]])
+    if len(expanded) != len(signal)+extra or not np.isfinite(expanded).all():
+        return None
+    return expanded, extra/rate
+
+
+def _vowel_extension(signal, rate, start, stop, minimum):
+    """Extend only a coherent part of this vowel, joining correlated cycles."""
+    if not .008 <= minimum <= .150 or not 0 <= start < stop <= len(signal)/rate:
+        return None
+    first, last = round(start*rate), round(stop*rate)
+    width = round(.014*rate)
+    lower = max(round(.013*rate), math.ceil(minimum*rate/3))
+    upper = min(round(.090*rate), last-first-width)
+    if not 0 <= first < last <= len(signal) or lower > upper:
+        return None
+    best = None
+    body = signal[first:last]
+    if not np.isfinite(body).all():
+        return None
+    energy = np.r_[0., np.cumsum(body**2)]
+    bound = max(.004, .5*np.sqrt(energy[-1]/len(body)))
+    for a in range(0, len(body)-width-lower+1, max(1,round(.004*rate))):
+        x = body[a:a+width]
+        norm = np.sqrt(x @ x)
+        if norm < bound*math.sqrt(width):
+            continue
+        lo, hi = a+lower, min(len(body)-width, a+upper)
+        strength = np.sqrt(np.maximum(0., energy[lo+width:hi+width+1]-energy[lo:hi+1]))
+        # Normalized waveform agreement penalizes both phase and volume jumps.
+        similarity = 2*np.correlate(body[lo:hi+width], x, 'valid')/(norm**2+strength**2)
+        i = int(np.argmax(similarity))
+        b = lo+i
+        copies = max(1, math.ceil(minimum*rate/(b-a)))
+        if similarity[i] < .90 or copies > 3:
+            continue
+        score = similarity[i] - .012*copies
+        if best is None or score > best[0]:
+            best = (score, first+a, first+b, copies)
+    if best is None:
+        return None
+    _, a, b, copies = best
+    blend = .5 - .5*np.cos(np.linspace(0., np.pi, width))
+    seam = signal[b:b+width]*(1-blend) + signal[a:a+width]*blend
+    one = np.r_[seam, signal[a+width:b]]
+    delta = copies*len(one)/rate
+    return np.concatenate([signal[:b], np.tile(one, copies), signal[b:]]), delta
+
+
+def _terminal_maps(speech, sr, floor, x, target, weights, pitch, mandarin, *, clipped, nasal=False):
+    """Offer only holds grounded in a single voiced stretch of the same take."""
+    if (len(x) < 3 or not np.isfinite(x).all() or not np.isfinite(target).all()
+            or not np.isfinite(weights).all() or np.any(np.diff(x) <= 0) or np.any(np.diff(target) <= 0)):
+        return
+    span = x[-1] - x[-2]
+    hold = target[-1] - target[-2]
+    if not .085 <= span <= .55 or not .35 <= hold <= min(3.5, 9*span):
+        return
+    ticks, hz = pitch
+    voiced = np.isfinite(hz) & (hz > 0) & (ticks >= target[-2]) & (ticks <= target[-1])
+    clock = ticks[voiced]
+    # A rest, a breath or an extrapolated contour is not a vowel.
+    if (len(clock) < 8 or np.any(np.diff(clock) <= 0)
+            or clock[0]-target[-2] > .165 or target[-1]-clock[-1] > .100
+            or np.diff(clock).max() > .085):
+        return
+    track = pm.Sound(speech, sr).to_pitch_ac(time_step=.005, pitch_floor=floor, pitch_ceiling=750)
+    offsets = track.xs() - x[-2]
+    select = (offsets >= 0.) & (offsets < span)
+    offsets = offsets[select]
+    freq = track.selected_array["frequency"][select]
+    mask = (freq > 0.) & (track.selected_array["strength"][select] > .50)
+    if np.count_nonzero(mask) < 16:
+        return
+    first, last = np.flatnonzero(mask)[[0, -1]]
+    if not mask[first:last+1].all():
+        return
+    low, high = offsets[first], offsets[last]
+    length = high - low
+    support = min(span, high+.0025) - max(0., low-.0025)
+    if low > .15 or span-high > .06 or support < .078 or support*np.min(freq[mask]) < 7:
+        return
+    if hold <= 5*span+.070:
+        if clipped and not nasal:
+            fitted = fit(x, target, weights)
+            slopes = np.diff(fitted) / np.diff(x)
+            if slopes.min() >= .22-1e-6 and slopes.max() <= 5.00001:
+                yield np.column_stack((x, fitted)), None
+        return
+    # Fit the prefix independently of the cap on the final interval.
+    prefix = fit(x[:-1], target[:-1], weights[:-1])
+    slopes = np.diff(prefix)/np.diff(x[:-1])
+    if not np.isfinite(slopes).all() or slopes.min() < .22-1e-6 or slopes.max() > 5.00001:
+        return
+
+    def controls(attack, release, delta=0.):
+        anchors = list(zip(x[:-1], prefix))
+        if attack:
+            anchors.append((x[-2]+attack, target[-2]+attack))
+        if release:
+            anchors.append((x[-1]+delta-release, target[-1]-release))
+        anchors.append((x[-1]+delta, target[-1]))
+        result = np.asarray(anchors)
+        steps = np.diff(result, axis=0)
+        if not np.isfinite(steps).all() or not np.all(steps > 0) or np.max(steps[:, 1]/steps[:, 0]) > 9.:
+            return None
+        return result
+
+    attack = low-.0025 if low >= .0105 else 0.
+    release = span-high-.0025 if span-high >= .0105 else 0.
+    if nasal:
+        # Mandarin CTC uses one marker for a whole syllable. Keep the
+        # measured voiced coda and release at their original speed.
+        if length < .13:
+            return
+        release = span-high + max(.050, .34*length)
+    if mandarin:
+        # Syllable markers may precede a glide. Leave room for the transition.
+        budget = (9*span-hold)/8 - .001 - attack - release
+        if budget >= .008:
+            attack += min(.048, budget)
+    core = span - attack - release
+    if core >= .078 and np.min(freq[mask])*core >= 7:
+        plain = controls(attack, release)
+        if plain is not None:
+            yield plain, None
+
+    # Last resort. Preserve more of the transition by extending correlated
+    # cycles within this same vowel. Never stretch a coda, stop or rest.
+    attack = low + min(.060 if mandarin else .022, length*(.26 if mandarin else .19))
+    release = span-high + min(.015, length*.10)
+    if nasal:
+        release = span-high + max(.050, .34*length)
+        attack = low + min(.026, length*.16)
+    needed = (hold-attack-release)/8.7 - (span-attack-release)
+    if needed < .008 or length < .078:
+        return
+    region = _vowel_extension(speech, sr, x[-2]+attack, x[-1]-release, needed)
+    if region is None and clipped and mandarin and not nasal:
+        # With a rapid F0 change there may be no two matching long windows.
+        # Only retry an otherwise truncated render. Use adjacent periods
+        # inside this already-verified voiced region, with the same checks.
+        region = _pitch_cycle_extension(speech, sr, x[-2]+attack, x[-1]-release, needed)
+    if region is not None:
+        extended, delta = region
+        rebuilt = controls(attack, release, delta)
+        if rebuilt is not None:
+            yield rebuilt, extended
+
+
+def _held_pitch_matches(wave, rate, left, onset, pitch):
+    """Reject cutoffs, long gaps and octave shifts in a rebuilt vowel."""
+    start = onset + .175
+    stop = left + len(wave)/rate - .090
+    if stop-start < .075:
+        return False
+    signal = wave[round((start-left)*rate):round((stop-left)*rate)]
+    if not signal.size or np.sqrt(np.mean(signal**2)) < .0015:
+        return False
+    track = pm.Sound(signal, rate).to_pitch_ac(time_step=.010, pitch_floor=65, pitch_ceiling=950)
+    f0 = track.selected_array["frequency"]
+    voiced = f0 > 0
+    if len(f0) < 3 or voiced.mean() < .80:
+        return False
+    ticks = start + track.xs()[voiced]
+    if np.max(np.diff(np.r_[start, ticks, stop])) > .095:
+        return False
+    expected = np.interp(ticks, *pitch)
+    if not np.all(np.isfinite(expected) & (expected > 0)):
+        return False
+    cents = 1200*np.abs(np.log2(f0[voiced]/expected))
+    return np.median(cents) < 100 and np.quantile(cents, .9) < 220
+
+
+def _check_terminal(attempt, rec, phones, guide, guide_per, left, prior, reliable, residual):
+    """New coverage must be observed on the same clock, including the end."""
+    if attempt is None:
+        return None
+    candidate, rate, good, corrected = attempt
+    score, wave, metrics = candidate
+    if (not np.isfinite(score) or not np.isfinite(corrected[good]).all()
+            or not acceptable(metrics, guide_per) or not good[-1] or good.sum() < 2*len(phones)/3
+            or abs(corrected[-1]) > .100 or np.max(np.abs(corrected[good])) > .120
+            or metrics["sung_phone_edits"] > len(phones)//6):
+        return None
+    if "blind_edits" in metrics:
+        if metrics["blind_edits"] or metrics["blind_exact"] != len(phones):
+            return None
+        verifier = "blind_syllables"
+    else:
+        # Japanese has no Mandarin blind ASR. Require the direct decode and
+        # an independent pass at a slightly different speed to agree on the end.
+        probe_rate = round(rate*.96)
+        post = rec.posterior(wave, probe_rate)
+        decoded = rec.decoded(post)
+        if (not len(decoded) or decoded[-1] != phones[-1]
+                or phone_errors(phones, decoded)["edits"] > len(phones)//6):
+            return None
+        marks = rec.align(post, phones)
+        pos = left + marks[:, 0]*(probe_rate/rate)
+        if (not np.isfinite(marks[good]).all() or not (marks[good, 1] > .24).all()
+                or abs(pos[-1]-guide[-1, 0]) > .100
+                or np.max(np.abs(pos[good]-guide[good, 0]+corrected[good])) > .060):
+            return None
+        verifier = "two_speed_phones"
+    if prior is not None:
+        before = prior[2]
+        if (not good[reliable].all() or wave.shape != prior[1].shape or score >= prior[0]
+                or metrics["p90_ms"] > before["p90_ms"] or metrics["sung_phone_edits"] > before["sung_phone_edits"]
+                or (reliable[-1] and abs(corrected[-1]) + .040 > abs(residual[-1]))):
+            return None
+        metrics.update(prior_mean_error_ms=before["mean_error_ms"], prior_p90_ms=before["p90_ms"])
+        if reliable[-1]:
+            metrics["prior_end_error_ms"] = round(1000*abs(residual[-1]))
+        if before.get("speech_pitch_fallback"):
+            metrics["speech_pitch_fallback"] = True
+    metrics.update(terminal_retry="buffer" if prior is None else "periodic",
+                   terminal_verifier=verifier, end_error_ms=round(1000*abs(corrected[-1])))
+    return candidate
+
+
 def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, stable_noise=False,
               intonation_mix=0.):
     speech, sr = sf.read(take)
@@ -275,6 +554,7 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
     y = fit(x, np.r_[left, guide[timing, 0], right], weights)
     floor = speech_pitch_floor(speech[round(a*sr):round(b*sr)], sr)
     timing_retries = []
+    endings = []
 
     def trial(limit, y=y):
         best = None
@@ -284,14 +564,26 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
             from parselmouth.praat import run
             run("random_initializeWithSeedUnsafelyButPredictably (1)")
 
-        def measure(y, *, tail=None):
+        def measure(y, *, tail=None, ending=None):
             anchors = np.column_stack((x, y)) if tail is None else tail[0]
             if stable_noise:
                 # Praat randomizes unvoiced overlap-add pulses. Use reproducible
                 # pulses when comparing candidates on the recovered high contour.
                 from parselmouth.praat import run
                 run("random_initializeWithSeedUnsafelyButPredictably (1)")
-            wave, rate = render_phrase(take, anchors, pitch, intonation_mix=intonation_mix, speech_floor=limit)
+            if ending is None:
+                wave, rate = render_phrase(take, anchors, pitch, intonation_mix=intonation_mix, speech_floor=limit)
+            else:
+                from parselmouth.praat import run
+                run("random_initializeWithSeedUnsafelyButPredictably (1)")
+                controls, extended = ending
+                prepared = (extended, sr) if extended is not None else None
+                wave, rate = render_phrase(take, controls, pitch, intonation_mix=intonation_mix,
+                                           speech_floor=limit, reserve_stretch=True, prepared=prepared)
+                if (rate != sr or wave.shape != (round((right-left)*sr),)
+                        or not np.isfinite(wave).all()
+                        or not _held_pitch_matches(wave, rate, left, guide[-1, 0], pitch)):
+                    return None
             if tail is not None:
                 original = tail[1]
                 if wave.shape != original.shape or not np.isfinite(wave).all():
@@ -307,7 +599,10 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
                 wave[start:stop] = (1.-gain)*original[start:stop] + gain*wave[start:stop]
             post = rec.posterior(wave, rate)
             observed = rec.align(post, phones, left)
-            decoded = phone_errors(phones, rec.decoded(post))
+            heard = rec.decoded(post)
+            if ending is not None and (not len(heard) or heard[-1] != phones[-1]):
+                return None
+            decoded = phone_errors(phones, heard)
             good = keep & (observed[:, 1] > .24)
             if not good.any():
                 return None
@@ -331,8 +626,48 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
                 metrics["score"] = round(score, 5)
             return (score, wave, metrics), rate, good, guide[:, 0]-observed[:, 0]
 
+        def retime(prior=None, reliable=None, residual=None):
+            if (not keep[-1] or not np.isfinite(guide[-1, :2]).all() or not np.isfinite(spoken[-1]).all()
+                    or min(spoken[-1, 1], guide[-1, 1]) <= .24 or spoken_errors["edits"]
+                    or keep.sum() < 2*len(phones)/3 or pitch is None):
+                return None
+            mandarin = hasattr(rec, "verify_singing")
+            final = str(phones[-1])
+            nasal = mandarin and final.endswith(("n", "ng")) and any(v in final for v in "aeiouv")
+            # A nasal needs an existing reliable onset and full syllable
+            # evidence. Never infer a vowel from an isolated /n/ or /ng/.
+            if nasal and (prior is None or not reliable[-1] or prior[2].get("blind_edits") != 0):
+                return None
+            if hasattr(phones[-1], "lexeme") or not (nasal or final.endswith(tuple("aeiouv"))):
+                return None
+            if not mandarin and phones[-1] not in ("a", "i", "u", "e", "o"):
+                return None
+            try:
+                target = np.r_[left, guide[timing, 0], right]
+                for ending in _terminal_maps(speech, sr, limit, x, target, weights, pitch, mandarin,
+                                             clipped=prior is None, nasal=nasal):
+                    attempt = measure(y, ending=ending)
+                    better = _check_terminal(attempt, rec, phones, guide, guide_per, left, prior,
+                                             reliable, residual)
+                    if better is not None and (not nasal or better[2]["sung_phone_edits"] == 0):
+                        if nasal:
+                            better[2]["coda_preserved"] = True
+                        better[2]["vowel_extended"] = ending[1] is not None
+                        return better
+                return None
+            except (ValueError, pm.PraatError):
+                return None
+
         for _ in range(2):
-            measured = measure(y)
+            try:
+                measured = measure(y)
+            except TruncatedSpeech:
+                # No previous waveform can be recovered by padding its missing
+                # samples. Render anew and require fresh acoustic confirmation.
+                rebuilt = retime()
+                if rebuilt is not None:
+                    return rebuilt
+                raise
             if measured is None:
                 break
             candidate, rate, good, residual = measured
@@ -369,12 +704,26 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
             checked = verify_high_sung(rec, wave, rate, phones, left, guide, keep, q, metrics, guide_per)
             if checked is not None:
                 return checked["score"], wave, checked
+        if (keep[-1] and right - guide[-1, 0] > 5*(x[-1]-x[-2])+.070 and
+                (not best_good[-1] or best_residual[-1] < -.120)):
+            endings.append((best, retime, best_good, best_residual))
         return best
 
     result = _verified_pitch_trial(trial, floor, guide_per)
-    if not timing_retries or acceptable(result[2], guide_per):
-        return result
+    if timing_retries and not acceptable(result[2], guide_per):
+        short = _retry_short(result, timing_retries, phones, x, weights, timing,
+                             speech, sr, guide, guide_per, floor)
+        if short is not result:
+            return short
+    for prior, retime, reliable, residual in endings:
+        if prior is result:
+            revised = retime(prior, reliable, residual)
+            if revised is not None:
+                return revised
+    return result
 
+
+def _retry_short(result, timing_retries, phones, x, weights, timing, speech, sr, guide, guide_per, floor):
     # Both normal pitch trials failed. Move the inner anchors of the best
     # fully heard short line, never the phrase boundaries or the scoring clock.
     _, measure, prior, anchors, reliable, residual, original = min(timing_retries, key=lambda item: item[0])
@@ -1445,12 +1794,39 @@ class _NextGuide:
         return rec.posterior(audio, rate)
 
 
+def _validate_lyric_scripts(lines, language, readings):
+    """Do not silently drop unsupported letters before alignment or voice sampling."""
+    import unicodedata
+
+    for begin, _, words in lines:
+        text = words
+        if language == "ja":
+            # Match line_readings' target, including an explicit kana reading.
+            preferred = (readings or {}).get(words)
+            if preferred:
+                text = preferred if isinstance(preferred, str) else preferred[0]
+        for index, char in enumerate(unicodedata.normalize("NFC", text), 1):
+            if (char.isascii() or "\u3400" <= char <= "\u9fff" or "Ａ" <= char <= "Ｚ"
+                    or "ａ" <= char <= "ｚ" or "０" <= char <= "９"):
+                continue
+            if language == "ja" and ("\u3040" <= char <= "\u30ff" or "\uff66" <= char <= "\uff9f"
+                                     or char in "々〆〇〻"):
+                continue
+            if char.isalpha() or char.isdecimal():
+                reading = "假名" if language == "ja" else "汉字"
+                raise ValueError(
+                    f"{begin:.2f} 秒的歌词第 {index} 个字符暂不支持对齐，"
+                    f"请在 LRC 中用{reading}标注这一处的实际读音。"
+                )
+
+
 def sing(base, vocals, origin, lines, start, seconds, destination, readings=None, language="ja",
          progress=None, *, voice_id=DEFAULT_VOICE, score_cues=None, resume_source=None,
          transpose_semitones=0, plan_key=None, prepare_dynamics=False):
     validate_transposition(transpose_semitones)
     if plan_key is not None and (transpose_semitones or not callable(plan_key)):
         raise ValueError("请使用自动选调函数或指定固定移调量，不能同时使用两种方式。")
+    _validate_lyric_scripts(lines, language, readings)
     if progress:
         progress("tuning", 0, len(lines))
     if prepare_dynamics:
@@ -1856,6 +2232,7 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                 if idx == 0:
                     original_take = take
                 result = None
+                truncated_only = True
                 for contour in ((pitch, upper) if upper is not None else (pitch,)):
                     try:
                         trial = tune_line(rec,take,phones,marks,left,right,contour,guide_per,
@@ -1868,8 +2245,12 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                             break
                     except ValueError as err:
                         failure = str(err)
+                        truncated_only &= isinstance(err, TruncatedSpeech)
                 if result is None:
-                    attempts.append(dict(index=idx, failure=failure))
+                    if truncated_only:
+                        attempts.append(dict(index=idx, failure="时长扩展未通过复核", truncated=True))
+                    else:
+                        attempts.append(dict(index=idx, failure=failure))
                     continue
                 score, wave, metrics = result
                 attempts.append(dict(index=idx, **metrics))
@@ -1934,6 +2315,9 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                         guide_timing = dict(guide_timing="confirmed_release", guide_stop=right)
                         selected = (score, wave, metrics, idx, text, take)
             if selected is None:
+                if attempts and all(t.get("truncated") for t in attempts):
+                    raise ValueError(f"{begin:.2f} 秒附近的念词拉长后音频不完整，"
+                                     "没能安全保留完整尾音，已停止合成。")
                 if language == "zh":
                     verified = [t for t in attempts if t.get("blind_edits") == 0
                                 and t.get("speech_phone_edits") == 0

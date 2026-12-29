@@ -116,9 +116,14 @@ def test_precise_checkpoint_migration_and_invalidations(tmp_path, language, monk
     base = tmp_path.resolve()
     runtime = resume.runtime_id(base, language)
     earlier = resume._previous_runtimes(runtime)
-    assert len(earlier) == 1
-    assert earlier[0][0]["line_resume"] == "cf6f2adb3a54b4c3a625bc31b0a638a87ef4b6549f72a290af6735895cf14ef8"
-    assert earlier[0][0]["sung_japanese"] == "28d1a91660e9ee97ddab30a53ce58c1b369e5e902c6406ad53432b67481ef10a"
+    assert len(earlier) == 2
+    assert earlier[0][0]["line_resume"] == "e6b5da48353ea011df7e017f9e81afa21737492ddc304d9c3d488129d7c20858"
+    assert earlier[0][0]["sung_japanese"] == "b6afa61aa129cec85367a57c829463c08469f9785d7054df919ec7bd47d425f8"
+    assert all(r[0]["phrase_cover"] == "461faee3ef1148c5e285a746836ed8433aff0e05a07e13168cd64b685488b4d4" for r in earlier)
+    assert not resume._previous_runtimes([{**runtime[0], "phrase_cover": "0"*64}, *runtime[1:]])
+    assert not resume._previous_runtimes([{**runtime[0], "line_resume": "0"*64}, *runtime[1:]])
+    assert earlier[1][0]["line_resume"] == "cf6f2adb3a54b4c3a625bc31b0a638a87ef4b6549f72a290af6735895cf14ef8"
+    assert earlier[1][0]["sung_japanese"] == "28d1a91660e9ee97ddab30a53ce58c1b369e5e902c6406ad53432b67481ef10a"
     changed = [{**runtime[0], "sung_japanese": "0"*64}, *runtime[1:]]
     assert not resume._previous_runtimes(changed)
     path = guide(base)
@@ -138,7 +143,11 @@ def test_precise_checkpoint_migration_and_invalidations(tmp_path, language, monk
         with patch.object(resume, "runtime_id", return_value=recipe):
             job().write(index, 8, np.ones(128), entry, trace)
     new = job()
-    assert new.read(0)[2] == entry and new.recipe not in new.previous_recipes
+    assert new.read(0)[2] == new.read(1)[2] == entry and new.recipe not in new.previous_recipes
+    mixed_renderer = [{**earlier[0][0], "phrase_cover": runtime[0]["phrase_cover"]}, *runtime[1:]]
+    with patch.object(resume, "runtime_id", return_value=mixed_renderer):
+        job().write(2, 8, np.ones(128), entry, trace)
+    assert new.read(2) is None
     # A mixed, unverified pair can never act as a migration source.
     mixed = [{**earlier[0][0], "line_resume": runtime[0]["line_resume"]}, *runtime[1:]]
     with patch.object(resume, "runtime_id", return_value=mixed):

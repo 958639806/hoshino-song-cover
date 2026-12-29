@@ -44,9 +44,20 @@ def speech_pitch_floor(signal, rate):
     return 125
 
 
-def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor=None):
-    signal, rate = sf.read(path, always_2d=True)
-    signal = signal.mean(axis=1)
+class TruncatedSpeech(ValueError):
+    """The overlap-add buffer ended at exactly three cropped input lengths."""
+
+
+def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor=None,
+                  reserve_stretch=False, prepared=None):
+    if prepared is None:
+        signal, rate = sf.read(path, always_2d=True)
+        signal = signal.mean(axis=1)
+    else:
+        # The verified in-memory extension of the same Fish take.
+        signal, rate = prepared
+        if not reserve_stretch or signal.ndim != 1 or not np.isfinite(signal).all():
+            raise ValueError("Invalid held vowel")
     source, target = np.asarray(anchors, dtype=float).T
     if not np.isfinite(anchors).all() or np.any(np.diff(source) <= 0) or np.any(np.diff(target) <= 0):
         raise ValueError(f"Invalid alignment for {path.name}")
@@ -71,7 +82,20 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor
     sound = pm.Sound(signal[start:stop], rate)
     source = source - source[0]
     source[-1] = sound.duration
-    manip = call(sound, "To Manipulation", .005, floor, 750)
+    expected = round((target[-1] - target[0]) * rate)
+    samples = stop - start
+    if reserve_stretch and not 0 < expected <= 9 * samples:
+        raise ValueError("语音的目标时长超过可安全拉伸的范围。")
+    # On short recordings Praat's overlap-add may expose at most three
+    # input lengths of samples, even when Sound.duration is longer. Reserve
+    # a separate silent workspace behind the spoken audio. It maps 1:1 and
+    # is removed after resynthesis. No missing syllable is filled with silence.
+    reserve = 0
+    work_sound = sound
+    if reserve_stretch and expected > 3 * samples:
+        reserve = (expected - 3*samples + 1)//2 + round(.035*rate)
+        work_sound = pm.Sound(np.pad(signal[start:stop], (0, reserve)), rate)
+    manip = call(work_sound, "To Manipulation", .005, floor, 750)
     duration = call(manip, "Extract duration tier")
     # Apply one duration ratio per interval. Keep sharp changes on phoneme
     # boundaries so a held vowel does not stretch the preceding consonant.
@@ -80,9 +104,12 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor
         edge = min(.0001, (right - left) / 4)
         for time in (left + edge, right - edge):
             call(duration, "Add point", time, ratio)
+    if reserve:
+        for t in (sound.duration + .0001, work_sound.duration - .0001):
+            call(duration, "Add point", t, 1.)
     call([duration, manip], "Replace duration tier")
     tier = call(manip, "Extract pitch tier")
-    call(tier, "Remove points between", 0, sound.duration)
+    call(tier, "Remove points between", 0, work_sound.duration)
     source_pitch = sound.to_pitch_ac(time_step=.005, pitch_floor=floor, pitch_ceiling=750)
     time = source_pitch.xs()
     voice = source_pitch.selected_array["frequency"]
@@ -102,8 +129,9 @@ def render_phrase(path, anchors, guide_pitch, *, intonation_mix=0., speech_floor
         call(tier, "Add point", t, hz)
     call([tier, manip], "Replace pitch tier")
     wave = call(manip, "Get resynthesis (overlap-add)").values[0].copy()
-    expected = round((target[-1] - target[0]) * rate)
-    if abs(len(wave) - expected) > rate * .008:
+    if not reserve and expected - len(wave) > rate * .008 and abs(len(wave) - 3*samples) <= 1:
+        raise TruncatedSpeech(f"Time warp failed for {path.name}")
+    if abs(len(wave) - (expected + reserve)) > rate * .008 or (reserve and len(wave) < expected):
         raise ValueError(f"Time warp failed for {path.name}")
     wave = np.pad(wave[:expected], (0, max(0, expected - len(wave))))
     edge = min(round(.006 * rate), len(wave) // 2)

@@ -170,11 +170,15 @@ class GuideCuts:
                     pending.unlink(missing_ok=True)
 
 
-# Only migrate checkpoints from the matching published module pair.
+# Only migrate checkpoints from matching published module triples.
 # All remaining runtime, voice, recording and guide inputs stay in the key.
-# The marker covers this file (with the marker zeroed) and the current singer.
-_READER_PIN = "cb46756caebe286ff5b184ea24819db938037bd177a8441f316004472663959a"
+# The marker covers this file (pin zeroed), the singer and its audio renderer.
+_READER_PIN = "a8c100a2b59a0064173d6bdb5642d2c6db92f13bcd79a1d74daac73989f0af51"
+_PREVIOUS_RENDERER = "461faee3ef1148c5e285a746836ed8433aff0e05a07e13168cd64b685488b4d4"
 _PREVIOUS_MODULES = (
+    # v1.4.2
+    ("e6b5da48353ea011df7e017f9e81afa21737492ddc304d9c3d488129d7c20858",
+     "b6afa61aa129cec85367a57c829463c08469f9785d7054df919ec7bd47d425f8"),
     # v1.4.1
     ("cf6f2adb3a54b4c3a625bc31b0a638a87ef4b6549f72a290af6735895cf14ef8",
      "28d1a91660e9ee97ddab30a53ce58c1b369e5e902c6406ad53432b67481ef10a"),
@@ -191,10 +195,12 @@ def _previous_runtimes(runtime):
         if source.count(pin) != 1 or hashlib.sha256(source).hexdigest() != code["line_resume"]:
             return ()
         # Zero only this file's pin to avoid a self-referential hash.
-        normalized = source.replace(pin, b"0"*64, 1) + b"\0" + code["sung_japanese"].encode()
+        normalized = b"\0".join((source.replace(pin, b"0"*64, 1), code["sung_japanese"].encode(),
+                                 code["phrase_cover"].encode()))
         if hashlib.sha256(normalized).hexdigest() != _READER_PIN:
             return ()
-        return tuple([{**code, "line_resume": resume, "sung_japanese": singer}, *rest]
+        return tuple([{**code, "line_resume": resume, "sung_japanese": singer,
+                       "phrase_cover": _PREVIOUS_RENDERER}, *rest]
                      for resume, singer in _PREVIOUS_MODULES)
     except (AttributeError, KeyError, OSError, TypeError):
         return ()
