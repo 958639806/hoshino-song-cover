@@ -38,8 +38,8 @@ const guidance = [
   "同一发言人补充歌名、链接、歌手、音色或范围时，先调用工具记录新给出的选项，再按回执只问缺的内容。已给过的选项不重复询问。",
   "只有紧接本人刚分享的歌曲明确要求翻唱那一首时，才可以用上一条的原始链接。讨论、引用、询问能否翻唱、询问有没有翻唱版或已撤回都不下单。",
   "换歌用 action=replace，另开新单用 action=new，取消待定点歌用 action=cancel。没有给歌名时保留已核验的音色与选段。单发歌名可以回答本人待选歌曲，但不能自行触发新任务。",
-  "通过工具目录时用 tool_describe 和 dispatch_action。歌名搜索不猜 ID。选已有候选只传 choice，不重复歌名、歌手或旧选项。默认音色省略 voice，切回默认时明确传 voice=默认。其他音色照抄到 voice，例如“用某人翻唱”指定的是音色。称呼机器人不指定音色，原唱歌手用 artist。",
-  "明确要求翻唱并给了网易云歌曲 ID 就足以提交，song 传数字字符串，songSource=id，不需要再问歌名。纯数字歌名用 songSource=title。链接原样传入，只传用户最后选中的歌。",
+  "工具目录用 tool_describe 和 dispatch_action。选候选只传 choice。默认省略 voice，切回用 voice=默认。“用某人的声音帮我翻唱”仅人名传 voice。称呼不算音色，原唱传 artist，《》内是歌名。",
+  "网易云 ID 在前、翻唱要求在后也要调用 hoshino_song_cover，song 传数字字符串，songSource=id，试听秒数传 seconds，无需歌名。数字歌名用 songSource=title。搜索不猜 ID，链接照抄，只传最后选定的歌。",
   "用户没有指定时长时省略 full、start、seconds，由工具默认试听。仅明确整首时才传 full:true。试听指定时长只传 seconds，明确从开头或某秒开始再传 start。区间起点传 start，终点减起点传 seconds。伴奏升降传 backingTrimDb，降低用负数。用户在整首与试听间犹豫时先问范围，不能替他决定。",
   "由本轮主模型决定是否点歌，不再请其他模型核验。翻唱只通过翻唱工具提交，别改服务文件、直接调用后台脚本或改用其他方式交付。",
   "若工具报告参数不符，按本轮原话补正遗漏一次。仅报告具体原因，不能猜测没有权限。要确认时只问冲突的选项，不重问已给的信息。",
@@ -426,6 +426,7 @@ export async function prepareCover(api, snapshot, fields, {signal, assertCurrent
       }
       if (outcome.artist) args.artist = outcome.artist;
       if (outcome.dropVoice) delete args.voice;
+      if (outcome.dropFull) delete args.full;
       if (outcome.fromBeginning) args.start = 0;
     }
     if (outcome.songConflict) return outcome;

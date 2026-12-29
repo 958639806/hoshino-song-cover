@@ -66,6 +66,73 @@ def clip_full_stems(full, target, origin, stop, total):
     return True
 
 
+def _range_file(stems, source):
+    # Never accept a path from the index. Scope it to the same recording and
+    # separator, without putting titles, service URLs or lyrics in the file.
+    key = digest("stem-ranges-v1", source, os.environ.get("HOSHINO_SEPARATOR_URL"),
+                 os.environ.get("HOSHINO_SEPARATOR_MODEL"))
+    return stems.parent.parent / "stem-ranges" / key / "ranges.json"
+
+
+def _read_ranges(path):
+    try:
+        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > 16384:
+            return []
+        rows = json.loads(path.read_bytes())
+        if isinstance(rows, list):
+            return [r for r in rows[:32] if isinstance(r, list) and len(r) == 4
+                    and all(type(t) in (int, float) and math.isfinite(t) for t in r[:2])
+                    and all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in r[2:])]
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        pass
+    return []
+
+
+def _stem_hashes(folder):
+    pair = [folder / name for name in ("guide.wav", "back.wav")]
+    if any(p.resolve(strict=True) != p or not p.is_file() for p in pair):
+        return None
+    return [file_key(p) for p in pair]
+
+
+def remember_preview(stems, source, origin, stop):
+    """Register a new direct split only. Never chain trims of trims."""
+    path = _range_file(stems, source)
+    try:
+        if path.parent.resolve() != path.parent or path.is_symlink():
+            return
+        pair = _stem_hashes(stems)
+        if pair is None:
+            return
+        with lock_directory(path.parent):
+            keep = [r for r in _read_ranges(path) if r[:2] != [origin, stop]]
+            atomic_report(path, [[origin, stop, *pair], *keep[:31]])
+    except (OSError, RuntimeError, ValueError):
+        # The index is only an accelerator for future, shorter previews.
+        pass
+
+
+def clip_preview_stems(target, source, origin, stop, total):
+    """Use a single complete matching pair covering the *padded* request."""
+    if not 0 <= origin < stop <= total or (origin == 0 and stop == total):
+        return False
+    for begin, end, *hashes in _read_ranges(_range_file(target, source)):
+        if not (0 <= begin <= origin and stop <= end <= total and end-begin > stop-origin):
+            continue
+        parent = target.parent / digest(source, begin, end)
+        try:
+            if (parent.resolve(strict=True) != parent or not parent.is_dir()
+                    or (parent / ".lock").is_symlink()):
+                continue
+            with lock_directory(parent):
+                if _stem_hashes(parent) == hashes and clip_full_stems(
+                        parent, target, origin-begin, stop-begin, end-begin):
+                    return True
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+            continue
+    return False
+
+
 def prepare_lines(source_key, rows, use_known_cues):
     scripts = Path(__file__).parent
     cues = json.loads((scripts / "phrase_cues.json").read_text(encoding="utf-8"))
@@ -383,7 +450,9 @@ def make_cover(args):
             elif needs_singing or not backing.is_file():
                 vocals, bed = stems / "guide.wav", stems / "back.wav"
                 with lock_directory(stems):
-                    if not (vocals.is_file() and bed.is_file()) and not clip_full_stems(full_stems, stems, origin, stop, total):
+                    if (not (vocals.is_file() and bed.is_file())
+                            and not clip_full_stems(full_stems, stems, origin, stop, total)
+                            and not clip_preview_stems(stems, source_key, origin, stop, total)):
                         with tempfile.TemporaryDirectory(dir=stems) as tmp:
                             clip = Path(tmp) / "clip.wav"
                             ffmpeg(["-ss", origin, "-i", source, "-t", stop-origin, "-ar", 44100, "-ac", 2, clip])
@@ -392,6 +461,8 @@ def make_cover(args):
                             from separation import separate
                             separate(clip, vocals, bed)
                             stem_request = True
+                            if origin > 0. or stop < total:
+                                remember_preview(stems, source_key, origin, stop)
                 if not backing.is_file():
                     report_progress("preparing_backing")
                     ffmpeg([*trim_input(bed, start-origin), "-t", seconds, "-c:a", "pcm_s24le",
@@ -418,7 +489,7 @@ def make_cover(args):
                         audit = sing(BASE, vocals, origin, selected, start, seconds, pending,
                                      readings=readings, language=language, progress=report_progress,
                                      voice_id=voice_id, score_cues=score_cues, resume_source=source_key,
-                                     plan_key=select_key)
+                                     plan_key=select_key, prepare_dynamics=True)
                         check_length(pending, seconds, .03)
                         if not valid_plan(key_plan) or audit.get("transpose_semitones", 0) != key_plan["vocalSemitones"]:
                             raise ValueError("已生成的人声与选调记录不匹配。")
@@ -459,7 +530,8 @@ def make_cover(args):
                                               selected, readings, auto, language, reserve_model, key_plan)
             if export_version != previous_export:
                 vocal, polish_report = auto_polish.polish(
-                    BASE, work, vocal, language, voice_id, start, seconds, reserve_model)
+                    BASE, work, vocal, language, voice_id, start, seconds, reserve_model,
+                    cues=selected, readings=readings)
                 measure["polish"] = polish_report
                 report_progress("mixing")
             elif use_dynamic:

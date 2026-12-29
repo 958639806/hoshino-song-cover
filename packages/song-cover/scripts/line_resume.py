@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -61,6 +62,144 @@ def runtime_id(base, language):
     return [code, versions, models, sys.version, sys.platform]
 
 
+class GuideCuts:
+    """One small, atomically replaced timing record per language and verified stem.
+
+    Only adjacent-phrase cut positions are shared. A previously sung phrase
+    and the probabilities for a repeated refrain never enter this record.
+    """
+
+    LIMIT = 256 * 1024
+
+    def __init__(self, path, recipe, guide, stamp):
+        self.path = path
+        self.recipe = recipe
+        self.guide = guide
+        self.stamp = stamp
+        self.groups = {}
+        self.dirty = False
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > self.LIMIT:
+                return
+            with path.open("rb") as f:
+                data = f.read(self.LIMIT + 1)
+            if len(data) > self.LIMIT:
+                return
+            record = json.loads(data)
+            if not isinstance(record, dict) or record.get("recipe") != recipe:
+                return
+            groups = record["groups"]
+            if isinstance(groups, dict) and record["checksum"] == self.checksum(groups):
+                self.groups = groups
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+
+    @staticmethod
+    def stamp_of(path):
+        st = path.stat()
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    @classmethod
+    def for_stem(cls, base, guide, source, origin, lines, sequences, language):
+        if (language not in ("zh", "ja") or not isinstance(source, str) or not HEX.fullmatch(source)
+                or len(lines) < 2 or len(lines) != len(sequences)):
+            return None
+        try:
+            guide = Path(guide)
+            folder = guide.parent
+            if (guide.name != "guide.wav" or not HEX.fullmatch(folder.name)
+                    or folder.parent != Path(base) / "cache/stems" or guide.resolve(strict=True) != guide
+                    or not guide.is_file()):
+                return None
+            stamp = cls.stamp_of(guide)
+            # Alternate acoustic representations of a foreign word can share
+            # its string spelling. They must not share an alignment by accident.
+            units = [[(str(s), getattr(s, "alternatives", ())) for s in seq] for seq in sequences]
+            inputs = [source, file_key(guide), origin, lines, units, language, runtime_id(base, language)]
+            if cls.stamp_of(guide) != stamp:
+                return None
+            recipe = hashlib.sha256(encoded(inputs)).hexdigest()
+            return cls(folder / f"guide-cuts-v1-{language}.json", recipe, guide, stamp)
+        except (AttributeError, ImportError, OSError, RuntimeError, ValueError, TypeError):
+            return None
+
+    def checksum(self, groups):
+        return hashlib.sha256(encoded([self.recipe, groups])).hexdigest()
+
+    def cuts(self, start, lines):
+        points = self.groups.get(str(start))
+        if not isinstance(points, list) or len(points) != len(lines) - 1:
+            return None
+        previous = None
+        for t, left, right in zip(points, lines, lines[1:]):
+            # Keep cuts on the proper side of both adjacent phrases.
+            if (type(t) not in (int, float) or not left[0] < t < right[1]
+                    or (previous is not None and t <= previous)):
+                return None
+            previous = t
+        return points.copy()
+
+    def remember(self, start, cuts):
+        # repeated_phrase_context may refine its private working list.
+        self.groups[str(start)] = list(cuts)
+        self.dirty = True
+
+    def publish(self):
+        if not self.dirty:
+            return
+        pending = None
+        try:
+            payload = encoded(dict(recipe=self.recipe, groups=self.groups, checksum=self.checksum(self.groups)))
+            if (len(payload) > self.LIMIT or self.path.is_symlink()
+                    or shutil.disk_usage(self.path.parent).free < DISK_RESERVE + self.LIMIT):
+                return
+            with lock_directory(self.path.parent):
+                if self.stamp_of(self.guide) != self.stamp or self.path.is_symlink():
+                    return
+                with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".cuts-", delete=False) as tmp:
+                    pending = Path(tmp.name)
+                    tmp.write(payload)
+                os.replace(pending, self.path)
+                pending = None
+        except (OSError, RuntimeError, ValueError, TypeError, RecursionError):
+            # Neither a cache miss nor a busy sibling job may fail a cover.
+            pass
+        finally:
+            if pending is not None:
+                with contextlib.suppress(OSError):
+                    pending.unlink(missing_ok=True)
+
+
+# Only migrate checkpoints from the matching published module pair.
+# All remaining runtime, voice, recording and guide inputs stay in the key.
+# The marker covers this file (with the marker zeroed) and the current singer.
+_READER_PIN = "cb46756caebe286ff5b184ea24819db938037bd177a8441f316004472663959a"
+_PREVIOUS_MODULES = (
+    # v1.4.1
+    ("cf6f2adb3a54b4c3a625bc31b0a638a87ef4b6549f72a290af6735895cf14ef8",
+     "28d1a91660e9ee97ddab30a53ce58c1b369e5e902c6406ad53432b67481ef10a"),
+)
+
+
+def _previous_runtimes(runtime):
+    if not isinstance(runtime, list) or len(runtime) != 5:
+        return ()
+    try:
+        code, *rest = runtime
+        source = Path(__file__).read_bytes()
+        pin = _READER_PIN.encode()
+        if source.count(pin) != 1 or hashlib.sha256(source).hexdigest() != code["line_resume"]:
+            return ()
+        # Zero only this file's pin to avoid a self-referential hash.
+        normalized = source.replace(pin, b"0"*64, 1) + b"\0" + code["sung_japanese"].encode()
+        if hashlib.sha256(normalized).hexdigest() != _READER_PIN:
+            return ()
+        return tuple([{**code, "line_resume": resume, "sung_japanese": singer}, *rest]
+                     for resume, singer in _PREVIOUS_MODULES)
+    except (AttributeError, KeyError, OSError, TypeError):
+        return ()
+
+
 class TakeTrace:
     def __init__(self, get_take):
         self.get_take = get_take
@@ -96,6 +235,7 @@ class LineResume:
         self.work = work
         self.path = work / NAME
         self.recipe = recipe
+        self.previous_recipes = ()
         self.samples = samples
         self.hits = 0
 
@@ -110,9 +250,16 @@ class LineResume:
             context = {i: [begin, hashlib.sha256(np.ascontiguousarray(post)).hexdigest(),
                            hashlib.sha256(np.ascontiguousarray(marks)).hexdigest()]
                        for i, (begin, post, marks) in repeated.items()}
-            recipe = hashlib.sha256(encoded([work.name, source_id, file_key(guide), language, settings,
-                                             context, runtime_id(base, language)])).hexdigest()
-            return cls(base, work, recipe, samples)
+            inputs = [work.name, source_id, file_key(guide), language, settings, context]
+            runtime = runtime_id(base, language)
+            recipe = hashlib.sha256(encoded([*inputs, runtime])).hexdigest()
+            resume = cls(base, work, recipe, samples)
+            if language in ("ja", "zh") and not resume.path.is_symlink() and resume.path.is_file():
+                previous_versions = _previous_runtimes(runtime)
+                resume.previous_recipes = tuple(
+                    hashlib.sha256(encoded([*inputs, previous])).hexdigest()
+                    for previous in previous_versions)
+            return resume
         except (AttributeError, ImportError, OSError, ValueError, TypeError):
             return None
 
@@ -121,8 +268,11 @@ class LineResume:
             return None
         try:
             with contextlib.closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True)) as db:
-                item = db.execute("SELECT meta,pcm,checksum FROM lines WHERE idx=? AND recipe=? "
-                                  "AND length(pcm) BETWEEN 8 AND ?", (index, self.recipe, MAX_LINE)).fetchone()
+                for recipe in (self.recipe, *self.previous_recipes):
+                    item = db.execute("SELECT meta,pcm,checksum FROM lines WHERE idx=? AND recipe=? "
+                                      "AND length(pcm) BETWEEN 8 AND ?", (index, recipe, MAX_LINE)).fetchone()
+                    if item:
+                        break
             if not item:
                 return None
             meta, pcm, checksum = item
@@ -130,7 +280,7 @@ class LineResume:
                 return None
             header = json.loads(meta)
             pos, entry, inputs = header["pos"], header["entry"], header["takes"]
-            if (header["recipe"] != self.recipe or header["index"] != index or not isinstance(entry, dict)
+            if (header["recipe"] != recipe or header["index"] != index or not isinstance(entry, dict)
                     or not inputs or ("fish_take_sha256" in entry and entry["fish_take_sha256"] not in inputs.values())):
                 return None
             for key, expected in inputs.items():

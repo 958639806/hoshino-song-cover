@@ -159,6 +159,7 @@ def quiet_releases(v, ref, c):
     rl = smooth_level(ref.level, 0.018)
     voiced = v.voice()
     falling = rl < ref.typical - 8.55
+    bridged = np.zeros_like(falling)
     edits = []
     for i, j in runs(falling, 18):
         if j - i < 32:
@@ -170,8 +171,27 @@ def quiet_releases(v, ref, c):
             continue
         gain = min(17.0, max(5.5, float(np.median(ref.typical - rl[i:j]))))
         out[i:j] = -gain
+        bridged[i:j] = ~falling[i:j]
         edits.append([round(i * HOP, 3), round(j * HOP, 3), round(gain, 1)])
     out = blur(out, 9)
+    # Joining nearby rests keeps noisy releases suppressed, but can swallow
+    # a brief voiced nucleus. Restore only the jointly voiced span,
+    # never the surrounding quiet frames or an octave repair itself.
+    if bridged.any() and c.key is not None:
+        aligned = abs(12 * np.log2(np.maximum(1.0, v.p) / np.maximum(1.0, ref.p)) - c.key) < 0.85
+        clear = (bridged & voiced & ref.voice() & aligned & ~c.edits
+                 & (v.conf > 0.75) & (ref.conf > 0.75)
+                 & (v.level > v.typical - 12) & (ref.level > ref.typical - 10))
+        for a, b in runs(clear):
+            if b - a < 5:
+                continue
+            # Pin both end frames so interpolated sample gain cannot raise
+            # the preceding breath. Keep the 10–15 ms ramps inside the vowel.
+            width = min(3, (b - a - 1) // 2)
+            edge = np.cos(np.linspace(0., np.pi / 2, width + 1)[:-1]) ** 2
+            out[a:a + width] *= edge
+            out[a + width:b - width] = 0.
+            out[b - width:b] *= edge[::-1]
     # Suppress isolated, weak voiced remnants immediately after a release.
     # Require a flagged octave artifact, quiet flanks and low high-band content.
     active = v.level > v.typical - 13.0

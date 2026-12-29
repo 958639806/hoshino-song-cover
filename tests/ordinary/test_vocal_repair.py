@@ -90,6 +90,15 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(match_key(fixture(hz), fixture(hz / 2))[0], 12)
         self.assertIsNone(match_key(fixture(hz), fixture(np.linspace(95, 510, 600)))[0])
 
+    def test_overlapping_key_bins_choose_nearest_guide(self):
+        reference = 223 + 4 * np.sin(np.arange(500) * .06)
+        for steps in (-12, -5, 0, 5, 12):
+            for cents in (-35, -25, -5, 5, 25, 35):
+                with self.subTest(steps=steps, cents=cents):
+                    take = reference * 2 ** ((steps + cents / 100) / 12)
+                    self.assertEqual(match_key(fixture(take), fixture(reference)), (steps, 1.0))
+        self.assertIsNone(match_key(fixture(reference * 2 ** (.5/12)), fixture(reference))[0])
+
     def test_unreliable_reference_ignored(self):
         x = probe(232)
         a, _ = repair(x)

@@ -137,3 +137,112 @@ class Reader:
                 self.memo.pop(next(iter(self.memo)))
             self.memo[key] = (audio, result)
         return result
+
+
+class JapaneseReview:
+    """Compare the approved and finished performance on identical sentence windows."""
+
+    def __init__(self, folder, targets):
+        self.lines = []
+        if not folder or not targets:
+            return
+        from pathlib import Path
+        from sung_japanese import PhoneAligner
+
+        self.reader = PhoneAligner(Path(folder))
+        for begin, end, phones in targets:
+            if (0.3 <= end - begin <= 12 and 3 <= len(phones) <= 160
+                    and all(p in self.reader.vocab for p in phones)):
+                self.lines.append((round(begin * FS), round(end * FS), phones))
+
+    def window(self, lo, hi, start, stop):
+        return [(a - lo, b - lo, phones) for a, b, phones in self.lines
+                if lo <= a < b <= hi and a < stop and b > start]
+
+    def score(self, audio, phones):
+        from sung_japanese import phone_errors
+
+        post = self.reader.posterior(audio, FS)
+        # The existing phone model pads 200 ms on either side. Do not give
+        # credit for a neighbouring sound outside the actual line.
+        t = np.arange(len(post)) * 0.02 + 0.0125 - 0.2
+        post = post[(t >= 0) & (t < len(audio) / FS)]
+        decoded = self.reader.decoded(post)
+        match = phone_errors(phones, decoded)
+        try:
+            marks = self.reader.align(post, phones, origin=0.2)
+            support = int((marks[:, 1] > 0.12).sum())
+        except ValueError:
+            marks, support = (), 0
+        return match["exact"], match["edits"], support, tuple(map(tuple, marks))
+
+    def check(self, previous, proposed, rows, edits, *, alternate, new_breaks=None):
+        """Check every changed line, including neighbours affected by blends."""
+        from hashlib import sha256
+        from .process import restore_words
+
+        cache = {}
+
+        def score(y, a, b, phones):
+            key = (a, b, tuple(phones), sha256(y[a:b].tobytes()).digest())
+            if key not in cache:
+                cache[key] = self.score(y[a:b], phones)
+            return cache[key]
+
+        def degraded(y):
+            losing = []
+            for a, b, phones in rows:
+                if np.array_equal(previous[a:b], y[a:b]):
+                    continue
+                old = score(previous, a, b, phones)
+                new = score(y, a, b, phones)
+                if new[0] < old[0] or new[1] > old[1] or new[2] + 1 < old[2]:
+                    losing.append((a, b))
+            return losing
+
+        risks = degraded(proposed)
+        info = dict(checked=len(rows), initial=len(risks), protected=0)
+        if not risks:
+            return proposed, info
+
+        # Retain the intonation pass alone where full processing lost phones.
+        # Evaluate the actual splice even if it equals a known bad proposal.
+        light = alternate()
+        focus = []
+        for a, b, phones in rows:
+            if (a, b) not in risks:
+                continue
+            old = score(previous, a, b, phones)
+            new = score(proposed, a, b, phones)
+            if len(old) < 4 or len(new) < 4:
+                continue
+            for (t, confidence), (other, updated) in zip(old[3], new[3]):
+                if confidence < 0.40 or updated > min(0.5, confidence * 0.58):
+                    continue
+                # Preserve the attack and release of the uncertain phone, not
+                # a distant neighbouring word reached by a poor alignment.
+                t1 = other if abs(other - t) < 0.110 else t
+                start = max(a, a + round((min(t, t1) - 0.08) * FS))
+                end = min(b, a + round((max(t, t1) + 0.12) * FS))
+                focus.append((start, end))
+        result = proposed
+        if focus:
+            result, spans = restore_words(light, proposed, (), edits, contexts=focus)
+            risks = degraded(result)
+            info["local_regions"] = len(spans)
+        if risks:
+            result, _ = restore_words(light, result, (), edits, contexts=risks)
+        protected = set()
+        for _ in range(2):
+            failed = degraded(result)
+            jumps = new_breaks(result) if new_breaks else []
+            if not (failed or jumps):
+                return result, info
+            protected.update(failed)
+            info["protected"] = len(protected)
+            info["boundary_repairs"] = info.get("boundary_repairs", 0) + len(jumps)
+            result, _ = restore_words(previous, result, jumps, edits, contexts=failed)
+        if degraded(result) or (new_breaks and new_breaks(result)):
+            info["rejected"] = True
+            return previous, info
+        return result, info

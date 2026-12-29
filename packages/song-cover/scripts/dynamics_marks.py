@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from sung_japanese import aligner
+from sung_japanese import _audio_key, aligner
 
 
 @lru_cache(maxsize=1)
@@ -36,14 +36,22 @@ def recipe_lines(score, lyrics):
     return lyrics
 
 
-def _post(rec, sound, lo, hi):
+def _window(sound, lo, hi):
     sr = sound.samplerate
     first, last = round(lo*sr), round(hi*sr)
     sound.seek(first)
     x = sound.read(last-first, always_2d=True).mean(axis=1)
-    if np.max(np.abs(x)) < .0002:
+    if not len(x) or np.max(np.abs(x)) < .0002:
         return None
-    post = rec.posterior(x, sr)
+    return x, sr
+
+
+def _post(rec, x, sr, prepared=None):
+    # Real FFmpeg trims can differ by a sample. A predicted LRC range alone
+    # cannot authorize reuse. Verify the entire decoded waveform and rate.
+    post = prepared.pop(_audio_key(x, sr), None) if prepared else None
+    if post is None:
+        post = rec.posterior(x, sr)
     # The model may emit plausible phones for resampler padding or isolated
     # leakage in an instrumental rest. Measure power around each emission.
     center = np.rint((np.arange(len(post))*.02-.2+.0125)*sr).astype(int)
@@ -150,6 +158,7 @@ def dynamics_marks(base, guide: Path, dry: Path, lines: list, start: float, seco
         if length-cursor > .10:
             intervals.append((cursor, length, ""))
         rec = _model(Path(base), language)
+        prepared = vars(rec).pop("_mix_post", None) if hasattr(rec, "__dict__") else None
         points = []
         for begin, end, words in intervals:
             # Stream both recordings a phrase at a time, bounding model input even on a full song.
@@ -158,9 +167,15 @@ def dynamics_marks(base, guide: Path, dry: Path, lines: list, start: float, seco
                 if right-left < .10:
                     continue
                 lo, hi = max(0., left-.20), min(length, right+.20)
-                observations = [_post(rec, sound, lo, hi) for sound in (source, sung)]
-                if any(item is None for item in observations):
+                # An anchor needs evidence on both sides. During rests a
+                # silent dry track needs no model calls, even with guide bleed.
+                take = _window(sung, lo, hi)
+                if take is None:
                     continue
+                reference = _window(source, lo, hi)
+                if reference is None:
+                    continue
+                observations = [_post(rec, *reference, prepared), _post(rec, *take)]
                 posts = [p for p, _ in observations]
                 peaks = [_peaks(p, active, rec.vocab, lo) for p, active in observations]
                 if words:

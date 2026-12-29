@@ -15,13 +15,13 @@ import time
 from cover_progress import JOB_ENV, report
 from render_resources import DEADLINE_ENV
 
-VERSION = "vocal-polish-2"
-ACOUSTIC_VERSION = "vocal-polish-1"
+VERSION = "vocal-polish-3"
+ACOUSTIC_VERSION = "vocal-polish-4-ja"
 SWITCH = "HOSHINO_COVER_POLISH"
 
 
 def polish_version(language):
-    # Only Mandarin uses the syllable guard. Keep other voices' existing exports.
+    # Finish changes invalidate mixes, without discarding speech or tuned stems.
     return VERSION if language == "zh" else ACOUSTIC_VERSION
 
 
@@ -51,7 +51,25 @@ def scheduled_export(version, dynamic, base, language):
     return version
 
 
-def verified_takes(base, work, voice_id, language, start, seconds):
+def review_target(cue, readings, begin, end):
+    """Use the same canonical pronunciation as the original alignment."""
+    if not isinstance(cue, (list, tuple)) or len(cue) != 3:
+        return None
+    left, right, words = cue
+    if not isinstance(words, str) or not isinstance(readings, dict):
+        return None
+    if not all(type(t) in (int, float) and math.isfinite(t) for t in (left, right, begin, end)):
+        return None
+    if not (left < right and begin < end and left < end and right > begin):
+        return None
+    preferred = readings.get(words)
+    if isinstance(preferred, (list, tuple)):
+        preferred = preferred[0] if preferred else None
+    target = preferred or words
+    return target if isinstance(target, str) and 0 < len(target) <= 400 else None
+
+
+def verified_takes(base, work, voice_id, language, start, seconds, *, review=None, cues=(), readings=None):
     """Resolve existing take hashes for this job only. Never scan other voices."""
     from cover import file_key
     from fish_lines import get_take, MANDARIN_LOW_REGISTER_DIRECTION
@@ -74,7 +92,9 @@ def verified_takes(base, work, voice_id, language, start, seconds):
     takes = []
     verified = {}
     root = (base / "cache/fish-takes").resolve()
-    for item in audit["lines"]:
+    aligned = (language == "ja" and review is not None and isinstance(cues, (list, tuple))
+               and len(cues) == len(audit["lines"]))
+    for index, item in enumerate(audit["lines"]):
         if not isinstance(item, dict):
             continue
         text, digest = item.get("fish_text"), item.get("fish_take_sha256")
@@ -99,9 +119,47 @@ def verified_takes(base, work, voice_id, language, start, seconds):
                 verified[take] = file_key(take)
             if verified[take] == digest:
                 takes.append([lo, hi, str(take), digest])
+                count = item.get("phones")
+                if aligned and type(count) is int and 3 <= count <= 160 and 0.3 <= hi - lo <= 12:
+                    target = review_target(cues[index], readings or {}, lo + start, hi + start)
+                    if target:
+                        review.append((lo, hi, target, count))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, OverflowError):
             continue
     return takes
+
+
+def japanese_plan(base, readings):
+    """Use this render's verified readings only, with the already installed dictionary."""
+    plan = dict(folder=None, targets=[])
+    folder = base / "models/ja-phones"
+    if not readings or not all((folder / f).is_file() for f in ("model_q4.onnx", "vocab.json")):
+        return plan
+    try:
+        import pyopenjtalk
+
+        dictionary = Path(os.fsdecode(pyopenjtalk.OPEN_JTALK_DICT_DIR))
+        if not all((dictionary / name).is_file() for name in ("sys.dic", "matrix.bin")):
+            return plan
+        vocab = json.loads((folder / "vocab.json").read_bytes())
+    except (OSError, ImportError, ValueError, AttributeError, TypeError):
+        return plan
+    if not isinstance(vocab, dict):
+        return plan
+    seen = {}
+    for begin, end, text, count in readings:
+        if text not in seen:
+            try:
+                seen[text] = [p.lower() if p in ("I", "U") else p for p in pyopenjtalk.g2p(text).split()
+                              if p not in ("sil", "pau")]
+            except (ValueError, RuntimeError, OSError):
+                seen[text] = []
+        seq = seen[text]
+        if len(seq) == count and all(p in vocab for p in seq):
+            plan["targets"].append([begin, end, seq])
+    if plan["targets"]:
+        plan["folder"] = str(folder)
+    return plan
 
 
 def budget(seconds):
@@ -167,13 +225,16 @@ def launch(request, seconds):
     return json.loads(result.stdout)
 
 
-def signature(vocal, guide, language, takes, model):
+def signature(vocal, guide, language, takes, model, *, japanese=None):
     from cover import file_key
 
     # The stem cache intentionally excludes the final backing gain.
     files = [file_key(vocal), file_key(guide)]
     refs = [[a, b, sha] for a, b, _, sha in takes]
     data = [polish_version(language), language, files, refs, bool(model)]
+    if japanese and japanese.get("targets"):
+        folder = Path(japanese["folder"])
+        data += [japanese["targets"], file_key(folder / "model_q4.onnx"), file_key(folder / "vocab.json")]
     return hashlib.sha256(json.dumps(data, allow_nan=False).encode()).hexdigest()
 
 
@@ -222,7 +283,7 @@ def lookup(path, receipt, key, vocal, version=VERSION):
     return None
 
 
-def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model):
+def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model, *, cues=(), readings=None):
     """All publications occur under the worker's existing job lock."""
     from cover import file_key
 
@@ -242,8 +303,15 @@ def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model)
         model = model_folder(base) if language == "zh" else None
         if model and not all((model / f).is_file() for f in ("model_q4.onnx", "vocab.json")):
             return fallback("missing_model")
-        takes = verified_takes(base, work, voice_id, language, start, seconds)
-        key = signature(vocal, guide, language, takes, model)
+        review = []
+        takes = verified_takes(base, work, voice_id, language, start, seconds,
+                               review=review, cues=cues, readings=readings)
+        japanese = japanese_plan(base, review) if language == "ja" else None
+        if japanese is not None and cues and not japanese["targets"]:
+            # Do not turn a temporary loss of the dictionary, alignment,
+            # or approved source takes into a permanent finished-cache hit.
+            return fallback("unverified_readings")
+        key = signature(vocal, guide, language, takes, model, japanese=japanese)
         dest = vocal.parent / (version + ".wav")
         receipt = dest.with_suffix(".json")
         saved = lookup(dest, receipt, key, vocal, version)
@@ -266,6 +334,7 @@ def polish(base, work, vocal, language, voice_id, start, seconds, reserve_model)
                     output=str(audio),
                     takes=takes,
                     model=str(model) if model else None,
+                    japanese=japanese,
                 ),
                 seconds,
             )

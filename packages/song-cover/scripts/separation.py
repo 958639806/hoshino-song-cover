@@ -1,5 +1,6 @@
 """Separate an audio file on the hosted BS-RoFormer CPU worker."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import os
@@ -67,12 +68,22 @@ def separate(
             except (TimeoutError, KeyboardInterrupt):
                 job.cancel()
                 raise
-        if not result or not result[0] or not result[1] or result[0]["path"] == result[1]["path"]:
+        if (not isinstance(result, (list, tuple)) or len(result) < 2
+                or not all(isinstance(row, dict) and isinstance(row.get("path"), str)
+                           and row["path"].strip() for row in result[:2])
+                or result[0]["path"] == result[1]["path"]):
             raise RuntimeError("云端分离器没有返回两条独立音轨")
-        for file, dest in zip(result[:2], (vocals, backing)):
-            staged.append((_stage_wave(file, dest, seconds), dest))
-        for tmp, dest in staged:
+        # One separator submission, two independently streamed downloads.
+        # Join both before inspecting either result, even on a transfer error.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="stem") as pool:
+            for file, dest in zip(result[:2], (vocals, backing)):
+                staged.append((pool.submit(_stage_wave, file, dest, seconds), dest))
+        validated = [(task.result(), dest) for task, dest in staged]
+        # A partially populated cache is ready only after the missing member
+        # appears. Install any existing member first, as for a cropped pair.
+        for tmp, dest in sorted(validated, key=lambda pair: not pair[1].exists()):
             os.replace(tmp, dest)
     finally:
-        for tmp, _ in staged:
-            tmp.unlink(missing_ok=True)
+        for task, _ in staged:
+            if task.done() and not task.cancelled() and task.exception() is None:
+                task.result().unlink(missing_ok=True)

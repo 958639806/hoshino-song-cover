@@ -6,16 +6,27 @@ import { hasUnreadableVoiceAfter, newerQqCoverInputs, readQqCoverGroupContext, r
   readQqCoverUtterance } from "./qq-completion.js";
 
 function voiceMention(text) {
-  const clean = text.normalize("NFKC").replace(/《[^》\n]*》|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gu," ");
+  const clean = stripAddressee(text.normalize("NFKC")).replace(/《[^》\n]*》|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gu," ").replace(/[^\S\n]+/gu," ");
   if (/(?:别用|不用|不要用|不想用|没说用|他说|她说|先别|或者|不是用|例如|比如)/u.test(clean)) return;
-  const before = /(?:^|[,。!?\n])\s*(?:请|帮我|麻烦|给我|我想|请帮我|麻烦你|能不能)?\s*(?:使)?用\s*([\p{L}\p{N}_.·()\- ]{1,56}?)\s*(?:的?(?:声音|音色|声线))?\s*(?:来)?(?:普通)?翻唱/gu;
+  // A beneficiary can occur on either side of 用. Keep both the descriptor
+  // and the following request outside the label, including across a comma.
+  const before = /(?:^|[,。!?\n])\s*(?:请你?|麻烦你?|我想|能不能|可以|能否|先)?\s*(?:帮我|替我|给我|为我)?\s*(?:使)?用\s*([\p{L}\p{N}_.·()\- ]{1,56}?)\s*(?:的?\s*(?:声音|音色|声线))?\s*,?\s*(?:请你?|麻烦你?)?\s*(?:来)?(?:帮我|替我|给我|为我)?\s*(?:来)?(?:普通版?)?翻唱/gu;
   const after = /(?:^|[,。!?\n])\s*(?:音色|声线|演唱音色)\s*(?:选用|用|选|是|:)\s*([\p{L}\p{N}_.·()\- ]{1,56}?)\s*(?=$|[,。!?\n])/gu;
   const tail = /(?:^|[,。!?\n])\s*(?:改)?用\s*([\p{L}\p{N}_.·()\- ]{1,56}?)\s*的?(?:声音|音色|声线)\s*(?=$|[,。!?\n])/gu;
   const changed=/(?:^|[,。!?\n])\s*(?:声音|演唱音色|音色|声线)\s*(?:换成|改为|改成)\s*([\p{L}\p{N}_.·()\- ]{1,56}?)\s*(?=$|[,。!?\n])/gu;
   const trailing=/(?:^|[,。!?\n])\s*(?:改)?用\s*([\p{L}\p{N}_.·()\- ]{1,56}?)吧\s*(?=$|[,。!?\n])/gu;
-  const slots = [...clean.matchAll(before), ...clean.matchAll(after), ...clean.matchAll(tail), ...clean.matchAll(changed), ...clean.matchAll(trailing)];
-  if (slots.length===1 && /^(?:这首歌?|这个|那个|那首歌?|它|这个链接|这个音源|原调|原曲|默认(?:音色)?|普通版?|你(?:自己)?(?:的声音|的音色)?|默认声音)$/u.test(slots[0][1].trim())) return;
-  if (slots.length === 1 && slots[0][1].trim() !== "默认") return slots[0][1].trim();
+  // A comma can make the same span match both the prefix and suffix forms.
+  const slots = new Map();
+  for (const pattern of [before,after,tail,changed,trailing]) {
+    for (const m of clean.matchAll(pattern)) if (!slots.has(m.index)) slots.set(m.index,m[1].trim());
+  }
+  const labels = [...new Set(slots.values())];
+  if (labels.length > 1) {
+    const correction = [...clean.matchAll(changed)].at(-1);
+    return correction && correction.index===Math.max(...slots.keys()) ? correction[1].trim() : null;
+  }
+  const [name] = labels;
+  if (name && !/^(?:这首歌?|这个|那个|那首歌?|它|这个链接|这个音源|原调|原曲|默认(?:音色)?|普通版?|你(?:自己)?(?:的声音|的音色)?|默认声音)$/u.test(name)) return name;
 }
 
 const voiceKey = s => typeof s === "string" ? s.normalize("NFKC").trim().toLowerCase().replace(/\s+/gu," ") : "";
@@ -35,7 +46,7 @@ async function voiceCatalogRows(file, workspace, signal) {
   return [];
 }
 
-async function explicitVoiceMismatch(api, label, supplied, signal) {
+async function explicitVoiceMismatch(api, label, supplied, signal, onlyCatalogNames=false) {
   if (!label || voiceKey(label) === voiceKey(supplied)) return false;
   const root = api.rootDir && isAbsolute(api.rootDir) ? api.rootDir :
     api.source && isAbsolute(api.source) ? dirname(api.source) : dirname(fileURLToPath(import.meta.url));
@@ -57,6 +68,7 @@ async function explicitVoiceMismatch(api, label, supplied, signal) {
     const short = typeof row?.title === "string" ? row.title.replace(/[（(][^()（）]*[）)]/gu,"").trim() : "";
     compare(row, [row?.title,short,row?.alias,...(Array.isArray(row?.nicknames)?row.nicknames:[])]);
   }
+  if (onlyCatalogNames && wanted.size===0) return false;
   return wanted.size !== 1 || proposed.size !== 1 || !proposed.has(wanted.values().next().value);
 }
 
@@ -365,12 +377,80 @@ function isStandaloneShare(text) {
 function aboutCovers(body) {
   const words = stripAddressee(body).replace(/\s+/gu,"");
   if (/(?:朋友|同学|群友|他|她|别人|有人|我同事)(?:说|问|写道|发来)(?:过|了)?[:“「"]|(?:举例|示例|打个比方|举个例子).{0,18}(?:翻唱|唱歌|下单)/u.test(words)) return true;
-  if (/(?:有没有|有没|有过|有人|是否有|哪里有|哪儿有|听过|听没听过|听说过|知道|搜搜|搜一下|找找|找一下|推荐).{0,28}翻唱(?:过|版本|版|的版本|的歌|作品|吗|么|嘛|没|[?。]|$)|有(?:什么|哪些|别的|其他|好听的|不同的)?翻唱(?:过|版|的版本|作品|吗|么|嘛|没)|(?:谁|哪位|哪些人).{0,14}翻唱过|翻唱(?:版本|版).{0,18}(?:有吗|有没有|在哪|好听吗|听过|谁唱|叫什么|哪[个里]|推荐|怎么样)/u.test(words)) return true;
+  if (/(?:有没有|有没|有过|有人|是否有|哪里有|哪儿有|听过|听没听过|听说过|知道|搜搜|搜一下|找找|找一下|推荐)(?:(?![,。;!?](?:请你?|麻烦你?|帮我|给我|替我|为我)).){0,28}翻唱(?:过|版本|版|的版本|的歌|作品|吗|么|嘛|没|[?。]|$)|有(?:什么|哪些|别的|其他|好听的|不同的)?翻唱(?:过|版|的版本|作品|吗|么|嘛|没)|(?:谁|哪位|哪些人).{0,14}翻唱过|翻唱(?:版本|版).{0,18}(?:有吗|有没有|在哪|好听吗|听过|谁唱|叫什么|哪[个里]|推荐|怎么样)/u.test(words)) return true;
   if (/(?:翻唱(?:这首歌?|一首歌)?[,。]?你(?:会|能|可以|行)吗|(?:谁|哪位)的翻唱(?:版)?好听|有没有人翻唱过)/u.test(words)) return true;
   if (/(?:有哪些|都有什么|有几种|查看|列出|能用哪些|支持哪些|能选哪些).{0,12}(?:音色|声线)|(?:音色|声线).{0,8}(?:列表|有哪些|有几种|能用吗)/u.test(words)) return true;
   // A polite request with a beneficiary is different from an ability question.
   return /^(?:请问|问一[下句]|想问一下|我想知道)?(?:你们?|机器人)?(?:现在|到底|真的|还|是否)?(?:能否|会不会|可不可以|能不能|支持|会|能|可以)(?:用.{1,25}?)?(?:普通)?翻唱.{0,28}(?:[?]|[吗么嘛呢呀啊]$|[吗么嘛呢呀啊]。$)/u.test(words)
     && !/(?:帮我|替我|给我|请你|麻烦你)/u.test(words);
+}
+
+// Apply only to a proposed order or draft. This must never start a search,
+// consume a choice or turn a bare share into an order. Work on the request
+// outside titles and URLs, not on the text of the recording itself.
+function notOrderingNow(text, pendingTitle) {
+  const body = stripAddressee(withoutLinksOrTitles(text)).replace(/\s+/gu,"");
+  if (!body) return false;
+
+  // Quoted orders are examples, not requests. A quoted title after an
+  // actual request is fine. Do not use a trailing quotation as a command.
+  const quotation = /[“「『"]([^”」』"\n]*)[”」』"]/gu;
+  const words = body.replace(quotation,"");
+  if ([...body.matchAll(quotation)].some(m=>/翻唱|帮我唱|点歌|下单/u.test(m[1])) &&
+      !/(?:翻唱|帮我唱|请你唱|按这句做)/u.test(words)) return true;
+  const hypothetical = /(?:如果|假如|假设|假使|倘若|要是|万一|打个比方).{0,48}(?:翻唱|让你唱|请你唱|点歌|下单|帮我唱|做一首|做个试听)/u;
+  const postponed = /(?:等(?:到|我|你|有|下|会|一|明|周|晚)|待会|稍后|回头|以后|之后|改天|有空|有机会|明天|后天|今晚|下周|周末|下次|过几天|晚点).{0,22}(?:再|才).{0,12}(?:翻唱|唱歌|帮我唱|点歌|提交|下单|做)/u;
+  const scheduled = /(?:明天|后天|今晚|下周|周末|下次|改天)(?:可以|能不能|能否|能|请你?)?(?:帮我|替我|给我|再)?翻唱/u;
+  const withdrawn = /(?:先缓一?缓|先不做|先别开始|不是要你唱|还没让你|只是讨论|我问的是|我只是想知道|(?:这单|这一单|这次|刚才那单|这首|订单)(?:先|就)?(?:撤回|作废|取消|别做)|(?:翻唱|下单)[,。]?(?:改天|以后|下次)再说)/u;
+  if ([hypothetical,postponed,scheduled,withdrawn].some(re=>re.test(words))) return true;
+
+  const reported = /(?:别人|朋友|同学|群友|有人|他|她|同事)(?:刚才|之前|曾经)?(?:说|提到|问|表示|想要|打算|要我|在).{0,28}(?:翻唱|点歌|唱一首)/u;
+  const example = /(?:翻唱|点歌).{0,25}(?:是歌词|只是举例|只是示例|不是真的|不是点歌|翻译成|翻成.{1,6}[文语])|(?:复述|润色|翻译|改写|模拟|解释).{0,24}(?:翻唱|点歌)/u;
+  const cost = /(?:多少(?:钱|积分|点数|额度|时间|分钟|秒钟|token|费用|次)|(?:需要|要|等|花)几(?:分钟|秒钟?|小时|个点)|贵不贵|收费吗|要钱吗|价格是|花了?多久|要等多久|扣费吗|花费多少|需要多久|要多久|怎么收费|什么价|用什么音色|是什么音色)/iu;
+  if ([reported,example,cost].some(re=>re.test(words))) return true;
+  if (isSafeInterruption(text)) return true;
+
+  // Questions about a song, the service, or past performances can contain
+  // a real catalog title. A substring hit cannot turn them into a request.
+  const question = /[?]|(?:吗|嘛|么|呢)[。!]*$|(?:是不是|会不会|是什么|什么样|为什么|在哪里|在哪儿|怎么|如何|有什么|哪一[种版首]|有多少|多少|什么意[思义]|啥意思|谁[的唱]|是谁|讲什么|讲了什么|讲的什么|表达什么|有没有|有哪些|是哪个|适合翻唱)/u;
+  const directed = /(?:帮我|替我|给我|为我|麻烦你|请你?|我要你|我想听你|让你)(?:用.{1,32}?)?(?:做个?|来个?|重新|再|现在|普通版?)?(?:翻唱|反唱|唱|重做)|(?:请|帮我|给我)把.{0,28}翻唱/u;
+  const polite = /(?:^|[,。;!])(?:普通版?)?翻唱(?:一下|下|哈|吧|一首|一版)?[,。]?(?:好不好|好[嘛吗么]|可以吗|行不行|ok)[?。!]*$/iu;
+  const completed = /唱(?:过|完|好了|了|的|完了)(?:吗|没|了没|了吗|没有|是|哪|什么|多久|[?。])|(?:之前|上次|昨天|刚才|刚刚|以前|那次).{0,18}翻唱.{0,14}(?:了吗|过吗|用的|用了|是谁|是什么|哪首|哪一版|什么时候|还在吗|了没)/u;
+  if (completed.test(words) && question.test(words)) return true;
+  // Only the exact requested title can be interrogative. Never exempt a
+  // price inquiry, acknowledgement, withdrawal or status question above.
+  if (pendingTitle && sourceLabel(text)===sourceLabel(pendingTitle)) return false;
+  if (/\p{Script=Han}/u.test(words) && !/カバー|歌って|\b(?:cover|sing)\b/iu.test(words) &&
+      !directed.test(words) && !polite.test(words) && question.test(words)) return true;
+  const past = /(?:之前|上面|上次|刚才|昨天|刚刚|已经|原来|以前|那次).{0,16}翻唱(?:过|完|了|是|得)|翻唱(?:是不是|过了|过吗|过没|得怎么样)/u;
+  const existing = /(?:喜欢|听过|听了|看到|听到|看过)(?:了|过)?(?:你|他|她)?的?翻唱(?:版|了|[。!?]|$)/u;
+  if (!directed.test(words) && (past.test(words) || existing.test(words))) return true;
+  return /^(?:我|他|她)(?:刚才|昨天|最近|很|好|正在|在|特别|最)?(?:喜欢|在听|听到|听了|听过|想听原唱|分享|推荐)(?:了|过)?(?:这首歌?|的歌|音乐|的原唱|的翻唱)?(?:叫做?|是)?[。!,?]*$/u.test(words);
+}
+
+// A mention, title or original artist is not an instruction to use a voice.
+// Retain an independently supplied label even if it also names the song.
+function voiceInRequest(text, voice, song, explicit) {
+  let body = sourceLabel(stripAddressee(text.normalize("NFKC").replace(/《[^》\n]*》/gu," ")));
+  const key = sourceLabel(voice);
+  // In unmarked titles the model may have copied just part of a title
+  // into voice. Remove that title once before checking other evidence.
+  if (!explicit && song && !quotedSongs(text).length) body=body.replace(sourceLabel(song),"");
+  if (!key || !body.includes(key)) return false;
+  const at = body.indexOf(key);
+  if (explicit || at!==body.lastIndexOf(key)) return true;
+  const before = body.slice(0,at), after = body.slice(at+key.length);
+  if (/(?:原唱|歌手|演唱者)(?:是|为|:)?$/u.test(before) || /^(?:演唱|唱|原唱)的/u.test(after) ||
+      (/(?:唱|唱一下|歌手|唱一首)$/u.test(before) && after.startsWith("的"))) return false;
+  return key!==sourceLabel(song) || quotedSongs(text).length>0;
+}
+
+// “翻唱《…》，用某人” may instead specify a source, arrangement or key.
+// Only an actual catalog match should constrain an otherwise ambiguous tail.
+function finalVoiceOption(text) {
+  const body=withoutLinksOrTitles(text);
+  if (!body.includes("翻唱")) return;
+  return /[,。;!\n]\s*(?:请|改|就)?用\s*([\p{L}\p{N}_.·()\- ]{1,56}?)\s*[。!]?\s*$/u.exec(body)?.[1].trim();
 }
 
 function requestsDefaultVoice(text) {
@@ -558,6 +638,13 @@ function matchesBacking(text, proposal, draft) {
 function matchesRange(text, proposal, draft) {
   const range = suppliedRange(text);
   if (range.conflict) return false;
+  const body=withoutLinksOrTitles(text).replace(/分[贝貝]|调整/gu,"");
+  if (proposal.full && !range.full) {
+    // An isolated offset is not permission to render the remaining track.
+    if (/(?:不(?:用|要|必|需要|是|想要)|无需|别)\s*(?:做|唱|翻唱|做成)?\s*(?:整首|整曲|全曲|完整版|整歌|全首)|\bnot (?:the )?(?:full|entire|whole)\b/iu.test(body)) return false;
+    if (!draft?.full && !/(?:唱|做|直)?到(?:底|最后|结束|结尾)|最後まで|to the end/iu.test(body) &&
+        (range.start!=null || /(?:试听|试唱|片段|选段|前奏|副歌|主歌|一小段|一部分|半首)/u.test(body))) return false;
+  }
   if (proposal.start === 0 && draft?.start !== 0 && range.seconds != null && range.start == null && !/(?:开头|起始|从头|最初|开始|first|beginning|from the start)/iu.test(text)) return false;
   for (const [key,value] of Object.entries(range)) {
     if (proposal[key] !== value) return false;
@@ -567,7 +654,8 @@ function matchesRange(text, proposal, draft) {
     if (range[key] != null) continue;
     // Local checks must not reinterpret unfamiliar languages. A fabricated
     // change in a plain Chinese message with no range evidence is never OK.
-    if (/[\p{Script=Han}]/u.test(text) && !/(?:秒|分|整|全|唱完|开头|起点|前奏|副歌|\d:\d|[0-9]\s*s\b)/iu.test(withoutLinksOrTitles(text))) return false;
+    if (key==="full" && /到(?:底|最后|结束|结尾)|最後まで|to the end/iu.test(body)) continue;
+    if (/[\p{Script=Han}]/u.test(text) && !/(?:秒|分|整|全|唱完|开头|起点|前奏|副歌|\d:\d|[0-9]\s*s\b)/iu.test(body)) return false;
   }
   return true;
 }
@@ -609,6 +697,9 @@ export function validateCollectionSource(api, snapshot, jobId, mode, signal) {
 // previous question. A new message is never a pre-authorized future command.
 function isSafeInterruption(text) {
   const msg=withoutLinksOrTitles(text);
+  // A price question can also contain a cancellation or a changed scope.
+  if (containsCoverUrl(text) || quotedSongs(text).length ||
+      /(?:先别|别做|不要|先不|不做|暂停|撤回|取消|作废|算了|改成|改为|换成|换歌|选第|stop|cancel|wait|やめて|中止|キャンセル)/iu.test(msg)) return false;
   if (/^(?:prix (?:du|de)|how much|what(?:'s| is) the price|is this free|cu[aá]nto (?:cuesta|cuestan)|多少钱|おいくら|いくら)[^。!\n]{0,56}[?？]$/iu.test(msg)) return true;
   if (/(?:何秒|何分|いくら|価格|料金)(?:ですか|でしょうか)[?？]?$/u.test(msg)) return true;
   if (/^كم (?:سعر|ثمن).{0,55}؟$/u.test(msg) && !containsCoverUrl(text)) return true;
@@ -641,6 +732,27 @@ function titleMatches(text, song) {
   if (!song) return true;
   const names = quotedSongs(text);
   return names.length ? names.some(s => sourceLabel(s) === sourceLabel(song)) : hasSourceLabel(text, song);
+}
+
+// A replacement resets which earlier title can prove a proposal. Edits to
+// the singer, start, duration or gain can keep using the previous title.
+function namesAnotherTrack(text) {
+  if (quotedSongs(text).length) return true;
+  const body=withoutLinksOrTitles(text).replace(/\s+/gu,"");
+  return /(?:改(?:为|成)?(?:翻)?唱|(?:歌曲|歌名|曲目|曲名)(?:改|换)(?:成|为)|换歌(?:成|为)|换一首(?:叫|唱)?)(?!(?:整首|整曲|全曲|完整版|前奏|副歌|主歌|开头|试听|从第?|前?\d+\s*秒))[\p{L}\p{N}]/u.test(body);
+}
+
+// Recover the ordinary preview only for a fresh, explicit, single title
+// request with no timing at all. A stray full:true is never consent to
+// render the whole track. Do not change inherited, edited or spoken ranges.
+function plainTitlePreview(text, song) {
+  const titles = quotedSongs(text);
+  if (titles.length!==1 || sourceLabel(titles[0])!==sourceLabel(song)) return false;
+  const body=stripAddressee(text.normalize("NFKC")).replace(/\s+/gu,"");
+  const [before,after]=body.split(/《[^》\n]*》/u);
+  if (!/^(?:请你?|麻烦你?|我想请你)?(?:帮我|替我|给我|为我)?(?:普通版?)?翻唱(?:一下)?$/u.test(before)) return false;
+  return after!==undefined && !/(?:试听|试唱|范围|开头|秒|分|整|全|段|唱到|副歌|唱完|部分|一半|全部|时间|长度|时长)/u.test(after) &&
+    /^[,。!;]*(?:(?:只)?(?:请)?(?:使用|用|选)?默认(?:的)?(?:声音|音色|声线)?|(?:歌名|名字|曲名|标题)(?:就)?是[\p{Script=Han}0-9]{1,16})?[。!]*$/u.test(after);
 }
 
 function invalidFileReference(song) {
@@ -730,7 +842,8 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
   // A fresh, complete request can supersede earlier choices in a single turn.
   // Never let an isolated title, link, or numbered reply open an order.
   const supplied = transcripts.map(t=>t.trim());
-  if (!sameDraft && supplied.some(text => isStandaloneShare(text) || (song && foldedLabel(text) === foldedLabel(song)))) return "reject";
+  if (!sameDraft && supplied.some(text => isStandaloneShare(text) ||
+      (song && (foldedLabel(text) === foldedLabel(song) || foldedLabel(stripAddressee(text))===foldedLabel(song))))) return "reject";
   if (supplied.some(isStandaloneShare) && !approvedOpener && !draft?.songIds?.length) return "reject";
   if (originalShare && supplied.some(t=>vetoed(t) || /^(?:好|是|对|可以|没错|yes|ok)[.!。！ ]*$/iu.test(t))) return "reject";
   if (originalShare && (group.groupReplyTarget || group.groupReplyUnresolved)) return "reject";
@@ -739,6 +852,7 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
     return quotedSongs(text).length>1 ? requestedClause(text.replace(/[，！？；]/gu,c=>c.normalize("NFKC"))) : text;
   });
   if (current.some(t=>vetoed(t,data.verifiedVoice))) return "reject";
+  if (current.some(t=>notOrderingNow(t,approvedOpener && !reference ? song : undefined))) return "reject";
   if (!draft && current.some(t=>/^(?:请问)?(?:支持|能不能|能|会|可以|能否).{0,15}(?:翻唱|唱).{0,25}(?:吗|么)[?？。 ]*$/u.test(withoutLinksOrTitles(t)) &&
       !/(?:请你|帮我|给我)/u.test(t))) return "reject";
   if (current.some(t=>/(?:付费(?:版|模式|服务)?(?:的)?(?:翻唱|来唱|唱|做)|(?:翻唱|唱).{0,24}(?:用|走|选|要)付费(?:版)?|\bpaid (?:cover|version)\b)/iu.test(
@@ -746,7 +860,7 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
   if (current.some(t=>new Set(quotedSongs(t).map(sourceLabel)).size > 1 &&
       /(?:和|还有|以及|跟|都|再唱|也要|两首|、|及|同时)/u.test(withoutLinksOrTitles(t)))) return "multiple_songs";
   if (!sameDraft && !song && current.some(t=>!excludedReference(t) && (singleNeteaseSongLink(t)||quotedSongs(t).length))) return "reject";
-  if (merged.some(t=>vetoed(t))) return "reject";
+  if (merged.some(t=>vetoed(t) || notOrderingNow(t))) return "reject";
   if (proposal.choice !== undefined && (!sameDraft || draft.songIds?.[proposal.choice-1] !== song)) return "unproven_song_id";
   if (proposal.choice !== undefined && !current.every(t=>choiceMatches(t,proposal.choice))) return "reject";
   if (proposal.artist && proposal.artist !== draft?.artist && !current.every(t=>hasSourceLabel(t,proposal.artist))) return "reject";
@@ -788,14 +902,21 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
       return range.start === 0 && range.seconds === proposal.seconds;
     });
   if (anchored) proposal.start = 0;
+  const dropFull = kind==="text" && !draft && !merged.length && !reference && !originalShare &&
+    proposal.full===true && proposal.start==null && proposal.seconds==null &&
+    song && current.every(t=>plainTitlePreview(t,song));
+  if (dropFull) delete proposal.full;
   const timeout = AbortSignal.timeout(12_000);
   const sourceSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   for (const t of current) {
     const name = voiceMention(t);
+    if (name===null) return "reject";
+    const tail = !name && !useDefault && finalVoiceOption(t);
+    if (tail && await explicitVoiceMismatch(api,tail,proposal.voice,sourceSignal,true)) return "reject";
     if (name && !proposal.voice && !(useDefault && defaultVoiceLabel(name))) return "reject";
     if (name && proposal.voice && sourceLabel(name)!==sourceLabel(proposal.voice) && await explicitVoiceMismatch(api, name, proposal.voice, sourceSignal)) return "reject";
     if (proposal.voice && proposal.voice!==draft?.voice &&
-        !hasSourceLabel(t,proposal.voice) && (!name || !hasSourceLabel(name,proposal.voice))) return "reject";
+        !voiceInRequest(t,proposal.voice,song,name)) return "reject";
     if (!matchesRange(t,proposal,draft) && !(merged.length && matchesRange(merged.join(" ") + " " + t,proposal,draft))) {
       return kind==="voice" && transcripts.length>1 ? "transcript_disagreement" : "reject";
     }
@@ -807,8 +928,14 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
   const hasTitle = canLookUpSpokenTitle ? transcripts.map(text => hasSpokenTitle(text, song)) : [];
   const titleDisagreement = hasTitle.length === 2 && hasTitle[0] !== hasTitle[1];
   const unprovenSpokenTitle = hasTitle.length > 0 && !hasTitle.some(Boolean) && !sameSong;
-  if (song && !reference && !sameSong && kind==="text" && !draft?.songIds?.length &&
-      !current.every(t=>titleMatches(t,song) || merged.some(m=>titleMatches(m,song)))) return "reject";
+  if (song && !reference && kind==="text" && !draft?.songIds?.length) {
+    // Never rescue a superseded title from earlier parts of the same batch.
+    if (current.some(t=>namesAnotherTrack(t) && !titleMatches(t,song))) return "reject";
+    const lastTitle = merged.findLast(namesAnotherTrack);
+    const previouslyNamed = lastTitle ? titleMatches(requestedClause(lastTitle.normalize("NFKC")),song) :
+      merged.some(m=>titleMatches(m,song));
+    if (!current.every(t=>titleMatches(t,song) || previouslyNamed || (sameSong && !lastTitle))) return "reject";
+  }
   const fromDisplayedChoice = Number.isSafeInteger(proposal.choice) && draft?.songIds?.[proposal.choice-1] === song;
   const referencedPreviousShare = originalShare;
 
@@ -887,6 +1014,7 @@ export async function validateCoverSource(api, snapshot, data, signal, approvedD
     Object.keys(draft.pendingRange).filter(key => data.currentFields?.includes(key) &&
       proposal[key]!=null && current.every(t=>suppliedRange(t)[key]===proposal[key])) : [];
   return {utterance,
+    ...(dropFull ? {dropFull:true} : {}),
     ...(anchored ? {fromBeginning:true} : {}),
     ...(titleDisagreement ? {lookupOnly:true} : {}),
     ...(unprovenSpokenTitle ? {unprovenSpokenTitle:true} : {}),

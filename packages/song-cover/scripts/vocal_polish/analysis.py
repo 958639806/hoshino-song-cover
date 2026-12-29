@@ -1,7 +1,11 @@
 """Acoustic features on a 5 ms grid. All controls come from the input stems."""
 
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
+from hashlib import sha256
 import numpy as np
 import parselmouth as pm
 from scipy import signal
@@ -9,6 +13,20 @@ from scipy.ndimage import gaussian_filter1d as blur
 from .media import FS, amp
 
 HOP = 0.005
+_window = ContextVar("polish_window", default=None)
+_MAX_TRACKS = 14
+
+
+@contextmanager
+def analysis_window():
+    """Share read-only features between passes on this one audio window."""
+    cache = OrderedDict()
+    token = _window.set(cache)
+    try:
+        yield
+    finally:
+        cache.clear()
+        _window.reset(token)
 
 
 def runs(mask, gap=0):
@@ -105,16 +123,46 @@ def pitch(x, times, floor):
 
 
 def analyze(x, floor=None):
-    times = np.arange(0, len(x) / FS, HOP)
-    spec = spectral(x, times)
-    floor0 = floor or 105
-    hz, confidence = pitch(x, times, floor0)
+    cache = _window.get()
+    if cache is not None and x.ndim == 1 and len(x) <= FS * 60 and floor in (None, 68, 105):
+        # Repairs sometimes change a waveform in place. Object identities,
+        # pointers and a few sampled positions cannot establish equivalence.
+        key = (x.dtype.str, len(x), sha256(np.ascontiguousarray(x)).digest())
+        if key in cache:
+            cache.move_to_end(key)
+        else:
+            if len(cache) >= _MAX_TRACKS:
+                cache.popitem(last=False)
+            cache[key] = {}
+        tracks = cache[key]
+        if floor in tracks:
+            return tracks[floor]
+    else:
+        tracks = {}
+
+    def at_floor(value):
+        if value not in tracks:
+            if tracks:
+                v = next(iter(tracks.values()))
+                times, spec = v.t, (v.level, v.base, v.high, v.presence)
+            else:
+                times = np.arange(0, len(x) / FS, HOP)
+                spec = spectral(x, times)
+            hz, confidence = pitch(x, times, value)
+            if cache is not None:
+                for data in (times, hz, confidence, *spec):
+                    data.setflags(write=False)
+            tracks[value] = Track(times, hz, confidence, *spec, value)
+        return tracks[value]
+
+    result = at_floor(floor or 105)
     if floor is None:
-        robust = hz[(hz > 0) & (confidence > 0.68) & (spec[0] > np.percentile(spec[0], 96) - 18)]
+        hz, confidence, level = result.p, result.conf, result.level
+        robust = hz[(hz > 0) & (confidence > 0.68) & (level > np.percentile(level, 96) - 18)]
         if not len(robust) or np.median(robust) < 180 or np.mean(robust < 125) > 0.18:
-            floor0 = 68
-            hz, confidence = pitch(x, times, floor0)
-    return Track(times, hz, confidence, *spec, floor0)
+            result = at_floor(68)
+        tracks[None] = result
+    return result
 
 
 def metrics(v):
@@ -150,7 +198,17 @@ def match_key(v, r):
     delta = 12 * np.log2(v.p[matches] / r.p[matches])
     bins = np.arange(-24, 25)
     votes = np.array([np.sum(np.abs(delta - u) < 0.96) for u in bins])
-    key = bins[np.argmax(votes)]
+    # Adjacent bins overlap. A whole take just five cents flat can give both
+    # bins every vote. Pick the smaller typical residual, not the lower note.
+    leaders = bins[votes == votes.max()]
+    if votes.max() == 0:
+        return None, 0.0
+    if len(leaders) > 1:
+        losses = np.array([np.median(np.abs(delta - u)) for u in leaders])
+        leaders = leaders[np.isclose(losses, losses.min(), rtol=0, atol=1e-8)]
+        if len(leaders) != 1:
+            return None, 0.0
+    key = leaders[0]
     share = np.mean(abs(delta - key) < 1.55)
     return (float(key) if share >= 0.53 else None), round(float(share), 3)
 

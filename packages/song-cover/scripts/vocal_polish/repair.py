@@ -187,6 +187,68 @@ def multiply(x, t, gain):
     return out
 
 
+def fine_intonation(x, voice, guide, key, *, keep=()):
+    """Nudge existing cycles toward a synchronized guide without re-synthesizing the voice."""
+    from scipy.ndimage import map_coordinates
+
+    idle = dict(active_ms=0, max_offset_ms=0.0)
+    if guide is None or key is None or not np.isfinite(key) or len(x) < FS // 4:
+        return x, idle
+    if voice.t.shape != guide.t.shape or not np.array_equal(voice.t, guide.t):
+        return x, idle
+    cents = 1200 * np.log2(np.maximum(guide.p, 1) / np.maximum(voice.p, 1)) + 100 * key
+    usable = (
+        voice.voice() & guide.voice() & (voice.conf > 0.65) & (guide.conf > 0.64)
+        & (voice.level > voice.typical - 17) & (guide.level > guide.typical - 18)
+        & (abs(cents) < 132)
+    )
+    # Short, noisy onsets and octave ambiguities are not tuning instructions.
+    for i, j in runs(usable):
+        if j - i < 6:
+            usable[i:j] = False
+    if usable.sum() < 20:
+        return x, idle
+
+    def smooth(a, seconds):
+        return blur(np.asarray(a, dtype=float), seconds / HOP, mode="nearest")
+
+    weight = smooth(usable, 0.009)
+    local = smooth(np.where(usable, cents, 0.0), 0.009) / np.maximum(weight, 0.0001)
+    delta = np.clip(0.72 * local, -65, 65) * np.clip((weight - 0.26) / 0.52, 0, 1)
+    # Integrate the rate difference, then remove slow drift. The sample map
+    # cannot move a phrase in time, or compound a detuning across a long note.
+    rate = np.exp2(delta / 1200) - 1
+    area = (np.cumsum(rate) - rate * 0.5) * HOP
+    limit = 0.003
+    offset = limit * np.tanh((area - smooth(area, 0.18)) / limit)
+    support = np.clip((smooth(usable, 0.035) - 0.017) / 0.28, 0, 1)
+    offset = smooth(offset * support, 0.008)
+    edge = np.minimum(voice.t, voice.t[-1] - voice.t)
+    for i, j in keep:
+        # Also protect the two surrounding frames used in interpolation.
+        edge = np.minimum(edge, np.maximum(i / FS - voice.t, voice.t - j / FS) - 2 * HOP)
+    offset *= np.sin(np.clip(edge / 0.10, 0, 1) * np.pi / 2) ** 2
+    peak = float(np.max(abs(np.diff(offset)))) / HOP
+    offset *= min(1.0, 0.047 / max(peak, 1e-12))
+    if max(abs(offset)) < 0.00002:
+        return x, idle
+    y = x.copy()
+    for lo in range(0, len(x), 5 * FS):
+        hi = min(len(x), lo + 5 * FS)
+        samples = np.arange(lo, hi)
+        drift = np.interp(samples, voice.t * FS, offset) * FS
+        active = abs(drift) > 1e-5
+        if not np.any(active):
+            continue
+        a, b = max(0, lo - FS // 20), min(len(x), hi + FS // 20)
+        pos = samples[active]
+        y[pos] = map_coordinates(x[a:b], [pos - a + drift[active]], order=3, mode="nearest")
+    if not np.isfinite(y).all() or np.max(abs(y)) > 0.985:
+        return x, idle
+    return y, dict(active_ms=round(float(np.sum(usable)) * HOP * 1000),
+                   max_offset_ms=round(float(max(abs(offset))) * 1000, 3))
+
+
 def dynamics(x, v, ref=None, strength=1.0):
     """Preserve broad dynamics and silence while reducing harsh or buried attacks."""
     t = v.t
@@ -251,6 +313,11 @@ def repair(x, reference=None, *, strength=1.0, progress=lambda _: None):
     progress(f"候选修正涉及 {len(changes)} 段音高、{len(events)} 处延长辅音")
     warps = plan(v, r, events)
     y = edit_stem(x, v, c, events, r, issues, warps)
+    # A later local rollback must retain the complete source-time movement,
+    # including the vowel displaced by an earlier consonant.
+    report["moved_spans"] = [
+        dict(start=float(e.left * HOP), end=float(e.right * HOP)) for e in events
+    ] + [dict(start=float(w.source[0]), end=float(w.source[-1])) for w in warps]
     report["timing"] = [op.report() for op in warps]
     after = analyze(y, v.floor)
     report["periodic_repairs"] = recover_periods(y, c, after, events, warps)

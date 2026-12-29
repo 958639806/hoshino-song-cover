@@ -1,4 +1,9 @@
 """Fit Fish speech to sung Japanese using CTC phone landmarks and the guide F0."""
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from hashlib import sha256
+from threading import Event
 import json
 import math
 import itertools
@@ -100,13 +105,18 @@ class PhoneAligner:
         dp = np.full(len(labels), -np.inf)
         dp[0] = 0.
         trace = np.empty((len(post), len(labels)), np.int8)
+        # The legal CTC transitions depend only on the labels. Keep the
+        # stay/advance/skip order, including the first-index tie break.
+        choices = np.full((3, len(labels)), -np.inf)
+        blocked = labels[3::2] == labels[1:-2:2]
         for i, frame in enumerate(post):
-            skip = np.r_[-np.inf, -np.inf, dp[:-2]]
-            skip[::2] = -np.inf
-            skip[2:][labels[2:] == labels[:-2]] = -np.inf
-            choices = np.stack((dp, np.r_[-np.inf, dp[:-1]], skip))
+            choices[0] = dp
+            choices[1, 1:] = dp[:-1]
+            choices[2, 3::2] = dp[1:-2:2]
+            choices[2, 3::2][blocked] = -np.inf
             trace[i] = np.argmax(choices, axis=0)
-            dp = choices.max(axis=0) + frame[labels]
+            np.max(choices, axis=0, out=dp)
+            dp += frame[labels]
         state = len(labels) - 2 + int(dp[-1] > dp[-2])
         if not np.isfinite(dp[state]):
             raise ValueError("这句的音素数与可用音频时长不匹配。")
@@ -169,10 +179,78 @@ def fit(source, target, confidence):
     return result
 
 
+def _audio_key(audio, rate):
+    return rate, audio.dtype.str, audio.shape, sha256(np.ascontiguousarray(audio)).digest()
+
+
+_SPEECH_BYTES = 12 * 1024 * 1024
+
+
+def _speech_post(rec, speech, sr):
+    """Reuse only raw speech inference on this job's own acoustic model.
+
+    A chorus may use the same take at different pitches and timings. The
+    phone path, rendered audio and listening checks are always computed anew.
+    Context-sensitive retry readers must see every invocation.
+    """
+    if not isinstance(rec, PhoneAligner) or speech.ndim != 1:
+        return rec.posterior(speech, sr)
+    cache = getattr(rec, "_speech_cache", None)
+    if cache is None:
+        cache = rec._speech_cache = OrderedDict()
+    key = _audio_key(speech, sr)
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key].copy()
+    post = rec.posterior(speech, sr)
+    if isinstance(post, np.ndarray) and 0 < post.nbytes <= _SPEECH_BYTES:
+        while cache and (len(cache) >= 96 or sum(x.nbytes for x in cache.values()) + post.nbytes > _SPEECH_BYTES):
+            cache.popitem(last=False)
+        cache[key] = post.copy()
+    return post
+
+
+def _held_tail_map(speech, sr, floor, x, anchors, guide, reliable, residual):
+    """Separate a short unvoiced attack from a sustained, periodic final vowel."""
+    if (not reliable[-1] or not reliable[:-1].any() or residual[-1] > -.240
+            or np.max(np.abs(residual[:-1][reliable[:-1]])) > .080):
+        return None
+    last = float(guide[-1, 0])
+    span = x[-1] - x[-2]
+    hold = anchors[-1] - last
+    if (not .160 <= span <= .450 or hold < .850 or hold <= 5*span
+            or not np.isclose(anchors[-1] - anchors[-2], 5*span, atol=.002)
+            or last <= anchors[-3] + .080):
+        return None
+    track = pm.Sound(speech, sr).to_pitch_ac(time_step=.005, pitch_floor=floor, pitch_ceiling=750)
+    offset = track.xs() - x[-2]
+    valid = (offset >= 0.) & (offset < span)
+    times = offset[valid]
+    voiced = (track.selected_array["frequency"][valid] > 0)
+    voiced &= track.selected_array["strength"][valid] >= .45
+    if not voiced.any():
+        return None
+    onset = int(np.argmax(voiced))
+    attack = float(times[onset])
+    if (not .035 <= attack <= .145 or span-attack < .120
+            or not voiced[onset:onset+6].all() or voiced[onset:].mean() < .90):
+        return None
+    # Preserve the attack at natural speed. The original fit and all other
+    # syllables keep their bounds. Only the measured, periodic nucleus can hold.
+    points = np.column_stack((x, anchors))
+    points[-2, 1] = last
+    points = np.insert(points, -1, [x[-2] + attack, last + attack], axis=0)
+    ratios = np.diff(points[:, 1]) / np.diff(points[:, 0])
+    if (not np.isfinite(points).all() or not np.isfinite(ratios).all()
+            or np.min(ratios) < .22-1e-6 or np.max(ratios[:-1]) > 5.00001 or ratios[-1] > 9.):
+        return None
+    return points
+
+
 def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, stable_noise=False,
               intonation_mix=0.):
     speech, sr = sf.read(take)
-    post = rec.posterior(speech, sr)
+    post = _speech_post(rec, speech, sr)
     align_speech = getattr(type(rec), "align_speech", None)
     spoken = align_speech(rec, speech, sr, phones, post) if align_speech else rec.align(post, phones)
     spoken_errors = phone_errors(phones, rec.decoded(post))
@@ -206,14 +284,27 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
             from parselmouth.praat import run
             run("random_initializeWithSeedUnsafelyButPredictably (1)")
 
-        def measure(y):
-            anchors = np.column_stack((x, y))
+        def measure(y, *, tail=None):
+            anchors = np.column_stack((x, y)) if tail is None else tail[0]
             if stable_noise:
                 # Praat randomizes unvoiced overlap-add pulses. Use reproducible
                 # pulses when comparing candidates on the recovered high contour.
                 from parselmouth.praat import run
                 run("random_initializeWithSeedUnsafelyButPredictably (1)")
             wave, rate = render_phrase(take, anchors, pitch, intonation_mix=intonation_mix, speech_floor=limit)
+            if tail is not None:
+                original = tail[1]
+                if wave.shape != original.shape or not np.isfinite(wave).all():
+                    return None
+                # Reuse the identical prefix. Fade between versions before
+                # the penultimate marker, where the two time maps still agree.
+                stop = round((anchors[-4, 1] - left - .015) * rate)
+                start = stop - round(.025 * rate)
+                if not 0 < start < stop < len(wave):
+                    return None
+                wave[:start] = original[:start]
+                gain = np.linspace(0., 1., stop-start)
+                wave[start:stop] = (1.-gain)*original[start:stop] + gain*wave[start:stop]
             post = rec.posterior(wave, rate)
             observed = rec.align(post, phones, left)
             decoded = phone_errors(phones, rec.decoded(post))
@@ -259,7 +350,7 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
         if (2 <= len(phones) <= 4 and metrics.get("blind_edits") == 0
                 and metrics["blind_exact"] == len(phones) and metrics["speech_phone_edits"] == 0
                 and metrics["matched"] >= max(2, 2*len(phones)/3) and not acceptable(metrics, guide_per)):
-            timing_retries.append((score, measure, metrics, best_y, best_good, best_residual))
+            timing_retries.append((score, measure, metrics, best_y, best_good, best_residual, wave))
         high_verifier = getattr(rec, "verify_high_register", None)
         # A short Mandarin line can lose one syllable in ASR at the guide's register.
         # The two additional blind recognizers must agree on every syllable.
@@ -286,7 +377,7 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
 
     # Both normal pitch trials failed. Move the inner anchors of the best
     # fully heard short line, never the phrase boundaries or the scoring clock.
-    _, measure, prior, anchors, reliable, residual = min(timing_retries, key=lambda item: item[0])
+    _, measure, prior, anchors, reliable, residual, original = min(timing_retries, key=lambda item: item[0])
     spread = np.ptp(residual[reliable])
     if spread <= .060:
         # Within three CTC frames of each other, preserve the syllable spacing.
@@ -306,6 +397,29 @@ def tune_line(rec, take, phones, guide, left, right, pitch, guide_per=0., *, sta
         return result
     candidate, _, good, corrected = checked
     metrics = candidate[2]
+    if (metrics["mean_error_ms"] > 100 and prior["mean_error_ms"] > 100
+            and reliable[-1] and good[reliable].all() and corrected[-1] < -.240
+            and metrics["blind_edits"] == 0 and metrics["blind_exact"] == len(phones)):
+        # One additional render, no new take. Do not feed synthetic anchors
+        # to the scorer or remove any of the original reliable landmarks.
+        try:
+            controls = _held_tail_map(speech, sr, prior["speech_pitch_floor_hz"], x,
+                                      anchors, guide, reliable, residual)
+            if controls is None:
+                return result
+            run("random_initializeWithSeedUnsafelyButPredictably (1)")
+            retry = measure(anchors, tail=(controls, original))
+        except (ValueError, pm.PraatError):
+            return result
+        if retry is None:
+            return result
+        candidate, _, good, corrected = retry
+        metrics = candidate[2]
+        if (abs(corrected[-1]) > .120 or metrics["p90_ms"] >= prior["p90_ms"]
+                or metrics["sung_phone_edits"] > 1 or candidate[0] >= prior["score"]
+                or np.max(np.abs(corrected[reliable][:-1])) > .100):
+            return result
+        mode = "held_vowel"
     # A lost landmark or a new mispronunciation must not lower the measured
     # error. Allow one CTC frame of jitter in the relative syllable spacing.
     if (not good[reliable].all() or metrics["blind_edits"] or metrics["blind_exact"] != len(phones)
@@ -441,7 +555,7 @@ def phrase_boundaries(src, origin, lines, rec, sequences):
     return cuts
 
 
-def phrase_windows(src, origin, lines, rec, sequences, language):
+def phrase_windows(src, origin, lines, rec, sequences, language, timing=None):
     # A marked instrumental break gives the previous release and next pickup
     # their own edges. Adjacent phrases still share the original acoustic cut.
     windows = []
@@ -451,7 +565,11 @@ def phrase_windows(src, origin, lines, rec, sequences, language):
         if end < len(lines) and not separate_phrase(lines[end-1], lines[end]):
             continue
         run, phones = lines[start:end], sequences[start:end]
-        cuts = phrase_boundaries(src, origin, run, rec, phones)
+        cuts = timing.cuts(start, run) if timing is not None else None
+        if cuts is None:
+            cuts = phrase_boundaries(src, origin, run, rec, phones)
+            if timing is not None:
+                timing.remember(start, cuts)
         if language == "ja":
             found = repeated_phrase_context(src, origin, run, rec, phones, cuts)
             repeated.update((start+i, context) for i, context in found.items())
@@ -460,6 +578,18 @@ def phrase_windows(src, origin, lines, rec, sequences, language):
         windows.extend(zip(edges, edges[1:]))
         start = end
     return windows, repeated
+
+
+def timing_for_guide(base, vocals, source, src, origin, lines, rec, sequences, language):
+    """Reuse a verified guide's cuts across retries, keys and voice choices."""
+    from line_resume import GuideCuts
+
+    timing = GuideCuts.for_stem(base, vocals, source, origin, lines, sequences, language)
+    if timing is None:
+        return phrase_windows(src, origin, lines, rec, sequences, language)
+    result = phrase_windows(src, origin, lines, rec, sequences, language, timing)
+    timing.publish()
+    return result
 
 
 def aligner(base, language):
@@ -539,6 +669,643 @@ def recognize_high_register(rec, signal, rate, phones, post):
     return slower[np.clip(frames, 0, len(slower)-1)], marks
 
 
+def _short_ja_context(rec, src, first, signal, phones):
+    """Two independent time scales must locate the same phones in a short high line."""
+    rate = src.samplerate
+    span, total = len(signal) / rate, len(phones)
+    if not (4 <= total <= 12 and .35 <= span <= 1.6):
+        return None
+    f0 = pm.Sound(signal, rate).to_pitch_ac(time_step=.01, pitch_floor=75, pitch_ceiling=900)
+    hz = f0.selected_array["frequency"]
+    if (hz > 0).sum() < 10 or np.median(hz[hz > 0]) < 310:
+        return None
+    checks = []
+    for semitones in (-3, -4):
+        sr = round(rate * 2 ** (semitones / 12))
+        pad = round(.12 * sr)
+        if first < pad or first + len(signal) + pad > len(src):
+            return None
+        src.seek(first - pad)
+        context = src.read(len(signal) + 2 * pad, always_2d=True).mean(axis=1)
+        # Remove the recognizer padding and context before aligning. They
+        # inform recognition but cannot contribute any landmarks of their own.
+        offset = .0125 + .12 - pad / sr
+        count = math.ceil((len(signal) / sr - offset) / .02)
+        post = rec.posterior(context, sr)[16:16+count]
+        heard = rec.decoded(post)
+        errors = phone_errors(phones, heard)
+        if errors["edits"] > .45 * total or errors["exact"] < .55 * total:
+            return None
+        try:
+            marks = rec.align(post, phones, origin=.2 + offset - .0125)
+        except ValueError:
+            return None
+        marks[:, 0] *= sr / rate
+        checks.append((marks, heard))
+    (a, first_decode), (b, second_decode) = checks
+    shared = (a[:, 1] > .12) & (b[:, 1] > .12)
+    if (shared.sum() < .55 * total or not shared[:(total + 2)//3].any()
+            or not shared[-((total + 2)//3):].any()
+            or np.max(abs(a[shared, 0] - b[shared, 0])) > .07
+            or phone_errors(first_decode, second_decode)["edits"] > .35 * total):
+        return None
+    marks = np.column_stack(((a[:, 0] + b[:, 0]) * .5, np.minimum(a[:, 1], b[:, 1])))
+    return marks, first_decode
+
+
+def _ja_stereo_views(stereo, rate):
+    """Recognition-only panning masks. Do not use separated waveforms in the mix."""
+    from scipy.signal import stft, istft
+    left, right = stereo.T
+    size = round(.040 * rate) // 2 * 2
+    options = dict(nperseg=size, noverlap=size - size//4)
+    lspec = stft(left, rate, **options)[2]
+    rspec = stft(right, rate, **options)[2]
+    pan = 20 * np.log10((1e-8 + abs(lspec)) / (1e-8 + abs(rspec)))
+    for spectrum, sign in ((lspec, 1), (rspec, -1)):
+        mask = 1 / (1 + np.exp(np.clip(1 - sign * pan / 1.2, -60, 60)))
+        yield istft(spectrum * mask, rate, **options)[1][:len(left)]
+    yield stereo.mean(axis=1)
+
+
+def _ja_joint_marks(rec, views, span, phones, shift=0.):
+    """Align on a common clock. Only independently supported peaks can be anchors."""
+    grid = .0125 + .02 * np.arange(math.ceil((span - .0125) / .02))
+    blank = rec.vocab["PAD"]
+    observations = []
+    for scale, post in views:
+        index = np.rint((grid / scale + .1875) / .02).astype(int)
+        if index.min() < 0 or index.max() >= len(post):
+            return None
+        # Exclude the part belonging to another phrase *before* decoding.
+        # Check both clocks: nearest-frame resampling can move a peak over
+        # the boundary even though the nominal grid point is still inside.
+        time = (-.1875 + .02*index)*scale + shift
+        outside = (time < 0) | (time >= span) | (grid + shift < 0) | (grid + shift >= span)
+        evidence = np.exp(post[index])
+        evidence[outside] = 0.
+        evidence[outside, blank] = 1.
+        observations.append(evidence)
+    stack = np.stack(observations)
+    # posterior() already folds silence and pauses into blank. Every phone
+    # may come from either side, but a weak isolated peak cannot beat silence.
+    for label in ("sil", "pau", "SOS", "EOS"):
+        if label in rec.vocab:
+            stack[:, :, rec.vocab[label]] = 0.
+    merged = stack.max(axis=0)
+    merged[:, blank] = np.maximum(.25, stack[:, :, blank].min(axis=0))
+    merged /= merged.sum(axis=1, keepdims=True)
+    post = np.log(np.maximum(merged, 1e-20))
+    heard = rec.decoded(post)
+    errors = phone_errors(phones, heard)
+    total = len(phones)
+    if errors["exact"] < .50 * total or errors["edits"] > .60 * total:
+        return None
+    try:
+        marks = rec.align(post, phones, origin=.2)
+    except ValueError:
+        return None
+    scales = np.array([scale for scale, _ in views])
+    groups = [scales == s for s in np.unique(scales)]
+    if len(groups) != 2:
+        return None
+    for i, phone in enumerate(phones):
+        j = round((marks[i, 0] - .0125) / .02)
+        # Preserve the weaker observation and never count a single-view peak.
+        peaks = stack[:, max(0, j-2):j+3, rec.vocab[phone]].max(axis=1)
+        # A channel and the downmix containing it are not independent
+        # time scales. Cap confidence by the weaker rate's best evidence.
+        marks[i, 1] = min(marks[i, 1], *(peaks[g].max() for g in groups))
+        if marks[i, 0] + shift < 0 or marks[i, 0] + shift >= span:
+            marks[i, 1] = 0.
+    hit = marks[:, 1] > .12
+    third = (total + 2) // 3
+    if (hit.sum() < .50 * total or not hit[:third].any()
+            or not hit[-third:].any() or np.ptp(marks[hit, 0]) < .60 * span):
+        return None
+    return marks, heard
+
+
+def _repeat_ja_stereo(rec, src, first, signal, phones, initial, prior):
+    """Use the earlier take as eligibility evidence, never as a timing template."""
+    n, rate = len(phones), src.samplerate
+    span = len(signal) / rate
+    if not (6 <= n <= 24 and .5 <= span <= 3 and getattr(src, "channels", 0) == 2):
+        return None
+    if not any(entry.get("phones") == n and entry.get("speech_per", 1.) <= .20
+               and entry.get("sung_per", 1.) <= .25 and entry.get("matched", 0) >= .65*n
+               and .65*span <= entry["end"] - entry["start"] <= 1.4*span
+               for entry in prior):
+        return None
+    src.seek(first)
+    audio = src.read(len(signal), always_2d=True)
+    if audio.shape != (len(signal), 2) or not np.isfinite(audio).all():
+        return None
+    level = np.mean(audio**2)
+    if level < 1e-5 or np.mean((audio[:, 0] - audio[:, 1])**2) < .08*level:
+        return None
+    speeds = (round(rate*.90), round(rate*2**(-4/12)))
+    # Evaluate native frames. A short peak can fall between two rounded
+    # resampling indices and change the decode after a one-sample shift.
+    paths = []
+    for sr in speeds:
+        count = math.ceil((len(signal)/sr - .0125) / .02)
+        for channel, ch in enumerate(audio.T):
+            post = rec.posterior(np.ascontiguousarray(ch), sr)[10:10+count]
+            try:
+                marks = rec.align(post, phones, origin=.2)
+            except ValueError:
+                continue
+            marks[:, 0] *= sr/rate
+            paths.append((sr, channel, marks, rec.decoded(post)))
+    for sr, channel, marks, heard in paths:
+        errors = phone_errors(phones, heard)
+        if errors["exact"] < .50*n or errors["edits"] > .60*n:
+            continue
+        candidate = marks.copy()
+        checked = np.zeros(n)
+        rates = np.zeros(n, dtype=bool)
+        sides = np.zeros(n, dtype=bool)
+        for other, side, m, _ in paths:
+            if sr == other and side == channel:
+                continue
+            close = abs(marks[:, 0] - m[:, 0]) <= .05
+            checked = np.maximum(checked, np.where(close, m[:, 1], 0.))
+            if other != sr:
+                rates |= close & (m[:, 1] > .12)
+            if side != channel:
+                sides |= close & (m[:, 1] > .12)
+        candidate[:, 1] = np.minimum(checked, marks[:, 1])
+        hit = candidate[:, 1] > .12
+        shared = hit & (initial[:, 1] > .12)
+        if (hit.sum() >= .50*n and (hit & rates).sum() >= .35*n
+                and (hit & sides).sum() >= .35*n and hit[:(n+2)//3].any()
+                and np.ptp(marks[hit, 0]) > .55*span and shared.sum() >= max(2, .30*n)
+                and np.max(abs(marks[shared, 0]-initial[shared, 0])) <= .07):
+            return candidate, heard
+    return None
+
+
+def _ja_stereo_witness(rec, src, origin, lo, hi, phones):
+    """Pool channel probabilities twice with different amounts of acoustic context."""
+    rate = src.samplerate
+    hop = round(.02 * rate)
+    start, stop = round((lo - origin)*rate), round((hi - origin)*rate)
+    if hop * 50 != rate or start < 8*hop or stop + 5*hop > len(src):
+        return None
+    frames = math.ceil(((stop-start)/rate - .0125) / .02)
+    n = len(phones)
+    paths = []
+    for before in (8, 3):
+        size = stop - start + (before + 5)*hop
+        src.seek(start-before*hop)
+        stereo = src.read(size, always_2d=True)
+        if stereo.shape != (size, 2) or not np.isfinite(stereo).all():
+            return None
+        idx = 10 + before
+        left, right = [rec.posterior(np.ascontiguousarray(y), rate)[idx:idx+frames]
+                       for y in stereo.T]
+        try:
+            paths.append(rec.align(np.logaddexp(left, right) - np.log(2), phones, origin=.2))
+        except ValueError:
+            return None
+    a, b = paths
+    joint = np.minimum(a[:, 1], b[:, 1])
+    joint[abs(a[:, 0]-b[:, 0]) > .040001] = 0
+    hit = joint > .12
+    vowels = np.array([p in ("a", "e", "i", "o", "u") for p in phones])
+    half = n // 2
+    if (hit.sum() < .45*n or min(hit[:half].sum(), hit[-half:].sum()) < 2
+            or min((hit & vowels).sum(), (hit & ~vowels).sum()) < 2
+            or np.ptp(a[hit, 0]) < .50 * (hi-lo)):
+        return None
+    # Avoid matching only a shared suffix, or only one half of a short repeat.
+    geo = np.exp(np.log(np.maximum(1e-20, np.stack((a[:, 1], b[:, 1])))).mean())
+    if not np.isfinite(geo) or geo < (.06 if n >= 14 else .04):
+        return None
+    if n < 14:
+        if n % 2 or phones[:half] != phones[half:]:
+            return None
+        pairs = hit[:half] & hit[half:]
+        if not (pairs & vowels[:half]).any() or not (pairs & ~vowels[:half]).any():
+            return None
+        period = (a[half:, 0] - a[:half, 0])[pairs]
+        if np.ptp(period) > .07 or not .22 <= np.median(period) <= .8:
+            return None
+    return np.column_stack(((a[:, 0]+b[:, 0])*.5, joint))
+
+
+def _late_ja_stereo(rec, src, origin, phones, begin, end, t0, t1, limit, initial, last_lag):
+    """Recover a panned late entry only after the normal downmix was rejected."""
+    span, rate = end - begin, src.samplerate
+    if not (8 <= len(phones) <= 24 and .70 <= span <= 2. and getattr(src, "channels", 0) == 2):
+        return None
+    active = (initial[:, 1] > .12) & (initial[:, 0] >= 0) & (initial[:, 0] < t1-t0)
+    delays = []
+    if last_lag:
+        delays.append(last_lag)
+    if active.sum() >= 3:
+        delta = initial[:, 0] + (t0 - begin) - (np.arange(len(phones))+.5)*span/len(phones)
+        lag = round(np.average(delta[active], weights=initial[active, 1])/.02)
+        delays.extend(s * .02 for s in (lag, lag-1, lag+1) if 6 <= s <= 18)
+    for lag in dict.fromkeys(delays):
+        lo, hi = begin + lag, end + lag
+        if lo + 1e-6 < t0 or hi > min(t1 + .4, limit) or lo > end - .3:
+            continue
+        src.seek(round((lo-origin)*rate))
+        audio = src.read(round(span*rate), always_2d=True)
+        if len(audio) != round(span*rate) or not np.isfinite(audio).all():
+            continue
+        level = np.mean(audio ** 2)
+        if level < 1e-5 or np.mean((audio[:, 0] - audio[:, 1]) ** 2) < .08 * level:
+            continue
+        witness = _ja_stereo_witness(rec, src, origin, lo, hi, phones)
+        if witness is None:
+            continue
+        for shift in (-.08, .04):
+            first = round((lo + shift - origin)*rate)
+            if first < 0 or first + len(audio) > len(src):
+                continue
+            src.seek(first)
+            context = src.read(len(audio), always_2d=True)
+            try:
+                waves = list(_ja_stereo_views(context, rate))
+            except ImportError:
+                return None
+            speeds = (rate, round(rate * 2 ** (-4/12)))
+            views = [(sr/rate, rec.posterior(wave, sr)) for sr in speeds for wave in waves]
+            result = _ja_joint_marks(rec, views, span, phones, shift)
+            if result is None:
+                continue
+            marks, heard = result
+            marks[:, 0] += shift
+            marks[(marks[:, 0] < 0) | (marks[:, 0] >= span), 1] = 0.
+            same = abs(witness[:, 0] - marks[:, 0]) <= .06
+            shared = same & (marks[:, 1] > .12) & (witness[:, 1] > .12)
+            if shared.sum() < .25 * len(phones):
+                continue
+            # Keep the independently confirmed, monotonic timing path. Add an
+            # anchor only when both time estimates agree and it fits the cut.
+            # A zero refers to contradictory time estimates, not weak evidence.
+            good = same & (marks[:, 1] > .12) & (witness[:, 1] > 0)
+            witness[good, 1] = np.maximum(witness[good, 1], marks[good, 1])
+            return lo, hi, audio.mean(axis=1), witness, heard, lag
+    return None
+
+
+def _ja_upper_contour(signal, rate, f0):
+    """Resolve subharmonics only where a higher track has real spectral support."""
+    time = f0.xs()
+    raw = f0.selected_array["frequency"]
+    live = raw > 0
+    if live.sum() < 20 or (raw >= 310).sum() < .18 * live.sum():
+        return None
+    high = pm.Sound(signal, rate).to_pitch_ac(time_step=.005, pitch_floor=265, pitch_ceiling=900)
+    j = np.clip(np.rint((time - high.x1) / high.dx).astype(int), 0, high.n_frames - 1)
+    top = high.selected_array["frequency"][j]
+    confidence = high.selected_array["strength"][j]
+    ratio = np.rint(top / np.maximum(raw, 1))
+    agree = np.abs(12 * np.log2(np.maximum(top, 1) / np.maximum(raw * ratio, 1)))
+    test = live & (ratio >= 2) & (ratio <= 4) & (top > 300) & (confidence > .55) & (agree < .75)
+    if test.sum() < 3:
+        return None
+    # A singer with a weak fundamental can still have strong odd harmonics.
+    # Require both the low fundamental and its non-shared harmonics to be weak.
+    off = np.arange(-round(.021*rate), round(.021*rate))
+    window = np.hanning(len(off))
+    spectral = np.zeros_like(live)
+    ids = np.flatnonzero(test)
+    for at in range(0, len(ids), 64):
+        ii = ids[at:at+64]
+        centers = np.rint(time[ii]*rate).astype(int)
+        frames = signal[np.clip(centers[:, None] + off, 0, len(signal)-1)] * window
+
+        def power(freq):
+            return abs(np.sum(frames * np.exp((2j*np.pi/rate)*freq[:, None]*off), axis=1))
+
+        up = power(top[ii])
+        down = power(raw[ii])
+        odd = power(raw[ii] * np.where(ratio[ii] == 2, 3, 2))
+        good = (up > 3 * down + 1e-5) & (up > 2 * odd)
+        spectral[ii[good]] = True
+    # Correct whole low runs or leave them alone. Per-frame switching
+    # between competing registers can create the very cracks being fixed.
+    low = live & (raw < 275)
+    cleaned = raw.copy()
+    fixed = 0
+    for a, b in np.flatnonzero(np.diff(np.r_[0, low, 0])).reshape(-1, 2):
+        if b - a < 3:
+            continue
+        sl = slice(a, b)
+        valid = (top[sl] >= 295) & (confidence[sl] > .46)
+        supported = test[sl] & spectral[sl]
+        if valid.mean() < .50 or supported.mean() < .40 or supported.sum() < 3:
+            continue
+        if (supported.sum() < .56 * test[sl].sum() or
+                np.ptp(np.percentile(np.log2(top[sl][valid]), [10,90])) > .55):
+            continue
+        use = valid & (ratio[sl] >= 2) & (ratio[sl] <= 4) & (agree[sl] < 1.1)
+        if not use.any():
+            continue
+        # Preserve the original timing of high notes, ignoring brief gaps
+        # rather than interpolating through a spurious subharmonic.
+        if np.any(np.diff(np.r_[-1, np.flatnonzero(use), b-a]) > 20):
+            continue
+        cleaned[sl] = top[sl]
+        live[sl] = use
+        fixed += int(use.sum())
+    if not fixed:
+        return None
+    if (np.sum(abs(np.diff(np.log2(cleaned[live]))) > .55)
+            >= np.sum(abs(np.diff(np.log2(raw[raw > 0]))) > .55)):
+        return None
+    return (time[live], cleaned[live]), fixed
+
+
+class _JaContextListener:
+    """Only the recognizer hears the neutral context. Rendering reads the original take."""
+
+    def __init__(self, rec, context, rate):
+        self.rec = rec
+        self.align = rec.align
+        self.decoded = rec.decoded
+        self.context = context[:round(rate*1.7)]
+        self.vocab = rec.vocab
+        self.rate = rate
+
+    def posterior(self, waveform, rate):
+        level = abs(waveform)
+        active = np.flatnonzero(level > max(.002, np.percentile(level, 99)*.045))
+        if not len(active):
+            raise ValueError("念词中没有可复核的发音。")
+        # Trim only the recognition copy's trailing silence. Retain the
+        # initial time origin and a guard gap before any reference audio.
+        original = waveform[:active[-1] + round(.06*self.rate)]
+        probe = np.concatenate((original, np.zeros(round(.08*self.rate)), self.context))
+        post = self.rec.posterior(probe, rate)
+        stop = 10 + math.ceil((len(original)/rate - .0125)/.02)
+        return post[:stop].copy()
+
+
+def _repeat_core(phones):
+    # A short kana interjection can consist entirely of long CVV repeats.
+    # The duplicate vowel carries length, so preserve it in the CTC path.
+    if not 9 <= len(phones) <= 21 or len(phones) % 3:
+        return False
+    c, v, length = phones[:3]
+    return (c not in ("a", "i", "u", "e", "o", "cl", "N")
+            and v == length and v in ("a", "i", "u", "e", "o")
+            and all(p == phones[i % 3] for i, p in enumerate(phones)))
+
+
+def _ja_contexts(rec, base, take_source, voice, previous, phones):
+    used = set()
+    excerpts = []
+    for prior in previous:
+        h = prior.get("fish_take_sha256")
+        text = prior.get("fish_text")
+        if (not h or h in used or not text or not 8 <= prior.get("phones", 0) <= 24
+                or prior.get("speech_per", 1.) > .10 or prior.get("sung_per", 1.) > .25
+                or prior.get("matched", 0) < .60 * prior["phones"]):
+            continue
+        try:
+            spoken = rec.sequence(text)
+            if any(spoken[i:i+2] == phones[:2] for i in range(len(spoken)-1)):
+                continue
+            path, fresh = take_source(base, text, "ja", voice_id=voice, cache_only=True)
+            if fresh or file_key(path) != h:
+                continue
+            with sf.SoundFile(path) as src:
+                if src.samplerate != RATE or src.channels != 1:
+                    continue
+                signal = src.read(round(1.7 * RATE))
+            if len(signal) < .6*RATE or not np.isfinite(signal).all() or np.max(abs(signal)) < .01:
+                continue
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if any(np.array_equal(signal, old) for old in excerpts):
+            continue
+        excerpts.append(signal)
+        used.add(h)
+        yield _JaContextListener(rec, signal, RATE)
+        if len(used) >= 4:
+            break
+
+
+def _ja_repeat_observation(reader, audio, phones, origin):
+    post = reader.posterior(audio, RATE)
+    decoded = reader.decoded(post, 10)
+    observed = reader.align(post[10:], phones, origin+.2)
+    metrics = phone_errors(phones, decoded)
+    syllables = [i for i in range(len(phones)) if i%3 != 2]
+    # Check each consonant and vowel, not just an aggregate edit score.
+    # The independently measured holds are checked against the current line.
+    compact = [p for p, _ in itertools.groupby(decoded)]
+    core = [phones[i] for i in syllables]
+    return observed, metrics, compact == core
+
+
+def _ja_hold_lengths(sound, starts, vowels):
+    """Measure sustained voicing, including the last vowel before the release."""
+    period = float(np.median(np.diff(starts)))
+    needed = float(np.clip(.43*period, .085, .15))
+    pitch = pm.Sound(sound, RATE).to_pitch_ac(time_step=.005, pitch_floor=75, pitch_ceiling=900)
+    live = pitch.selected_array["frequency"] > 0
+    t = pitch.xs()
+    width = round(.005*RATE)
+    rms = np.sqrt((sound[:(len(sound)//width)*width].reshape(-1, width)**2).mean(axis=1))
+    if not len(rms) or not np.isfinite(rms).all() or len(vowels) != len(starts):
+        return None
+    energy = rms[np.minimum(len(rms)-1, (t*RATE/width).astype(int))]
+    live &= energy > max(.0015, .09*np.percentile(rms, 92))
+    lengths = []
+    for vowel, next_onset in zip(vowels, np.r_[starts[1:], len(sound)/RATE]):
+        stop = min(next_onset-.01, vowel+needed+.045)
+        section = live[(t >= vowel) & (t < stop)]
+        if (section.sum()*.005 < needed or section.mean() < .72
+                or not np.any(section[math.floor((needed-.02)/.005):])):
+            return None
+        lengths.append(round(5*int(section.sum())))
+    return lengths
+
+
+def _verify_repeat_pair(first, other, phones, guide, left, right, speech, wave):
+    # One complete unforced reading plus a second, independent context.
+    # Require two time estimates for every onset and vowel, including the
+    # last one. No out-of-line emission can rescue a missing syllable.
+    core = np.arange(len(phones)) % 3 != 2
+    checks = []
+    sustained = []
+    for sound, start, floor in ((speech, 0., .12), (wave, left, .24)):
+        a, x, complete_a = _ja_repeat_observation(first, sound, phones, start)
+        b, y, complete_b = _ja_repeat_observation(other, sound, phones, start)
+        if not (complete_a or complete_b):
+            return None
+        if (min(x["exact"], y["exact"]) < .55*len(phones) or max(x["edits"], y["edits"]) > .45*len(phones)
+                or np.min(np.minimum(a[core, 1], b[core, 1])) <= floor
+                or np.max(abs(a[core, 0] - b[core, 0])) > .05):
+            return None
+        times = np.maximum(a[core, 0], b[core, 0])
+        if np.any(times < start) or np.any(times >= start + len(sound)/RATE):
+            return None
+        # A missed repeat cannot hide in a single prolonged vowel.
+        if np.min(np.diff(times[::2])) < .105:
+            return None
+        lengths = _ja_hold_lengths(sound, times[::2]-start, times[1::2]-start)
+        if not lengths:
+            return None
+        sustained.append(lengths)
+        checks.append((a, b, x, y))
+    spoken, spoken2, sx, sy = checks[0]
+    heard, heard2, hx, hy = checks[1]
+    weights = np.sqrt(np.minimum(spoken[:, 1], spoken2[:, 1]) * guide[:, 1])
+    keep = core & (weights > .14) & (guide[:, 0] > left+.006) & (guide[:, 0] < right-.006)
+    if keep.sum() < .40*len(phones):
+        return None
+    error = np.maximum(abs(heard[keep, 0]-guide[keep, 0]), abs(heard2[keep, 0]-guide[keep, 0]))
+    if np.max(error) > .12:
+        return None
+    return dict(speech_phone_edits=max(sx["edits"], sy["edits"]),
+                speech_phone_exact=min(sx["exact"], sy["exact"]),
+                sung_phone_edits=max(hx["edits"], hy["edits"]),
+                sung_phone_exact=min(hx["exact"], hy["exact"]),
+                matched=int(keep.sum()), mean_error_ms=round(1000*float(np.average(error, weights=weights[keep]))),
+                p90_ms=round(1000*float(np.quantile(error, .90))),
+                repeat_contexts=2, verified_repeats=len(phones)//3,
+                shortest_voiced_hold_ms=min(sustained[1]))
+
+
+def _ja_retry_repeats(rec, base, trace, voice, previous, take, phones, marks, left, right, pitch, guide_per):
+    if take is None or not _repeat_core(phones) or not .45 <= right-left <= 3.:
+        return None
+    speech, rate = sf.read(take)
+    if rate != RATE or speech.ndim != 1 or not .4 <= len(speech)/rate <= 5. or not np.isfinite(speech).all():
+        return None
+    contexts = list(_ja_contexts(rec, base, trace, voice, previous, phones))
+    if len(contexts) < 2:
+        return None
+    for first in contexts:
+        try:
+            result = tune_line(first, take, phones, marks, left, right, pitch,
+                               guide_per, stable_noise=True)
+            score, wave, metrics = result
+            if not acceptable(metrics, guide_per) or not np.isfinite(wave).all():
+                continue
+            for other in contexts:
+                if other is first:
+                    continue
+                heard = _verify_repeat_pair(first, other, phones, marks, left, right, speech, wave)
+                if heard is None:
+                    continue
+                fresh = dict(metrics, **heard)
+                fresh.update(speech_per=round(heard["speech_phone_edits"]/len(phones), 4),
+                             sung_per=round(heard["sung_phone_edits"]/len(phones), 4))
+                if acceptable(fresh, guide_per):
+                    return score, wave, fresh
+        except (ValueError, pm.PraatError):
+            continue
+    return None
+
+
+def _ja_extend_repeat(rec, src, origin, windows, sequences, index, lines, original_start,
+                      initial, passed, base, trace, voice, transpose):
+    """After all takes failed, test for a clipped release in a fast refrain."""
+    if (not passed or index+1 >= len(lines) or separate_phrase(lines[index], lines[index+1])):
+        return None
+    phones, following = sequences[index:index+2]
+    n, rate = len(phones), src.samplerate
+    t0, cut = windows[index]
+    next_start, next_end = windows[index+1]
+    if (not 8 <= n <= 26 or not .50 <= cut-t0 <= 2.5 or next_start != cut
+            or not .4 <= next_end-cut <= 8 or original_start != t0
+            or (initial[-(n//3):, 1] > .12).any()):
+        return None
+
+    def read(a, b):
+        src.seek(round((a-origin)*rate))
+        return src.read(round((b-a)*rate), always_2d=True).mean(axis=1)
+
+    # The next phrase must have independent evidence of a late attack.
+    try:
+        next_marks = rec.align(rec.posterior(read(cut, next_end), rate), following)
+    except ValueError:
+        return None
+    next_hit = (next_marks[:, 1] > .12) & (next_marks[:, 0] >= 0)
+    if next_hit.sum() < .50*len(following):
+        return None
+    # A weak unvoiced consonant can precede the first recognized vowel.
+    # Reserve its full onset, and require two following confirmations.
+    first = int(np.flatnonzero(next_hit)[0])
+    if first > 1 or next_marks[first, 1] < .30:
+        return None
+    if first and (next_marks[1, 0]-next_marks[0, 0] > .05
+                  or len(following) < 3 or next_marks[2, 1] < .30):
+        return None
+    room = min(.42, next_marks[0, 0] - .12, .30*(next_end-cut))
+    extra = math.floor((room + 1e-6)/.02) * .02
+    if extra < .18:
+        return None
+
+    # Both cuts precede the next attack. Verify that the additional
+    # landmarks fall beyond the old cut at the same time in both decodes.
+    checks = []
+    for more in (extra-.06, extra):
+        audio = read(t0, cut + more)
+        post = rec.posterior(audio, rate)
+        frames = math.ceil((len(audio)/rate - .0125)/.02)
+        inside = post[10:10+frames]
+        try:
+            marks = rec.align(inside, phones, origin=.2)
+        except ValueError:
+            return None
+        decoded = phone_errors(phones, rec.decoded(inside))
+        if decoded["exact"] < .50*n or decoded["edits"] > .50*n:
+            return None
+        checks.append((audio, marks, decoded))
+    audio, marks, errors = checks[0]
+    other = checks[1][1]
+    same = abs(marks[:, 0]-other[:, 0]) <= .05
+    hit = (marks[:, 1] > .12) & (other[:, 1] > .12) & same
+    shared = hit & (initial[:, 1] > .12)
+    if (hit.sum() < max(.55*n, (initial[:, 1] > .12).sum()+2) or shared.sum() < .35*n
+            or np.max(abs(marks[shared, 0]+t0-initial[shared, 0])) > .065
+            or not (hit & (marks[:, 0]+t0 > cut+.005)).any()):
+        return None
+    # Preserve original confidence for the first fit. Only the supported
+    # timing changes go into the final, separately recognized take.
+    marks[~same, 1] = 0.
+    a, b = edges(audio, rate, marks)
+    if b+t0 <= cut or b+t0 > cut+extra:
+        return None
+    left, right = t0+a, t0+b
+    marks[:, 0] += t0
+    per = errors["edits"]/n
+    f0 = pm.Sound(audio, rate).to_pitch_ac(time_step=.005, pitch_floor=75, pitch_ceiling=900)
+    hz = f0.selected_array["frequency"]
+    voice_on = hz > 0
+    pitch = transpose_pitch((f0.xs()[voice_on] + t0, hz[voice_on]), transpose)
+    chosen = None
+    for entry in passed:
+        if (entry.get("phones") != n or entry.get("speech_per", 1.) > .25
+                or entry.get("matched", 0) < .4*n or not entry.get("fish_take_sha256")):
+            continue
+        text = entry["fish_text"]
+        try:
+            take, fresh = trace(base, text, "ja", voice_id=voice, cache_only=True)
+            if fresh or file_key(take) != entry["fish_take_sha256"]:
+                continue
+            score, wave, metrics = tune_line(rec, take, phones, marks, left, right, pitch,
+                                            per, stable_noise=True)
+        except (ValueError, RuntimeError, OSError, pm.PraatError):
+            continue
+        if acceptable(metrics, per) and (chosen is None or score < chosen[0]):
+            metrics.update(reused_take=True, confirmed_tail_phones=int(hit.sum()))
+            chosen = (score, wave, metrics, text, take)
+    if chosen is None:
+        return None
+    return chosen, left, right, errors, per
+
+
 def render_scored_line(base, rec, src, origin, cue, phones, candidates, voice_id, take_source=None,
                        *, transpose_semitones=0):
     from score_guide import tune_score_line
@@ -587,15 +1354,113 @@ def _expanded_rhythm(template, begin, end, origin, duration):
     return np.column_stack((times, np.full(len(times), .18), np.ones(len(times))))
 
 
+class _NextGuide:
+    """Use a network wait for the next cut and then this line's mix guide.
+
+    Fish I/O stays serial on the calling thread. Never predict a future
+    request, modify a trace, or run the shared recognizer concurrently.
+    """
+
+    def __init__(self):
+        self.pool = None
+        self.ready = None
+        self.mix = {}
+        self.mix_bytes = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+        self.ready = None
+
+    def _prepare(self, done, src, rec, origin, index, window, mix):
+        # A local cache hit normally completes before this grace period.
+        if done.wait(.04):
+            return None
+        rate, pos = src.samplerate, src.tell()
+        ready = None
+        try:
+            if window is not None:
+                a, b = window
+                src.seek(round((a-origin)*rate))
+                audio = src.read(round((b-a)*rate), always_2d=True).mean(axis=1)
+                if not done.is_set() and len(audio):
+                    ready = index, _audio_key(audio, rate), rec.posterior(audio, rate)
+            # The mix uses different padding. Only anticipate unchanged PCM
+            # inputs and only if we're still waiting on this same Fish call.
+            if mix is not None and not done.is_set() and self.mix_bytes < 8*1024*1024:
+                offset, lo, hi = mix
+                src.seek(round(offset*rate) + round(lo*rate))
+                x = src.read(round(hi*rate) - round(lo*rate), always_2d=True).mean(axis=1)
+                if len(x) and np.max(np.abs(x)) >= .0002 and not done.is_set():
+                    key = _audio_key(x, rate)
+                    if key not in self.mix:
+                        post = rec.posterior(x, rate)
+                        if self.mix_bytes + post.nbytes <= 8*1024*1024:
+                            self.mix[key] = post.copy()
+                            self.mix_bytes += post.nbytes
+        finally:
+            src.seek(pos)
+        return ready
+
+    @contextmanager
+    def during_take(self, src, rec, origin, index, window, mix=None):
+        if window is not None and not .10 <= window[1] - window[0] <= 6.:
+            window = None
+        if mix is not None and (src.samplerate != RATE or src.subtype not in ("PCM_16", "PCM_24")
+                                or not .10 <= mix[2] - mix[1] <= 6.):
+            mix = None
+        if window is None and mix is None:
+            yield
+            return
+        done = Event()
+        try:
+            if self.pool is None:
+                self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guide")
+            pending = self.pool.submit(self._prepare, done, src, rec, origin, index, window, mix)
+        except RuntimeError:
+            # A system without a thread slot can still render in order.
+            done.set()
+            yield
+            return
+        try:
+            yield
+        finally:
+            done.set()
+            # Join even on a failed take. All other accesses to src and rec
+            # take place outside this context, including retries.
+            try:
+                self.ready = pending.result()
+            except Exception:
+                # The ordinary synchronous path will check this window later.
+                self.ready = None
+
+    def posterior(self, rec, index, audio, rate):
+        ready, self.ready = self.ready, None
+        # Release recovery can move the boundary after the speculative read.
+        if ready is not None and ready[:2] == (index, _audio_key(audio, rate)):
+            return ready[2]
+        return rec.posterior(audio, rate)
+
+
 def sing(base, vocals, origin, lines, start, seconds, destination, readings=None, language="ja",
          progress=None, *, voice_id=DEFAULT_VOICE, score_cues=None, resume_source=None,
-         transpose_semitones=0, plan_key=None):
+         transpose_semitones=0, plan_key=None, prepare_dynamics=False):
     validate_transposition(transpose_semitones)
     if plan_key is not None and (transpose_semitones or not callable(plan_key)):
         raise ValueError("请使用自动选调函数或指定固定移调量，不能同时使用两种方式。")
     if progress:
         progress("tuning", 0, len(lines))
-    rec = aligner(base, language)
+    if prepare_dynamics:
+        # The worker renders one order under one model lease. Reuse this
+        # instance for dynamics, then clear it before the polish subprocess.
+        from dynamics_marks import _model
+        rec = _model(base, language)
+        rec._mix_post = {}
+    else:
+        rec = aligner(base, language)
     out = np.zeros(round(seconds * RATE))
     requests = 0
     report = []
@@ -610,7 +1475,7 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
             passed_takes.setdefault(words, {})[key] = entry
 
     resume = None
-    with sf.SoundFile(vocals) as src:
+    with sf.SoundFile(vocals) as src, _NextGuide() as ahead:
         rate = src.samplerate
         if language == "zh":
             choices = [(words, [words]) for _, _, words in lines]
@@ -622,7 +1487,9 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                 sequences.append(rec.sequence(target))
             except ValueError as exc:
                 raise ValueError(f"{begin:.2f} 秒的歌词无法对齐。{exc}") from exc
-        windows, repeated = phrase_windows(src, origin, lines, rec, sequences, language)
+        windows, repeated = timing_for_guide(
+            base, vocals, resume_source, src, origin, lines, rec, sequences, language
+        )
         if plan_key is not None:
             # Sample only after the lyrics and guide windows validate. Decide
             # once, before any cached line or scored phrase can enter the mix.
@@ -670,12 +1537,22 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                         resume.write(i, pos+lo, wave[lo:hi], entry, take_source)
                 continue
             t0, t1 = windows[i]
+            lag = heard_ja = None
+            if (language == "ja" and report and report[-1].get("guide_timing") in
+                    ("stereo_consensus", "confirmed_release")
+                    and not separate_phrase(lines[i-1], lines[i])):
+                # Includes a successful checkpoint replay. Protect the measured
+                # release without mutating the original window or the cache key.
+                t0 = max(t0, report[-1]["guide_stop"])
+                lag = report[-1].get("guide_lag")
             t1 = min(t1, begin+max(15., len(phones)*.50))
             if t1 <= start or t0 >= start+seconds:
                 continue
+            if t1 <= t0:
+                raise ValueError(f"{begin:.2f} 秒附近相邻歌词的演唱时段重叠。")
             src.seek(round((t0-origin)*rate))
             signal = src.read(round((t1-t0)*rate), always_2d=True).mean(axis=1)
-            post = rec.posterior(signal, rate)
+            post = ahead.posterior(rec, i, signal, rate)
             align_guide = getattr(type(rec), "align_guide", None)
             guide_timing = {}
             try:
@@ -793,6 +1670,32 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                 if recovered is not None:
                     post, marks = recovered
                     supported = int((marks[:,1] > .12).sum())
+            if language == "ja" and supported < max(1, .45*len(phones)):
+                # These attempts are strictly after the old rejection point.
+                # Keep the exact transcript and the final waveform checks.
+                short = _short_ja_context(rec, src, first, signal, phones)
+                if short is not None:
+                    marks, heard_ja = short
+                    guide_timing = {"guide_timing": "high_context_consensus"}
+                if heard_ja is None and words in passed_takes:
+                    repeated_ja = _repeat_ja_stereo(rec, src, first, signal, phones, marks,
+                                                     passed_takes[words].values())
+                    if repeated_ja is not None:
+                        marks, heard_ja = repeated_ja
+                        guide_timing = {"guide_timing": "repeat_stereo_consensus"}
+                if heard_ja is None:
+                    limit = origin + len(src)/rate
+                    if i + 1 < len(windows):
+                        limit = min(limit, t1 + .35 * (windows[i+1][1] - t1))
+                    late = _late_ja_stereo(rec, src, origin, phones, begin, end, t0, t1,
+                                           limit, marks, lag)
+                    if late is not None:
+                        t0, t1, signal, marks, heard_ja, lag = late
+                        guide_timing = dict(guide_timing="stereo_consensus",
+                                            guide_lag=lag, guide_stop=t1)
+                if heard_ja is not None:
+                    supported = int((marks[:, 1] > .12).sum())
+                    guide_timing["guide_supported_phones"] = supported
             if supported < max(1, .45*len(phones)) and not corroborated:
                 if language == "zh" and supported >= max(1, .30*len(phones)):
                     heard = rec.verify_singing(signal, rate, phones)
@@ -831,18 +1734,33 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                 candidates.extend(text for text in fallback_readings(words, marks, signal=signal, rate=rate)
                                   if text not in candidates)
             a, b = edges(signal, rate, marks)
+            if guide_timing.get("guide_timing") in ("high_context_consensus", "repeat_stereo_consensus"):
+                # Avoid stretching a re-detected pickup onto the preceding voice.
+                a = max(a, marks[0, 0] - .12)
+                b = min(b, marks[-1, 0] + .11)
             left, right = t0+a, t0+b
             if left >= start+seconds or right <= start:
                 continue
             frame_a = max(0, round((a+.2-.0125)/.02))
             frame_b = round((b+.2-.0125)/.02)+1
-            guide_errors = phone_errors(phones, rec.decoded(post, frame_a, frame_b))
+            decoded_guide = heard_ja if heard_ja is not None else rec.decoded(post, frame_a, frame_b)
+            guide_errors = phone_errors(phones, decoded_guide)
             guide_per = guide_errors["edits"]/len(phones)
             marks[:,0] += t0
             f0 = pm.Sound(signal, rate).to_pitch_ac(time_step=.005, pitch_floor=75, pitch_ceiling=900)
             hz = f0.selected_array["frequency"]
             voiced = hz > 0
             pitch = (f0.xs()[voiced]+t0, hz[voiced])
+            if heard_ja is not None:
+                corrected = _ja_upper_contour(signal, rate, f0)
+                if corrected is not None:
+                    (clock, hz), count = corrected
+                    pitch = (clock + t0, hz)
+                    guide_timing["guide_subharmonic_frames"] = count
+                if guide_timing["guide_timing"] in ("high_context_consensus", "repeat_stereo_consensus"):
+                    near = (pitch[0] >= marks[0, 0]-.05) & (pitch[0] <= marks[-1, 0]+.05)
+                    if near.sum() >= 12 and near.mean() >= .5:
+                        pitch = (pitch[0][near], pitch[1][near])
             upper = sustained_high_pitch(pitch) if language == "ja" and len(phones) <= 12 else None
             # Recover octave errors in the original register. Every take,
             # including retries and repeated lyrics, follows this same key.
@@ -918,7 +1836,17 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                 if language == "zh" and idx >= usual and selected is not None:
                     break
                 try:
-                    take, fresh = take_source(base, text, language, voice_id=voice_id)
+                    upcoming = None
+                    if (idx == 0 and resume is not None and isinstance(rec, PhoneAligner)
+                            and i + 1 < len(lines) and lines[i+1][2] not in (score_cues or {})):
+                        a, b = windows[i+1]
+                        if b > start and a < start + seconds:
+                            upcoming = (a, b)
+                    mix = None
+                    if prepare_dynamics and idx == 0 and resume is not None:
+                        mix = (start-origin, max(0., begin-start-.20), min(seconds, end-start+.20))
+                    with ahead.during_take(src, rec, origin, i+1, upcoming, mix):
+                        take, fresh = take_source(base, text, language, voice_id=voice_id)
                 except (OSError, RuntimeError, ValueError) as err:
                     if selected is None:
                         raise
@@ -985,13 +1913,43 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
                             selected = (score, wave, metrics, 0, words, original_take)
                     except ValueError as err:
                         attempts.append(dict(index=0, failure=str(err), intonation_mix=intonation_mix))
+            if selected is None and language == "ja":
+                # The preceding branches have rejected every reading. Extra
+                # evidence is cache-only; never request another paid take.
+                retry = _ja_retry_repeats(rec, base, take_source, voice_id, report, original_take,
+                                           phones, marks, left, right, pitch, guide_per)
+                if retry is not None:
+                    score, wave, metrics = retry
+                    attempts.append(dict(index=0, **metrics))
+                    selected = (score, wave, metrics, 0, candidates[0], original_take)
+                elif words in passed_takes and "guide_stop" not in guide_timing:
+                    release = _ja_extend_repeat(rec, src, origin, windows, sequences, i, lines, t0,
+                                                marks, passed_takes[words].values(), base,
+                                                take_source, voice_id, transpose_semitones)
+                    if release is not None:
+                        chosen, left, right, guide_errors, guide_per = release
+                        score, wave, metrics, text, take = chosen
+                        idx = candidates.index(text) if text in candidates else len(candidates)
+                        attempts.append(dict(index=idx, **metrics))
+                        guide_timing = dict(guide_timing="confirmed_release", guide_stop=right)
+                        selected = (score, wave, metrics, idx, text, take)
             if selected is None:
                 if language == "zh":
+                    verified = [t for t in attempts if t.get("blind_edits") == 0
+                                and t.get("speech_phone_edits") == 0
+                                and t.get("blind_exact") == t.get("phones") and t.get("matched", 0) >= 2
+                                and t.get("mean_error_ms", 0) > 100]
+                    if verified:
+                        gap = min(t["mean_error_ms"] for t in verified)
+                        raise ValueError(f"{begin:.2f} 秒附近读音复核通过，但演唱与原唱的平均时间偏差"
+                                         f"为 {gap} 毫秒，超过 100 毫秒，已停止合成。")
                     reason = mandarin_failure_detail(attempts)
                     detail = f"（{reason}）" if reason else ""
                 else:
                     rates = [entry["sung_per"] for entry in attempts if "sung_per" in entry]
-                    detail = f"（最低音素编辑率 {min(rates):.0%}）" if rates else ""
+                    if not rates:
+                        raise ValueError(f"{begin:.2f} 秒附近缺少能同时对应念词和原唱的可靠发音位置，换读法后仍未对齐。")
+                    detail = f"（最低音素编辑率 {min(rates):.0%}）"
                 raise ValueError(f"{begin:.2f} 秒的 {len(attempts)} 种念法都未通过咬字检查{detail}，请校对原词与读音。")
             _, wave, metrics, idx, text, take = selected
             pos = round((left-start)*RATE)
@@ -1015,6 +1973,9 @@ def sing(base, vocals, origin, lines, start, seconds, destination, readings=None
     if not report or not np.isfinite(out).all() or abs(out).max() < .001:
         raise ValueError("此选段没有可合成的歌词，请选择有人声的时间段。")
     sf.write(destination, out / max(1, abs(out).max()/.95), RATE, subtype="PCM_24")
+    if prepare_dynamics:
+        rec.__dict__.pop("_speech_cache", None)
+        rec._mix_post = ahead.mix
     if progress:
         progress("tuning", len(lines), len(lines))
     return dict(language=language, alignment_unit="syllable" if language == "zh" else "phone",

@@ -326,19 +326,21 @@ def test_syllable_recheck_includes_changed_padding_and_matches_full_inference():
     assert calls == []
 
 
-def test_only_mandarin_finish_keys_change(tmp_path):
-    old = "vocal-polish-1"
+def test_finish_versions_are_separate_and_invalidate_old_exports(tmp_path):
+    old = {"ja": "vocal-polish-1", "zh": "vocal-polish-2"}
     with patch.object(layer, "available", return_value=True):
-        assert layer.scheduled_export("mix", True, tmp_path, "ja") == "mix-" + old
+        assert layer.scheduled_export("mix", True, tmp_path, "ja") == "mix-" + layer.ACOUSTIC_VERSION
         assert layer.scheduled_export("mix", True, tmp_path, "zh") == "mix-" + layer.VERSION
-    assert layer.VERSION != old
+    assert layer.ACOUSTIC_VERSION != layer.VERSION
     path = tmp_path / "input.wav"
     sf.write(path, signal(), FS)
     for lang in ("zh", "ja"):
+        assert layer.polish_version(lang) != old[lang]
         current = layer.signature(path, path, lang, [], tmp_path)
-        with patch.object(layer, "VERSION", old):
-            previous = layer.signature(path, path, lang, [], tmp_path)
-        assert (previous != current) == (lang == "zh")
+        for flag, affected in (("VERSION", "zh"), ("ACOUSTIC_VERSION", "ja")):
+            with patch.object(layer, flag, old[affected]):
+                previous = layer.signature(path, path, lang, [], tmp_path)
+            assert (previous != current) == (lang == affected)
 
 
 def test_long_sections_do_not_crop_repeat_or_mix_guide(tmp_path):
@@ -392,16 +394,37 @@ def test_transient_failure_never_poisons_the_polished_export(tmp_path, monkeypat
     events = []
     attempts = []
 
+    # Supply a complete, offline upstream result. Otherwise the missing
+    # reading guard fires before the timeout path this test must exercise.
+    word = "テスト"
+    voice = "a" * 32
+    address = json.dumps([fish_lines.MODEL, voice, fish_lines.DIRECTION, word], ensure_ascii=False).encode()
+    cached = root / "cache/fish-takes" / hashlib.sha256(address).hexdigest() / "speech.wav"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(source.read_bytes())
+    model = root / "models/ja-phones"
+    model.mkdir(parents=True)
+    phones = "t e s u t o".split()
+    (model / "vocab.json").write_text(json.dumps(dict.fromkeys(phones, 1)))
+    (model / "model_q4.onnx").write_bytes(b"fixture for the mocked DSP")
+    for name in ("sys.dic", "matrix.bin"):
+        (model / name).touch()
+    monkeypatch.setitem(sys.modules, "pyopenjtalk",
+                        SimpleNamespace(OPEN_JTALK_DICT_DIR=str(model).encode(), g2p=lambda _: " ".join(phones)))
+
     def sing(base, vocals, origin, selected, start, seconds, pending, **opts):
         opts["plan_key"]()
         sf.write(pending, signal(seconds), FS, subtype="PCM_24")
-        return {"fish_requests": 0, "lines": []}
+        row = dict(start=start, end=start+seconds, fish_text=word, fish_take_sha256=file_key(cached),
+                   phones=len(phones))
+        return dict(fish_requests=0, language="ja", fish_voice_id=voice, lines=[row])
 
     def premix(work, guide, offset, dry, backing, *args):
         (work / "reference.wav").write_bytes(guide.read_bytes())
         return dry, backing, {"diction": {"residual_level_db": 0.0}}
 
     def finish(request, seconds):
+        assert request["japanese"]["targets"] == [[0.0, 2.0, phones]]
         attempts.append(1)
         if len(attempts) == 1:
             raise subprocess.TimeoutExpired("postprocessor", 3)
@@ -445,6 +468,7 @@ def test_transient_failure_never_poisons_the_polished_export(tmp_path, monkeypat
     )
     failed, first = run()
     assert failed.exists() and first["mix"]["polish"]["state"] == "fallback"
+    assert first["mix"]["polish"]["reason"] == "deadline"
     old_hash = file_key(failed)
     accepted, second = run()
     assert accepted != failed and not second["finished_cache_hit"]

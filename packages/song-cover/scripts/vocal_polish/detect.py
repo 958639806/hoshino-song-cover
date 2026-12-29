@@ -32,6 +32,41 @@ class Contour:
     center: float
 
 
+def _short_plateaus(v, ref, t, r, horizon):
+    """Keep a brief, stable non-octave move only when both flanks agree.
+
+    The tuning pass also followed the guide. Its pitch is not independent
+    evidence for an octave jump, so leave those to the existing safeguards.
+    """
+    strong = (v.voice() & ref.voice() & (v.conf > 0.80) & (ref.conf > 0.80)
+              & (v.level > v.typical - 12) & (ref.level > ref.typical - 12)
+              & (abs(t - r) < 0.65))
+    keep = np.zeros_like(strong)
+    for a, b in runs(v.voice() & (abs(t - horizon) > 5.2)):
+        if not 16 <= b - a < 48 or a < 15 or b + 15 > len(t):
+            continue
+        # Leave two analysis hops for attack/release estimation. Never
+        # protect an unrelated spike hidden in the middle of the note.
+        core = slice(a + 2, b - 2)
+        if not strong[core].all() or max(np.ptp(t[core]), np.ptp(r[core])) > 0.90:
+            continue
+        if np.max(abs(t[a:b] - np.median(t[core]))) > 1.3:
+            continue
+        for flank in (slice(a - 15, a - 3), slice(b + 3, b + 15)):
+            if strong[flank].sum() < 10:
+                break
+            # Compare with the *local* pitch, not just the song median.
+            sides = [f[flank][strong[flank]] for f in (t, r)]
+            if max(np.ptp(side) for side in sides) > 1.5:
+                break
+            steps = [abs(np.median(f[core]) - np.median(side)) for f, side in zip((t, r), sides)]
+            if min(steps) < 5.5 or max(steps) > 9.65:
+                break
+        else:
+            keep[a:b] = True
+    return keep
+
+
 def contour(v: Track, ref: Track | None):
     """Keep the selected register. Use a guide only when it agrees across the clip."""
     key, agreement = match_key(v, ref)
@@ -109,6 +144,9 @@ def contour(v: Track, ref: Track | None):
         ):
             protected[a:b] = True
             flags[a:b] = False
+    if key is not None and agreement >= 0.70:
+        protected |= _short_plateaus(v, ref, t, r, horizon)
+        flags &= ~protected
     # Do not reinterpret a long, stable register shift or octave-separated phrase.
     for a, b in runs(flags, 8):
         if b - a > round(0.69 / HOP):
